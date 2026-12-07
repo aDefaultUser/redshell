@@ -2,10 +2,13 @@
 //
 // AX's output stage runs unchanged. AIStartDMA starts a timer that raises the AI DMA
 // interrupt every audio frame (96 stereo samples at 32 kHz, 3 ms), whose handler
-// syncs the voice parameter blocks, services the aux and frame callbacks and mails
-// a command list to the DSP. The DSP model then mixes that frame from the parameter
-// blocks (ax_mixer.cpp), hands the samples to the host sink and reports the frame
-// done through the AX task's resume callback, as the DSP would.
+// syncs the voice parameter blocks, services the aux and frame callbacks, queues the
+// previous frame's mix with AIInitDMA and mails a command list to the DSP. The AI then
+// plays the queued block from main memory to the host sink. The DSP model mixes the
+// frame from the parameter blocks (ax_mixer.cpp) into the output buffer the command
+// list names and reports the frame done through the AX task's resume callback, as the
+// DSP would. Going through guest memory matters: the THP movie player takes over the
+// AI callback, mixes its own audio into the block AX queued and plays the result.
 
 #include <algorithm>
 #include <cstdlib>
@@ -30,6 +33,13 @@ constexpr uint32_t kTaskResumeCallback = 44;
 constexpr uint32_t kCommandListMail = 0xBABE0000;
 // AX never runs more voices than this; a larger count is a corrupt reply.
 constexpr uint32_t kMaxVoices = 256;
+// AI DMA registers AIInitDMA sets: the block's physical start address and its length
+// in 32-byte units. Bit 15 of the length register is the DMA enable flag AIStartDMA
+// sets. Lifted code such as AIGetDMAStartAddr and AIGetDMAEnableFlag reads them back.
+constexpr uint32_t kAiDmaStartHigh = 0xCC005030;
+constexpr uint32_t kAiDmaStartLow = 0xCC005032;
+constexpr uint32_t kAiDmaLength = 0xCC005036;
+constexpr uint32_t kAiDmaEnable = 0x8000;
 
 AudioState& audio() { return System::get().audio(); }
 
@@ -75,11 +85,14 @@ bool voice_running(Memory& mem, const AxFrame& frame, uint32_t voice) {
     return Memory::is_mapped(pb, axpb::kSize) && mem.read16(pb + axpb::kState) == 1;
 }
 
-void record(AudioStats& stats, const AxFrameResult& result, std::span<const int16_t> samples) {
+void record_mix(AudioStats& stats, const AxFrameResult& result) {
     ++stats.mixed_frames;
     stats.voice_frames += result.active_voices;
     stats.max_voices = std::max(stats.max_voices, result.active_voices);
     stats.ended_voices += result.ended_voices;
+}
+
+void record_output(AudioStats& stats, std::span<const int16_t> samples) {
     for (const int16_t sample : samples) {
         stats.peak = std::max(stats.peak, std::abs(static_cast<int32_t>(sample)));
         stats.sum_squares += static_cast<double>(sample) * sample;
@@ -109,8 +122,17 @@ void run_dsp_frame(PpcContext& ctx, Memory& mem) {
         int16_t samples[2 * kAxFrameSamples];
         const AxFrameResult result = mix_ax_frame(mem, frame, samples);
         for (uint32_t v = 0; v < frame.voices; ++v) state.running[v] = voice_running(mem, frame, v);
-        record(state.stats, result, samples);
-        if (state.sink) state.sink(samples);
+        record_mix(state.stats, result);
+        // The DSP writes big-endian samples; a list without an output command mixes to nowhere.
+        if (const uint32_t buffer = ax_output_buffer(mem, state.command_list)) {
+            for (uint32_t i = 0; i < 2 * kAxFrameSamples; ++i) {
+                mem.write16(buffer + 2 * i, static_cast<uint16_t>(samples[i]));
+            }
+        } else if (state.command_list != 0 && !state.reported_missing_output) {
+            state.reported_missing_output = true;
+            System::get().log("[audio] AX command list %08X has no output buffer; the mix is dropped\n",
+                              state.command_list);
+        }
     } else {
         System::get().log("[audio] AX symbols are missing; the DSP model stays silent\n");
     }
@@ -119,18 +141,51 @@ void run_dsp_frame(PpcContext& ctx, Memory& mem) {
     if (resume != 0) call_guest(ctx, mem, resume, {state.dsp_task});
 }
 
+// The AI side of one frame: play the block AIInitDMA queued, reading it as the DMA would.
+void play_queued_block(const Memory& mem) {
+    AudioState& state = audio();
+    int16_t samples[2 * kAxFrameSamples] = {};
+    const uint32_t start = 0x80000000 | (state.dma_start & 0x1FFFFFE0);
+    // One interrupt plays one 3 ms frame; AX always queues exactly that much.
+    const uint32_t length = std::min<uint32_t>(state.dma_length, sizeof(samples));
+    if (state.dma_length > sizeof(samples) && !state.reported_long_block) {
+        state.reported_long_block = true;
+        System::get().log("[audio] AI DMA block of %u bytes; only the first %zu play per frame\n",
+                          state.dma_length, sizeof(samples));
+    }
+    if (Memory::is_mapped(start, length)) {
+        for (uint32_t i = 0; i < length / 2; ++i) samples[i] = static_cast<int16_t>(mem.read16(start + 2 * i));
+    }
+    record_output(state.stats, samples);
+    if (state.sink) state.sink(samples);
+}
+
 void audio_frame(PpcContext& irq) {
     AudioState& state = audio();
     Memory& mem = System::get().memory();
     ++state.frames;
     if (state.ai_callback != 0) call_guest(irq, mem, state.ai_callback);
+    play_queued_block(mem);
     if (state.frame_submitted && state.dsp_task != 0) run_dsp_frame(irq, mem);
 }
 
 void ai_register_dma_callback(PpcContext& ctx, Memory&) { std::swap(audio().ai_callback, ctx.r[3]); }
 
-void ai_start_dma(PpcContext&, Memory&) {
+// AIInitDMA(start, length): the block the AI plays next.
+void ai_init_dma(PpcContext& ctx, Memory& mem) {
     AudioState& state = audio();
+    state.dma_start = ctx.r[3];
+    // The length register counts 32-byte units in 15 bits; the AI plays what it holds.
+    const uint32_t units = (ctx.r[4] >> 5) & 0x7FFF;
+    state.dma_length = units << 5;
+    mem.write16(kAiDmaStartHigh, (state.dma_start >> 16) & 0x1FFF);
+    mem.write16(kAiDmaStartLow, state.dma_start & 0xFFE0);
+    mem.write16(kAiDmaLength, (mem.read16(kAiDmaLength) & kAiDmaEnable) | units);
+}
+
+void ai_start_dma(PpcContext&, Memory& mem) {
+    AudioState& state = audio();
+    mem.write16(kAiDmaLength, mem.read16(kAiDmaLength) | kAiDmaEnable);
     if (state.event != 0) return;
     g_symbols = resolve_ax_symbols();
     Kernel& kernel = Kernel::get();
@@ -153,6 +208,7 @@ void dsp_send_mail(PpcContext& ctx, Memory&) {
     if (state.awaiting_command_list) {
         state.awaiting_command_list = false;
         state.frame_submitted = true;
+        state.command_list = mail;
     } else if ((mail & 0xFFFF0000) == kCommandListMail) {
         state.awaiting_command_list = true;
     }
@@ -165,7 +221,7 @@ void nothing(PpcContext&, Memory&) {}
 constexpr HandlerEntry kHandlers[] = {
     {"AIInit", &nothing},
     {"__AIClockInit", &nothing},
-    {"AIInitDMA", &nothing},
+    {"AIInitDMA", &ai_init_dma},
     {"AIStartDMA", &ai_start_dma},
     {"AIRegisterDMACallback", &ai_register_dma_callback},
     {"AIGetDMABytesLeft", &return_zero},

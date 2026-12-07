@@ -540,6 +540,82 @@ TEST_F(GxGpu, InterpolatedFramesRefreshTheirEfbCopies) {
     EXPECT_EQ(display_pixel(40 * k, 264 * k) >> 8, 0x000000u);
 }
 
+// A copy that only the next frame samples (feedback) keeps the frame as the game drew it:
+// replays of the frame that made it must not leave an in-between pose behind.
+TEST_F(GxGpu, InterpolatedFramesLeaveCopiesForLaterFramesAsDrawn) {
+    renderer->set_interpolation(true);
+    auto copy_square = [](Stream& s) {
+        s.bp(bp::kCopySource, 304u | 248u << 10);
+        s.bp(bp::kCopySize, 31u | 31u << 10);
+        s.bp(bp::kCopyDest, 0x00100000 >> 5);
+        s.bp(bp::kCopyExecute, 6u << 4);  // RGBA8 texture copy, no clear
+    };
+    for (const float x : {0.0f, -2.0f, 2.0f}) {
+        Stream s;
+        setup(s);
+        perspective_quad(s, x, 0xFF0000FF);
+        copy_square(s);
+        display_copy(s);
+        run(s);
+    }
+    // Halfway, the quad covers the copied square; the newest frame's copy did not.
+    ASSERT_EQ(renderer->render_interpolated(0.5f), VkRenderer::Interpolated::Rendered);
+    EXPECT_EQ(display_pixel(320, 264) >> 8, 0xFF0000u);
+
+    // The next frame shows the copy in a strip along the left edge.
+    Stream s;
+    setup(s);
+    texture_stage(s, 0x00100000, 32, 32);
+    s.bp(0xC0, 0x8FFF8);  // color: d = texture color
+    s.bp(0xC1, 0x8FFC0);  // alpha: d = texture alpha
+    quad(s, -1.0f, -0.5f, 0xFFFFFFFF);
+    display_copy(s);
+    run(s);
+    EXPECT_EQ(display_pixel(40, 264) >> 8, 0x000000u);
+}
+
+// A frame copies the square to a texture, shows it, then copies a green square to the
+// same destination for the next frame. Replays redo the first copy, so they must redo
+// the second as well: the next frame has to find green there, not the in-between pose.
+TEST_F(GxGpu, InterpolatedFramesRedoLaterCopiesToARefreshedDestination) {
+    renderer->set_interpolation(true);
+    auto copy_square = [](Stream& s) {
+        s.bp(bp::kCopySource, 304u | 248u << 10);
+        s.bp(bp::kCopySize, 31u | 31u << 10);
+        s.bp(bp::kCopyDest, 0x00100000 >> 5);
+        s.bp(bp::kCopyExecute, 6u << 4);  // RGBA8 texture copy, no clear
+    };
+    auto show_copy = [](Stream& s) {
+        setup(s);
+        texture_stage(s, 0x00100000, 32, 32);
+        s.bp(0xC0, 0x8FFF8);  // color: d = texture color
+        s.bp(0xC1, 0x8FFC0);  // alpha: d = texture alpha
+        quad(s, -1.0f, -0.5f, 0xFFFFFFFF);
+    };
+    for (const float x : {0.0f, -2.0f, 2.0f}) {
+        Stream s;
+        setup(s);
+        perspective_quad(s, x, 0xFF0000FF);
+        copy_square(s);
+        show_copy(s);
+        setup(s);
+        quad(s, -0.1f, 0.1f, 0x00FF00FF);  // GX columns 288-351, over the copied square
+        copy_square(s);
+        display_copy(s);
+        run(s);
+    }
+    ASSERT_EQ(renderer->stats().efb_copies, 6u);
+    ASSERT_EQ(renderer->render_interpolated(0.5f), VkRenderer::Interpolated::Rendered);
+    EXPECT_EQ(display_pixel(40, 264) >> 8, 0xFF0000u);  // the first copy, refreshed halfway
+    EXPECT_EQ(renderer->stats().efb_copies, 6u);
+
+    Stream s;
+    show_copy(s);
+    display_copy(s);
+    run(s);
+    EXPECT_EQ(display_pixel(40, 264) >> 8, 0x00FF00u);
+}
+
 // A replay starts from the EFB the newest frame left, which is only known when its
 // display copy cleared the color, alpha and depth it shows.
 TEST_F(GxGpu, FramesNotClearedByTheirDisplayCopyAreNotReplayed) {

@@ -29,7 +29,9 @@ struct DrawMotion {
     float bounds[6] = {};                   // object-space bounding box: min xyz, max xyz
 };
 
-// A column-major 4x4 matrix (GLSL mat4) acting on clip-space positions.
+// A column-major 4x4 matrix (GLSL mat4). Corrections act on (x, y, 1, w) of a clip-space
+// position: a perspective draw's clip z is an affine function of its w, so the constant
+// takes its place and the correction writes a new z.
 using Mat4 = std::array<float, 16>;
 
 // Blends two 3x4 matrices at `alpha` (0: `from`, 1: `to`): rotation by slerp, scale and

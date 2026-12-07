@@ -959,6 +959,7 @@ VkRenderer::Binding VkRenderer::bind_texture(const Registers& regs, int map) {
             mem_.read32(address + 4) == ~copy.marker) {
             ++stats_.efb_copy_samples;
             copy.used_frame = frame_counter_;
+            if (!replaying_) mark_copy_sampled(address);
             return {copy.image.view, sampler(mode0, mode1, 1), copy.convert, width, height};
         }
         // The guest has overwritten the copy's destination: it can never be sampled again.
@@ -1437,8 +1438,15 @@ void VkRenderer::copy(const Registers& regs, uint32_t execute) {
     Recording& r = recordings_[recording_];
     r.started = true;
     sync_pixel_format(regs);
-    const CopyCommand command = decode_copy(regs, execute);
+    CopyCommand command = decode_copy(regs, execute);
     if (interpolation_ && r.valid) {
+        if (!command.display) {
+            // Once a replay redoes a copy to this destination it must redo the later ones
+            // too, or the destination would end the replay holding the earlier content.
+            const auto [it, first] = r.latest_copy.try_emplace(command.dest, 0);
+            if (!first && r.copies[it->second].refresh_on_replay) command.refresh_on_replay = true;
+            it->second = static_cast<uint32_t>(r.copies.size());
+        }
         r.commands.push_back({Recording::Kind::Copy, static_cast<uint32_t>(r.copies.size())});
         r.copies.push_back(command);
         r.ends_cleared = command.display && command.clear_color && command.clear_alpha && command.clear_depth;
@@ -1462,10 +1470,12 @@ void VkRenderer::execute_copy(const CopyCommand& c, bool replay) {
         display_height_ = c.lines * scale_;
         if (!replay) ++stats_.display_copies;
     } else if (replay) {
-        // Replays refresh the copies the recorded frame made; they never create one.
+        // Replays refresh the copies the recorded frame made and then sampled; they never
+        // create one. A copy only later frames sample (a frame's feedback, a portrait
+        // rendered once) keeps the frame as the game drew it, not an in-between pose.
         auto it = efb_copies_.find(c.dest);
-        if (it != efb_copies_.end() && it->second.sampled_layout && it->second.image.width == c.out_w * scale_ &&
-            it->second.image.height == c.out_h * scale_) {
+        if (c.refresh_on_replay && it != efb_copies_.end() && it->second.sampled_layout &&
+            it->second.image.width == c.out_w * scale_ && it->second.image.height == c.out_h * scale_) {
             run_copy(it->second.image, c.out_w * scale_, c.out_h * scale_, params,
                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         }
@@ -1536,6 +1546,13 @@ void VkRenderer::execute_copy(const CopyCommand& c, bool replay) {
     if (c.display) flush();
 }
 
+void VkRenderer::mark_copy_sampled(uint32_t address) {
+    Recording& r = recordings_[recording_];
+    if (const auto it = r.latest_copy.find(address); it != r.latest_copy.end()) {
+        r.copies[it->second].refresh_on_replay = true;
+    }
+}
+
 void VkRenderer::finish_recording() {
     if (recordings_[recording_].valid) ++stats_.recorded_frames;
     recording_ = (recording_ + 1) % kRecordingSlots;
@@ -1548,6 +1565,7 @@ void VkRenderer::finish_recording() {
     next.motion.clear();
     next.uniforms.clear();
     next.copies.clear();
+    next.latest_copy.clear();
     next.formats.clear();
     next.chunk = 0;
     next.chunk_used = 0;

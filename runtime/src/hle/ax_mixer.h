@@ -79,4 +79,9 @@ struct AxFrameResult {
 // sends, and writes the voices' playback state back to their PBs.
 AxFrameResult mix_ax_frame(Memory& mem, const AxFrame& frame, std::span<int16_t, 2 * kAxFrameSamples> out);
 
+// The main-memory buffer a frame's command list sends the stereo mix to: the address in
+// the output command (opcode 11 or 12) that ends the list, optionally followed by the
+// Wii Remote output (13). 0 when the list has none or `command_list` is null.
+uint32_t ax_output_buffer(const Memory& mem, uint32_t command_list);
+
 }  // namespace redshell::hle

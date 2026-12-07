@@ -1,7 +1,9 @@
 #include "redshell/hooks.h"
 
+#include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 
 #include "redshell/memory.h"
 
@@ -9,11 +11,25 @@ namespace redshell {
 namespace {
 
 SystemHooks g_hooks;
+// SPRs without a dedicated context field (HID0-4, DMA_U/L, WPAR, SPRGx, ...) belong to
+// the one CPU, not to a guest thread: an OS context switch leaves them alone, so a
+// locked cache enabled on one thread stays enabled for the others.
+std::array<uint32_t, 1024> g_spr{};
 void (*g_fault_reporter)(const char*, uint32_t) = nullptr;
 
 constexpr uint32_t kSprTbl = 284;  // write-only time base lower
 constexpr uint32_t kSprTbu = 285;  // write-only time base upper
 constexpr uint32_t kTbrLower = 268;
+constexpr uint32_t kSprDmaU = 922;
+constexpr uint32_t kSprDmaL = 923;
+
+// DMA_L fields: the locked cache address, load (RAM to cache) versus store, the low two
+// bits of the block count and the trigger. DMA_U holds the physical RAM address and the
+// high five bits of the count.
+constexpr uint32_t kDmaAddressMask = 0xFFFFFFE0;
+constexpr uint32_t kDmaLoad = 0x10;
+constexpr uint32_t kDmaTrigger = 0x2;
+constexpr uint32_t kCacheBlock = 32;
 
 std::string format_fault(const char* what, uint32_t a, uint32_t b) {
     char message[128];
@@ -33,6 +49,33 @@ uint64_t host_clock() {
     throw GuestFault(message, address);
 }
 
+// Runs a locked cache DMA command the moment it is triggered, so the queue that
+// LCQueueLength reads from HID2 is always empty. A block count of 0 means 128.
+void run_locked_cache_dma(Memory& mem) {
+    const uint32_t upper = g_spr[kSprDmaU];
+    const uint32_t lower = g_spr[kSprDmaL];
+    const uint32_t count = (upper & 0x1F) << 2 | (lower >> 2 & 0x3);
+    const uint32_t blocks = count == 0 ? 128 : count;
+    const uint32_t size = blocks * kCacheBlock;
+    const uint32_t ram = upper & kDmaAddressMask;
+    const uint32_t cache = lower & kDmaAddressMask;
+    const bool in_cache = cache >= Memory::kLockedCacheBase &&
+                          uint64_t{cache} - Memory::kLockedCacheBase + size <= Memory::kLockedCacheSize;
+    // is_mapped() also accepts the locked cache, but the RAM side must be MEM1 or MEM2:
+    // a cache-to-cache transfer would be an overlapping memcpy.
+    const bool ram_in_cache = ram - Memory::kLockedCacheBase < Memory::kLockedCacheSize;
+    if (!in_cache || ram_in_cache || !Memory::is_mapped(ram, size)) {
+        g_spr[kSprDmaL] = lower & ~kDmaTrigger;
+        raise_fault(format_fault("locked cache DMA outside memory", ram, cache), cache);
+    }
+    if (lower & kDmaLoad) {
+        std::memcpy(mem.host(cache), mem.host(ram), size);
+    } else {
+        std::memcpy(mem.host(ram), mem.host(cache), size);
+    }
+    g_spr[kSprDmaL] = lower & ~kDmaTrigger;
+}
+
 }  // namespace
 
 void set_fault_reporter(void (*reporter)(const char*, uint32_t)) { g_fault_reporter = reporter; }
@@ -48,9 +91,12 @@ uint64_t read_timebase(const PpcContext& ctx) {
     return host_clock() + static_cast<uint64_t>(ctx.timebase_offset);
 }
 
-uint32_t mfspr(PpcContext& ctx, uint32_t spr) { return ctx.spr[spr & 1023]; }
+void reset_sprs() { g_spr.fill(0); }
+
+uint32_t mfspr(PpcContext&, uint32_t spr) { return g_spr[spr & 1023]; }
 
 void mtspr(PpcContext& ctx, Memory& mem, uint32_t spr, uint32_t value) {
+    spr &= 1023;
     if (spr == kSprTbl || spr == kSprTbu) {
         const auto replace_half = [spr, value](uint64_t timebase) {
             return spr == kSprTbl ? (timebase & ~0xFFFFFFFFull) | value
@@ -65,7 +111,8 @@ void mtspr(PpcContext& ctx, Memory& mem, uint32_t spr, uint32_t value) {
         ctx.timebase_offset = static_cast<int64_t>(replace_half(now + static_cast<uint64_t>(ctx.timebase_offset)) - now);
         return;
     }
-    ctx.spr[spr & 1023] = value;
+    g_spr[spr] = value;
+    if (spr == kSprDmaL && (value & kDmaTrigger)) run_locked_cache_dma(mem);
     if (g_hooks.mtspr) g_hooks.mtspr(ctx, mem, spr, value);
 }
 

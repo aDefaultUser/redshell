@@ -83,6 +83,17 @@ Mat4d clip_transform(const float m[12], const float p[6], const float v[6]) {
     return multiply(viewport, multiply(projection, model));
 }
 
+// The clip transform with its z row replaced by the constant 1: the map from object space
+// to (x, y, 1, w), which corrections invert. Recovering the constant from clip z instead,
+// as (z - a w) / b, cancels catastrophically in single precision for distant geometry
+// when the camera moves along its view: the far plane would clip skies and backdrops on
+// some interpolated frames and not others.
+Mat4d constant_depth(Mat4d clip) {
+    clip[8] = clip[9] = clip[10] = 0;
+    clip[11] = 1;
+    return clip;
+}
+
 struct Pose {
     double rotation[4];  // quaternion x, y, z, w
     double scale[3];
@@ -249,7 +260,9 @@ bool correction(const Source& source, const DrawMotion& curr, uint32_t slot, flo
     blend(source.matrix, curr.matrices[slot], alpha, true, matrix);
     for (int i = 0; i < 6; ++i) projection[i] = lerp(source.projection[i], curr.projection[i], alpha);
     Mat4d inverse;
-    if (!invert(clip_transform(curr.matrices[slot], curr.projection, curr.viewport), inverse)) return false;
+    if (!invert(constant_depth(clip_transform(curr.matrices[slot], curr.projection, curr.viewport)), inverse)) {
+        return false;
+    }
     const Mat4d k = multiply(clip_transform(matrix, projection, curr.viewport), inverse);
     for (int r = 0; r < 4; ++r) {
         for (int c = 0; c < 4; ++c) {

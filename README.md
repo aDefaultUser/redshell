@@ -131,9 +131,10 @@ Both `redshell_play` and `redshell_boot` accept:
   `--widescreen` (default) or `--4:3` its aspect ratio setting.
 * `--aspect auto|4:3|16:9` sets the window's picture shape. `auto` follows the
   console setting.
-* `--vsync` waits for the display (FIFO), `--tear-free` presents without tearing
-  but without waiting (mailbox), and without either the fastest mode the driver
-  offers is used.
+* Frames present without tearing and without waiting for the display (mailbox,
+  also `--tear-free`). `--vsync` waits for the display (FIFO) and
+  `--allow-tearing` presents at once even mid-scanout (immediate). A driver that
+  lacks the chosen mode falls back to the nearest one it offers.
 * `--size WxH`, `--frames N`, `--unlocked` (no real-time pacing, no interpolation)
   and `--mute` (no audio device).
 

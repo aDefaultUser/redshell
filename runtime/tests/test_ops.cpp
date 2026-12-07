@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include "redshell/hooks.h"
 #include "redshell/ops.h"
 
 using namespace redshell;
@@ -99,4 +100,68 @@ TEST(MemoryOps, StringMultipleReservationAndDcbz) {
     EXPECT_EQ(mem.read32(0x80004020), 0u);
     EXPECT_EQ(mem.read32(0x8000403C), 0u);
     EXPECT_EQ(mem.read32(0x80004040), 0xFFFFFFFFu);
+}
+
+namespace {
+
+// The DMA_U / DMA_L encoding the SDK's LCLoadBlocks and LCStoreBlocks use.
+void locked_cache_dma(PpcContext& ctx, Memory& mem, uint32_t cache, uint32_t ram, uint32_t blocks, bool load) {
+    mtspr(ctx, mem, 922, (ram & 0x1FFFFFFF) | (blocks >> 2 & 0x1F));
+    mtspr(ctx, mem, 923, cache | (blocks & 3) << 2 | (load ? 0x10 : 0) | 0x2);
+}
+
+}  // namespace
+
+TEST(SpecialRegisters, AreSharedByEveryThreadContext) {
+    Memory mem;
+    PpcContext enabling_thread;
+    PpcContext decoding_thread;
+    mtspr(enabling_thread, mem, 920, 0x100F0000);  // HID2: locked cache enabled
+    EXPECT_EQ(mfspr(decoding_thread, 920), 0x100F0000u);
+    reset_sprs();
+    EXPECT_EQ(mfspr(decoding_thread, 920), 0u);
+}
+
+TEST(LockedCache, DmaLoadsAndStoresBlocks) {
+    Memory mem;
+    PpcContext ctx;
+    for (uint32_t i = 0; i < 0x60; i += 4) mem.write32(0x80005000 + i, 0xA0000000 + i);
+    mem.write32(0x80005060, 0xFFFFFFFF);
+
+    locked_cache_dma(ctx, mem, 0xE0000100, 0x80005000, 3, true);
+    EXPECT_EQ(mem.read32(0xE0000100), 0xA0000000u);
+    EXPECT_EQ(mem.read32(0xE000015C), 0xA000005Cu);
+    EXPECT_EQ(mem.read32(0xE0000160), 0u);  // exactly three 32-byte blocks
+    EXPECT_EQ(mfspr(ctx, 923) & 0x2, 0u);   // the command completed
+
+    mem.write32(0xE0000104, 0x12345678);
+    locked_cache_dma(ctx, mem, 0xE0000100, 0x90010000, 3, false);
+    EXPECT_EQ(mem.read32(0x90010004), 0x12345678u);
+    EXPECT_EQ(mem.read32(0x9001005C), 0xA000005Cu);
+}
+
+TEST(LockedCache, BlockCountZeroMeansAFull4KiB) {
+    Memory mem;
+    PpcContext ctx;
+    mem.write32(0xE0000FFC, 0xCAFEBABE);
+    locked_cache_dma(ctx, mem, 0xE0000000, 0x80008000, 0, false);
+    EXPECT_EQ(mem.read32(0x80008FFC), 0xCAFEBABEu);
+}
+
+TEST(LockedCache, DmaOutsideTheCacheFaults) {
+    Memory mem;
+    PpcContext ctx;
+    EXPECT_THROW(locked_cache_dma(ctx, mem, 0xE0003FE0, 0x80005000, 2, true), GuestFault);
+    EXPECT_THROW(locked_cache_dma(ctx, mem, 0x80001000, 0x80005000, 1, true), GuestFault);
+    reset_sprs();
+}
+
+TEST(LockedCache, DmaWithTheRamSideInTheCacheFaults) {
+    Memory mem;
+    PpcContext ctx;
+    // DMA_U names the locked cache itself, which is_mapped() accepts but is not RAM.
+    mtspr(ctx, mem, 922, 0xE0000000);
+    EXPECT_THROW(mtspr(ctx, mem, 923, 0xE0000000 | 1 << 2 | 0x10 | 0x2), GuestFault);
+    EXPECT_EQ(mfspr(ctx, 923) & 0x2, 0u);  // the trigger does not stay latched
+    reset_sprs();
 }

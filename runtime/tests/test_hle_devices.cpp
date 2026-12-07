@@ -15,11 +15,13 @@
 
 #include "gx/fifo.h"
 #include "hle/abi.h"
+#include "hle/ax_mixer.h"
 #include "hle/dvd.h"
 #include "hle/format.h"
 #include "hle/modules.h"
 #include "hle/nand.h"
 #include "hle/system.h"
+#include "redshell/dispatch.h"
 #include "redshell/guest.h"
 #include "redshell/input.h"
 
@@ -545,6 +547,128 @@ TEST_F(HleSystem, ViConfigureChangesTheRetraceRate) {
     EXPECT_FALSE(kernel.failed()) << kernel.stop_reason();
     EXPECT_EQ(system->vi().retraces, 2u);
     EXPECT_EQ(kernel.now(), 2 * (kTicksPerSecond / 50));  // no stray 60 Hz retrace
+}
+
+TEST_F(HleSystem, TheAiPlaysTheBlockAiInitDmaQueuedFromMemory) {
+    constexpr uint32_t kBlock = 0x80123460, kBlockBytes = 384;
+    mem.map_hardware_scratch();
+    Kernel kernel(mem, {0x80F00000, 0x80F00100, 0});
+    auto system = make_system();
+    for (uint32_t i = 0; i < kBlockBytes / 2; ++i) mem.write16(kBlock + 2 * i, 7 * i - 600);
+    std::vector<int16_t> played;
+    system->audio().sink = [&](std::span<const int16_t> stereo) {
+        played.assign(stereo.begin(), stereo.end());
+        kernel.stop("played a frame", false);
+    };
+    // A physical address plays the same block; the registers read back what was queued.
+    call("AIInitDMA", {kBlock & 0x1FFFFFFF, kBlockBytes});
+    EXPECT_EQ(mem.read16(0xCC005030), 0x0012);
+    EXPECT_EQ(mem.read16(0xCC005032), 0x3460);
+    EXPECT_EQ(mem.read16(0xCC005036), kBlockBytes / 32);
+    call("AIStartDMA", {});
+    kernel.run();
+    EXPECT_FALSE(kernel.failed()) << kernel.stop_reason();
+    ASSERT_EQ(played.size(), kBlockBytes / 2);
+    for (uint32_t i = 0; i < played.size(); ++i) EXPECT_EQ(played[i], static_cast<int16_t>(7 * i - 600)) << i;
+    EXPECT_EQ(system->audio().stats.peak, 7 * 191 - 600);
+}
+
+TEST_F(HleSystem, AiDmaRegistersKeepTheEnableBitAndHardwareLength) {
+    mem.map_hardware_scratch();
+    Kernel kernel(mem, {0x80F00000, 0x80F00100, 0});
+    auto system = make_system();
+    call("AIInitDMA", {0x00123460, 384});
+    EXPECT_EQ(mem.read16(0xCC005036), 384 / 32);  // not enabled yet
+    call("AIStartDMA", {});
+    EXPECT_EQ(mem.read16(0xCC005036), 0x8000 | 384 / 32);
+    // A later block keeps the AI enabled; the length drops to whole 32-byte units in 15 bits.
+    call("AIInitDMA", {0x00123460, 0x100000 + 100});
+    EXPECT_EQ(mem.read16(0xCC005036), 0x8000 | 100 / 32);
+    EXPECT_EQ(system->audio().dma_length, 96u);
+    call("AIInitDMA", {0x00123460, 31});
+    EXPECT_EQ(mem.read16(0xCC005036), 0x8000);
+    EXPECT_EQ(system->audio().dma_length, 0u);
+}
+
+namespace {
+
+// Stand-ins for the AX library functions the DSP model calls: one voice in kAxPbs,
+// no aux callbacks.
+constexpr uint32_t kAxPbs = 0x80140000;
+void ax_get_pbs(PpcContext& ctx, Memory&) { ctx.r[3] = kAxPbs; }
+void ax_get_max_voices(PpcContext& ctx, Memory&) { ctx.r[3] = 1; }
+void ax_get_no_aux_buffer(PpcContext& ctx, Memory& mem) { mem.write32(ctx.r[3], 0); }
+void ax_get_unity_volume(PpcContext& ctx, Memory&) { ctx.r[3] = 0x8000; }
+
+constexpr FunctionEntry kAxFunctions[] = {
+    {0x80300000, &ax_get_pbs},
+    {0x80300010, &ax_get_max_voices},
+    {0x80300020, &ax_get_no_aux_buffer},
+    {0x80300030, &ax_get_unity_volume},
+};
+constexpr GuestSymbol kAxSymbols[] = {
+    {0x80300000, "__AXGetPBs"},          {0x80300010, "AXGetMaxVoices"},
+    {0x80300020, "__AXGetAuxAInput"},    {0x80300020, "__AXGetAuxAOutput"},
+    {0x80300020, "__AXGetAuxBInput"},    {0x80300020, "__AXGetAuxBOutput"},
+    {0x80300020, "__AXGetAuxCInput"},    {0x80300020, "__AXGetAuxCOutput"},
+    {0x80300030, "AXGetAuxAReturnVolume"}, {0x80300030, "AXGetAuxBReturnVolume"},
+    {0x80300030, "AXGetAuxCReturnVolume"},
+};
+
+}  // namespace
+
+TEST_F(HleSystem, TheDspMixReachesTheSinkThroughGuestMemory) {
+    constexpr uint32_t kTask = 0x80100000, kCommandList = 0x80120000, kMixBuffer = 0x80123460;
+    constexpr uint32_t kSamples = 0x00200000;  // physical, as AX addresses voice data
+    struct RestoreFunctions {
+        std::span<const FunctionEntry> saved = function_table();
+        ~RestoreFunctions() { set_function_table(saved); }
+    } restore_functions;
+    set_function_table(kAxFunctions);
+    layout.symbols = kAxSymbols;
+    mem.map_hardware_scratch();
+    Kernel kernel(mem, {0x80F00000, 0x80F00100, 0});
+    auto system = make_system();
+
+    // A running PCM16 voice at full volume on both sides, no resampling.
+    for (uint32_t i = 0; i < kAxFrameSamples; ++i) mem.write16(kSamples + 2 * i, 100 * i - 3000);
+    mem.write16(kAxPbs + axpb::kState, 1);
+    mem.write16(kAxPbs + axpb::kSrcSelect, 2);
+    mem.write16(kAxPbs + axpb::kFormat, axpb::kFormatPcm16);
+    mem.write32(kAxPbs + axpb::kCurrentAddress, kSamples / 2);
+    mem.write32(kAxPbs + axpb::kEndAddress, kSamples / 2 + 1000);
+    mem.write32(kAxPbs + axpb::kRatio, 0x10000);
+    mem.write16(kAxPbs + axpb::kVolume, 0x8000);
+    mem.write16(kAxPbs + axpb::kMix + 0, 0x8000);
+    mem.write16(kAxPbs + axpb::kMix + 4, 0x8000);
+    // The command list ends with the output command naming the mix buffer.
+    const uint16_t list[] = {0x000B, 0x8000, 0x8012, 0x3000, 0x8012, 0x3460, 0x000E};
+    for (uint32_t i = 0; i < std::size(list); ++i) mem.write16(kCommandList + 2 * i, list[i]);
+
+    std::vector<std::vector<int16_t>> played;
+    system->audio().sink = [&](std::span<const int16_t> stereo) {
+        played.emplace_back(stereo.begin(), stereo.end());
+        if (played.size() == 2) kernel.stop("played two frames", false);
+    };
+    call("DSPAddTask", {kTask});
+    call("DSPSendMailToDSP", {0xBABE0000 | sizeof(list)});
+    call("DSPSendMailToDSP", {kCommandList});
+    call("AIInitDMA", {kMixBuffer & 0x1FFFFFFF, 4 * kAxFrameSamples});
+    call("AIStartDMA", {});
+    kernel.run();
+    EXPECT_FALSE(kernel.failed()) << kernel.stop_reason();
+
+    // The first frame plays the block before the DSP mixed into it; the second plays the
+    // mix, which the DSP stored big endian like the hardware.
+    ASSERT_EQ(played.size(), 2u);
+    EXPECT_EQ(played[0], std::vector<int16_t>(2 * kAxFrameSamples, 0));
+    EXPECT_EQ(mem.read16(kMixBuffer + 2), static_cast<uint16_t>(-3000));
+    ASSERT_EQ(played[1].size(), 2 * kAxFrameSamples);
+    for (uint32_t i = 0; i < kAxFrameSamples; ++i) {
+        EXPECT_EQ(played[1][2 * i], static_cast<int16_t>(100 * i - 3000)) << i;
+        EXPECT_EQ(played[1][2 * i + 1], static_cast<int16_t>(100 * i - 3000)) << i;
+    }
+    EXPECT_EQ(system->audio().stats.mixed_frames, 1u);
 }
 
 TEST_F(HleSystem, PadReadReportsTheGameCubeControllerInPortZero) {

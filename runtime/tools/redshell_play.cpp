@@ -11,7 +11,8 @@
 //   redshell_play --extracted build/extracted --generated build/generated
 //                 [--nand-dir build/nand] [--mod-dir DIR] [--controller gc|wiimote|both]
 //                 [--scale 1-4] [--fps uncapped|native|N] [--no-interpolate]
-//                 [--60hz | --50hz] [--widescreen | --4:3] [--vsync | --tear-free | --unlocked]
+//                 [--60hz | --50hz] [--widescreen | --4:3]
+//                 [--vsync | --tear-free | --allow-tearing | --unlocked]
 //                 [--size WxH] [--aspect auto|4:3|16:9] [--frames N]
 //                 [--press FIRST-LAST:BUTTON]... [--screenshot FRAME:PATH.png]... [--mute]
 
@@ -48,6 +49,7 @@ struct Arguments {
     uint32_t frames = 0;  // 0: until the window is closed
     bool vsync = false;
     bool tear_free = false;
+    bool allow_tearing = false;
     bool unlocked = false;
     uint32_t scale = 3;
     PresentRate rate;  // --fps, then --no-interpolate and --unlocked applied
@@ -80,9 +82,9 @@ std::string game_title(const std::filesystem::path& extracted) {
                  "%s\nusage: redshell_play --extracted DIR --generated DIR [--nand-dir DIR] [--mod-dir DIR]\n"
                  "                     [--controller gc|wiimote|both] [--scale 1-4] [--fps uncapped|native|N]\n"
                  "                     [--no-interpolate] [--60hz | --50hz] [--widescreen | --4:3]\n"
-                 "                     [--vsync | --tear-free | --unlocked] [--size WxH] [--aspect auto|4:3|16:9]\n"
-                 "                     [--frames N] [--press FIRST-LAST:BUTTON]... [--screenshot FRAME:PATH.png]...\n"
-                 "                     [--mute]\n",
+                 "                     [--vsync | --tear-free | --allow-tearing | --unlocked] [--size WxH]\n"
+                 "                     [--aspect auto|4:3|16:9] [--frames N] [--press FIRST-LAST:BUTTON]...\n"
+                 "                     [--screenshot FRAME:PATH.png]... [--mute]\n",
                  message.c_str());
     std::exit(2);
 }
@@ -123,6 +125,8 @@ Arguments parse(int argc, char** argv) {
             args.vsync = true;
         } else if (flag == "--tear-free") {
             args.tear_free = true;
+        } else if (flag == "--allow-tearing") {
+            args.allow_tearing = true;
         } else if (flag == "--unlocked") {
             args.unlocked = true;
         } else if (flag == "--scale") {
@@ -173,7 +177,9 @@ Arguments parse(int argc, char** argv) {
         }
     }
     if (args.options.extracted.empty() || args.options.generated.empty()) usage("--extracted and --generated are required");
-    if (args.vsync + args.tear_free + args.unlocked > 1) usage("--vsync, --tear-free and --unlocked exclude each other");
+    if (args.vsync + args.tear_free + args.allow_tearing + args.unlocked > 1) {
+        usage("--vsync, --tear-free, --allow-tearing and --unlocked exclude each other");
+    }
     args.rate = resolve_present_rate(args.rate, args.no_interpolate, args.unlocked);
     // A 16:9 console setting makes games render anamorphic frames for a 16:9 screen.
     if (!args.aspect) args.aspect = args.options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
@@ -192,9 +198,10 @@ int main(int argc, char** argv) {
 
     VkHost host;
     std::string error;
-    const PresentMode present_mode = args.vsync       ? PresentMode::Fifo
-                                     : args.tear_free ? PresentMode::Mailbox
-                                                      : PresentMode::Immediate;
+    // Mailbox by default: uncapped like immediate, but a frame never shows half of the next.
+    const PresentMode present_mode = args.vsync           ? PresentMode::Fifo
+                                     : args.allow_tearing ? PresentMode::Immediate
+                                                          : PresentMode::Mailbox;
     const VkHostConfig config{
         .title = "RedShell", .width = args.width, .height = args.height, .present_mode = present_mode};
     if (!host.init(config, &error)) {

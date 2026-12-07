@@ -91,12 +91,12 @@ struct AudioStats {
     uint32_t max_voices = 0;    // most voices running in one frame
     uint64_t started_voices = 0;  // voices found running that were not after the previous frame
     uint64_t ended_voices = 0;    // voices that stopped at the end of their data
-    int32_t peak = 0;           // largest absolute output sample
-    double sum_squares = 0;     // over every output sample, both channels
-    uint64_t samples = 0;       // output samples, both channels
+    int32_t peak = 0;           // largest absolute sample the AI played
+    double sum_squares = 0;     // over every played sample, both channels
+    uint64_t samples = 0;       // played samples, both channels
 };
 
-// Receives each mixed audio frame: interleaved stereo 16-bit samples at 32 kHz.
+// Receives each audio frame the AI plays: interleaved stereo 16-bit samples at 32 kHz.
 using AudioSink = std::function<void(std::span<const int16_t> stereo)>;
 
 struct AudioState {
@@ -104,8 +104,13 @@ struct AudioState {
     uint32_t dsp_task = 0;     // the AX task added to the DSP
     bool awaiting_command_list = false;
     bool frame_submitted = false;  // a command list is waiting for the DSP
+    uint32_t command_list = 0;     // the last command list mailed to the DSP
+    uint32_t dma_start = 0;        // the block AIInitDMA queued for the AI to play
+    uint32_t dma_length = 0;       // in bytes, a multiple of 32
     uint64_t frames = 0;           // AI DMA interrupts (3 ms audio frames)
     Kernel::EventId event = 0;
+    bool reported_missing_output = false;  // logged once: a command list without output
+    bool reported_long_block = false;      // logged once: a block longer than one frame
     AudioStats stats;
     std::vector<bool> running;  // per voice: running after the last mixed frame
     AudioSink sink;

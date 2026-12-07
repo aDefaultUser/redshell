@@ -54,8 +54,6 @@ struct PpcContext {
     uint32_t msr = 0;
     std::array<uint32_t, 8> gqr{};
     std::array<uint32_t, 16> sr{};
-    // Backing store for SPRs without a dedicated field (HID0-4, SRRx, SPRGx, DEC, WPAR, ...).
-    std::array<uint32_t, 1024> spr{};
     // Added to the host-derived time base so guest writes to TBL/TBU stick.
     int64_t timebase_offset = 0;
     uint32_t reservation_address = 0;

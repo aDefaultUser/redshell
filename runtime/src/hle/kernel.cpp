@@ -53,6 +53,7 @@ Kernel::Kernel(Memory& mem, const Config& config)
     : mem_(mem), config_(config), clock_(config.start_time), last_thread_run_(config.start_time) {
     if (g_kernel != nullptr) throw std::logic_error("only one Kernel may exist at a time");
     g_kernel = this;
+    reset_sprs();
     SystemHooks hooks;
     hooks.timebase = &virtual_timebase;
     hooks.set_timebase = &set_virtual_timebase;

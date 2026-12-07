@@ -248,6 +248,54 @@ TEST_F(AxMixer, AuxSendsReachTheCallbackBufferAndReturnsMixBack) {
     EXPECT_EQ(out[0], 0);
 }
 
+TEST(AxCommandList, TheOutputCommandNamesTheMixBuffer) {
+    Memory mem;
+    constexpr uint32_t kList = 0x80120000;
+    // An earlier command whose arguments contain an output opcode, then the output and END.
+    const uint16_t list[] = {0x0002, 0x000B, 0x0000, 0x0001, 0x000B, 0x8000, 0x802F, 0x7A20, 0x802F, 0x7EA0, 0x000E};
+    for (uint32_t i = 0; i < std::size(list); ++i) mem.write16(kList + 2 * i, list[i]);
+    EXPECT_EQ(ax_output_buffer(mem, kList), 0x802F7EA0u);
+
+    mem.write16(kList + 2 * 4, 0x000C);  // the other output mode's opcode
+    EXPECT_EQ(ax_output_buffer(mem, kList), 0x802F7EA0u);
+
+    mem.write16(kList + 2 * 9, 0x7EA8);  // a buffer the DSP could not write is no output
+    EXPECT_EQ(ax_output_buffer(mem, kList), 0u);
+    mem.write16(kList + 2 * 9, 0x7EA0);
+    mem.write16(kList + 2 * 10, 0x0000);  // nor is an output command that does not end the list
+    EXPECT_EQ(ax_output_buffer(mem, kList), 0u);
+    EXPECT_EQ(ax_output_buffer(mem, 0x7FFFFFF0), 0u);  // unmapped
+}
+
+TEST(AxCommandList, TheWiiRemoteOutputMayFollowTheOutputCommand) {
+    Memory mem;
+    constexpr uint32_t kList = 0x80120000;
+    const uint16_t list[] = {0x000B, 0x8000, 0x802F, 0x7A20, 0x802F, 0x7EA0,
+                             0x000D, 0x8030, 0x0000, 0x8030, 0x0100, 0x8030, 0x0200, 0x8030, 0x0300, 0x000E};
+    for (uint32_t i = 0; i < std::size(list); ++i) mem.write16(kList + 2 * i, list[i]);
+    EXPECT_EQ(ax_output_buffer(mem, kList), 0x802F7EA0u);
+    mem.write16(kList + 2 * 15, 0x0000);  // the remote output must still end the list
+    EXPECT_EQ(ax_output_buffer(mem, kList), 0u);
+}
+
+TEST(AxCommandList, ANullListHasNoOutputEvenOverMatchingLowMemory) {
+    Memory mem;
+    // Physical MEM1 starts at 0, so a null list must not scan it.
+    const uint16_t list[] = {0x000B, 0x8000, 0x802F, 0x7A20, 0x802F, 0x7EA0, 0x000E};
+    for (uint32_t i = 0; i < std::size(list); ++i) mem.write16(2 * i, list[i]);
+    EXPECT_EQ(ax_output_buffer(mem, 0x00000000), 0u);
+}
+
+TEST(AxCommandList, ANullBufferDoesNotEndTheScan) {
+    Memory mem;
+    constexpr uint32_t kList = 0x80120000;
+    // An earlier command's arguments look like an output to buffer 0 followed by END.
+    const uint16_t list[] = {0x0002, 0x000B, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x000E,
+                             0x000B, 0x8000, 0x802F, 0x7A20, 0x802F, 0x7EA0, 0x000E};
+    for (uint32_t i = 0; i < std::size(list); ++i) mem.write16(kList + 2 * i, list[i]);
+    EXPECT_EQ(ax_output_buffer(mem, kList), 0x802F7EA0u);
+}
+
 TEST(WavWriter, WritesAPcmHeaderWithTheFinalSizes) {
     const auto path = std::filesystem::temp_directory_path() / "redshell_test.wav";
     {

@@ -5,7 +5,8 @@
 namespace redshell::gx {
 
 // Positions arrive in clip space (XF runs on the CPU). Interpolated frames move each
-// vertex by the clip-space correction of its position matrix's motion slot.
+// vertex by the correction of its position matrix's motion slot, which takes (x, y, 1, w)
+// (see interpolator.h).
 const char* vertex_shader_source() {
     return R"(#version 450
 layout(location = 0) in vec4 a_position;
@@ -24,7 +25,8 @@ layout(location = 1) out vec4 v_color1;
 layout(location = 2) out vec3 v_tex[8];
 
 void main() {
-    gl_Position = motion.enabled.x != 0 ? motion.slots[min(a_slot, 9u)] * a_position : a_position;
+    gl_Position = motion.enabled.x != 0 ? motion.slots[min(a_slot, 9u)] * vec4(a_position.xy, 1.0, a_position.w)
+                                        : a_position;
     v_color0 = a_color0;
     v_color1 = a_color1;
     for (int i = 0; i < 8; ++i) v_tex[i] = a_tex[i];

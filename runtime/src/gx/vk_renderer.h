@@ -170,6 +170,9 @@ private:
         bool clear_color = false, clear_alpha = false, clear_depth = false, no_alpha = false;
         uint8_t clear_rgba[4] = {};
         float clear_z = 0;
+        // Recorded texture copies: replays redo it, because a later draw of the frame
+        // samples it or an earlier copy of the frame to the same destination was redone.
+        bool refresh_on_replay = false;
     };
     // The vertex shader's motion corrections (binding 1 of the uniform set).
     struct MotionBlock {
@@ -199,6 +202,7 @@ private:
         std::vector<DrawMotion> motion;
         std::vector<DrawUniforms> uniforms;
         std::vector<CopyCommand> copies;
+        std::unordered_map<uint32_t, uint32_t> latest_copy;  // texture copy destination -> index in copies
         std::vector<uint32_t> formats;
         uint32_t initial_format = UINT32_MAX;
         std::vector<Buffer> vertex_chunks;  // kept between frames
@@ -256,6 +260,8 @@ private:
     // Runs an EFB copy; a replay renders into existing targets only and leaves guest memory alone.
     void execute_copy(const CopyCommand& copy, bool replay);
     void apply_pixel_format(uint32_t format);
+    // A draw of the frame being recorded samples the texture copy at `address`.
+    void mark_copy_sampled(uint32_t address);
     // Ends the current recording (at a display copy) and starts the next one.
     void finish_recording();
     VkRect2D scaled(int32_t x, int32_t y, uint32_t w, uint32_t h) const;

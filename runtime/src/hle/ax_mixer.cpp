@@ -252,4 +252,28 @@ AxFrameResult mix_ax_frame(Memory& mem, const AxFrame& frame, std::span<int16_t,
     return result;
 }
 
+uint32_t ax_output_buffer(const Memory& mem, uint32_t command_list) {
+    // An output command (AX emits opcode 11 or 12 depending on its output mode) is the
+    // opcode, a flags word, the surround buffer and the stereo buffer (each a halfword
+    // pair). The list then ends, or sends the Wii Remote speakers' audio first: opcode 13
+    // and four buffer addresses. The scan checks the whole tail so command arguments do
+    // not pass for one.
+    constexpr uint16_t kOutputA = 11, kOutputB = 12, kRemoteOutput = 13, kEnd = 14;
+    constexpr uint32_t kOutputBytes = 12, kRemoteOutputBytes = 18, kMaxBytes = 4096;
+    constexpr uint32_t kBufferBytes = 4 * kAxFrameSamples;
+    if (command_list == 0) return 0;
+    for (uint32_t at = command_list; at - command_list < kMaxBytes; at += 2) {
+        if (!Memory::is_mapped(at, kOutputBytes + 2)) return 0;
+        const uint16_t op = mem.read16(at);
+        if (op != kOutputA && op != kOutputB) continue;
+        const uint32_t next = at + kOutputBytes;
+        const bool ends = mem.read16(next) == kEnd ||
+                          (mem.read16(next) == kRemoteOutput && Memory::is_mapped(next, kRemoteOutputBytes + 2) &&
+                           mem.read16(next + kRemoteOutputBytes) == kEnd);
+        const uint32_t buffer = mem.read32(at + 8);
+        if (ends && buffer != 0 && buffer % 32 == 0 && Memory::is_mapped(buffer, kBufferBytes)) return buffer;
+    }
+    return 0;
+}
+
 }  // namespace redshell::hle

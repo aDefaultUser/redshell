@@ -60,10 +60,12 @@ std::array<float, 4> transform(const DrawMotion& d, const float p[3], uint32_t s
     return {out[0].position[0], out[0].position[1], out[0].position[2], out[0].position[3]};
 }
 
+// What the vertex shader does: the correction applied to (x, y, 1, w), in single precision.
 std::array<float, 4> corrected(const Mat4& m, const std::array<float, 4>& v) {
+    const float input[4] = {v[0], v[1], 1.0f, v[3]};
     std::array<float, 4> out{};
     for (int r = 0; r < 4; ++r) {
-        for (int c = 0; c < 4; ++c) out[r] += m[c * 4 + r] * v[c];
+        for (int c = 0; c < 4; ++c) out[r] += m[c * 4 + r] * input[c];
     }
     return out;
 }
@@ -141,6 +143,39 @@ TEST(GxInterpolator, CorrectionsMoveVerticesToTheHalfwayPose) {
     plan_motion(a, b, matches, 1.0f, plan);
     EXPECT_EQ(plan.interpolated, 0u);
     EXPECT_EQ(plan.first[0], -1);
+}
+
+TEST(GxInterpolator, DistantGeometryKeepsItsDepthWhileTheCameraMovesAlongTheView) {
+    // A race camera (near 1.3, far 500000) moving 62 units a frame along its view, and a
+    // backdrop 130000 units away: its depth is within a millionth of the far plane, closer
+    // than the single-precision rounding of a correction that recovers the constant from z.
+    auto backdrop = [](float tz) {
+        DrawMotion d = perspective_draw(0, 10881.5f, 4480, tz);
+        const float p[6] = {1.05285f, 0, 1.92098f, 0, -2.60001e-06f, -1.3f};
+        const float v[6] = {304, -228, 1.40929e+07f, 646, 570, 1.67772e+07f};
+        std::copy(p, p + 6, d.projection);
+        std::copy(v, v + 6, d.viewport);
+        const float bounds[6] = {-25000, -25000, 0, 25000, 25000, 0};
+        std::copy(bounds, bounds + 6, d.bounds);
+        return d;
+    };
+    const DrawMotion prev = backdrop(-133810), curr = backdrop(-133872);
+    const std::vector<DrawMotion> a{prev}, b{curr};
+    for (const float alpha : {0.0f, 0.25f, 0.5f, 0.75f}) {
+        MotionPlan plan;
+        plan_motion(a, b, match_draws(a, b), alpha, plan);
+        ASSERT_GE(plan.first[0], 0) << alpha;
+        DrawMotion pose = curr;
+        interpolate_matrix(prev.matrices[0], curr.matrices[0], alpha, pose.matrices[0]);
+        for (const auto& p : {std::array<float, 3>{-25000, -25000, 0}, {25000, 3000, 0}, {0, 25000, 0}}) {
+            const auto moved = corrected(plan.corrections[plan.first[0]], transform(curr, p.data()));
+            const auto want = transform(pose, p.data());
+            ASSERT_GT(want[3], 0.0f);
+            EXPECT_NEAR(moved[2] / moved[3], want[2] / want[3], 5e-7) << alpha;  // a few float steps
+            EXPECT_NEAR(moved[0] / moved[3], want[0] / want[3], 1e-5) << alpha;
+            EXPECT_NEAR(moved[1] / moved[3], want[1] / want[3], 1e-5) << alpha;
+        }
+    }
 }
 
 TEST(GxInterpolator, TeleportsAndCutsSnapToTheNewestFrame) {

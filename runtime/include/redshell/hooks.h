@@ -46,6 +46,9 @@ void report_fault(const char* message, uint32_t address);
 inline constexpr uint64_t kTimebaseHz = 243'000'000 / 4;
 uint64_t read_timebase(const PpcContext& ctx);
 
+// SPRs without a dedicated PpcContext field are CPU-wide, shared by every context.
+// Zeroes them, as at power on, so one session or test does not see another's state.
+void reset_sprs();
 uint32_t mfspr(PpcContext& ctx, uint32_t spr);
 void mtspr(PpcContext& ctx, Memory& mem, uint32_t spr, uint32_t value);
 uint32_t mftb(const PpcContext& ctx, uint32_t tbr);
