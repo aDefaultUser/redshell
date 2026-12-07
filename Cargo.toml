@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = ["crates/redshell-disc", "crates/redshell-ppc", "crates/redshell-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+aes = "0.8"
+cbc = "0.1"
+sha1 = "0.10"
+anyhow = "1"
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+redshell-disc = { path = "crates/redshell-disc" }
+redshell-ppc = { path = "crates/redshell-ppc" }
+
+[profile.release]
+debug = 1

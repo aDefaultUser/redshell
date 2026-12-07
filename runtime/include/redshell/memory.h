@@ -1,0 +1,74 @@
+#pragma once
+
+// Flat big-endian guest memory.
+//
+// A 4 GiB host range is reserved so that host = base + guest_address for every
+// 32-bit guest address. MEM1 (24 MiB) and MEM2 (64 MiB) are mapped at their
+// cached (0x8/0x9), uncached (0xC/0xD) and physical (0x0/0x1) addresses, all
+// aliasing the same pages. Everything else stays inaccessible, so a stray guest
+// access faults instead of touching host memory.
+
+#include <bit>
+#include <cstdint>
+#include <cstring>
+#include <span>
+
+namespace redshell {
+
+class Memory {
+public:
+    static constexpr uint32_t kMem1Base = 0x80000000;
+    static constexpr uint32_t kMem1Size = 24u << 20;
+    static constexpr uint32_t kMem2Base = 0x90000000;
+    static constexpr uint32_t kMem2Size = 64u << 20;
+    static constexpr uint32_t kLockedCacheBase = 0xE0000000;
+    static constexpr uint32_t kLockedCacheSize = 16u << 10;
+
+    Memory();
+    ~Memory();
+    Memory(const Memory&) = delete;
+    Memory& operator=(const Memory&) = delete;
+
+    uint8_t* host(uint32_t address) { return base_ + address; }
+    const uint8_t* host(uint32_t address) const { return base_ + address; }
+
+    // True when [address, address + size) is entirely backed by RAM.
+    static bool is_mapped(uint32_t address, uint32_t size);
+
+    uint8_t read8(uint32_t address) const { return base_[address]; }
+    uint16_t read16(uint32_t address) const { return __builtin_bswap16(load<uint16_t>(address)); }
+    uint32_t read32(uint32_t address) const { return __builtin_bswap32(load<uint32_t>(address)); }
+    uint64_t read64(uint32_t address) const { return __builtin_bswap64(load<uint64_t>(address)); }
+    float read_f32(uint32_t address) const { return std::bit_cast<float>(read32(address)); }
+    double read_f64(uint32_t address) const { return std::bit_cast<double>(read64(address)); }
+
+    // Narrow writes take the full register and keep the low bits, like stb/sth.
+    void write8(uint32_t address, uint32_t value) { base_[address] = static_cast<uint8_t>(value); }
+    void write16(uint32_t address, uint32_t value) { store(address, __builtin_bswap16(static_cast<uint16_t>(value))); }
+    void write32(uint32_t address, uint32_t value) { store(address, __builtin_bswap32(value)); }
+    void write64(uint32_t address, uint64_t value) { store(address, __builtin_bswap64(value)); }
+    void write_f32(uint32_t address, float value) { write32(address, std::bit_cast<uint32_t>(value)); }
+    void write_f64(uint32_t address, double value) { write64(address, std::bit_cast<uint64_t>(value)); }
+
+    // Bounds-checked bulk copies for loaders and devices; return false if unmapped.
+    bool copy_in(uint32_t address, std::span<const uint8_t> bytes);
+    bool copy_out(uint32_t address, std::span<uint8_t> bytes) const;
+
+private:
+    template <typename T>
+    T load(uint32_t address) const {
+        T value;
+        std::memcpy(&value, base_ + address, sizeof(T));
+        return value;
+    }
+    template <typename T>
+    void store(uint32_t address, T value) {
+        std::memcpy(base_ + address, &value, sizeof(T));
+    }
+
+    uint8_t* base_ = nullptr;
+    int mem1_fd_ = -1;
+    int mem2_fd_ = -1;
+};
+
+}  // namespace redshell

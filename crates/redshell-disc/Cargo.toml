@@ -1,0 +1,11 @@
+[package]
+name = "redshell-disc"
+description = "Wii disc image parser, partition decryptor, FST reader and Yaz0 decompressor"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aes.workspace = true
+cbc.workspace = true
+sha1.workspace = true
+thiserror.workspace = true

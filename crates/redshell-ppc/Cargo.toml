@@ -1,0 +1,11 @@
+[package]
+name = "redshell-ppc"
+description = "DOL/REL loading, PowerPC 750CL (Broadway) decoding and C++20 static lifting"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+redshell-disc.workspace = true

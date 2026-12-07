@@ -1,0 +1,17 @@
+[package]
+name = "redshell-cli"
+description = "RedShell command line: inspect, extract and lift Wii discs"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "redshell"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+redshell-disc.workspace = true
+redshell-ppc.workspace = true

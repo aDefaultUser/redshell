@@ -1,0 +1,32 @@
+# Build output: extracted disc data, generated C++, CMake and Cargo artifacts.
+/build/
+/target/
+/out/
+/cmake-build-*/
+
+# Never track disc images or console keys.
+*.iso
+*.wbfs
+*.rvz
+*.wia
+*.ciso
+*.gcm
+*.nkit.*
+/keys/*
+!/keys/README.md
+
+# Never track raw game binaries or archives that may be copied around by hand.
+*.dol
+*.rel
+*.szs
+*.arc
+*.brres
+*.bin
+*.img
+
+# Editor/OS noise.
+.vscode/
+.idea/
+.cache/
+compile_commands.json
+.DS_Store

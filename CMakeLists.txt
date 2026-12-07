@@ -1,0 +1,61 @@
+cmake_minimum_required(VERSION 3.25)
+project(redshell LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(REDSHELL_BUILD_TESTS "Build the runtime unit tests" ON)
+set(REDSHELL_GENERATED_DIR "" CACHE PATH "Output directory of `redshell lift` to build and link")
+
+find_package(SDL3 CONFIG REQUIRED)
+find_package(Vulkan REQUIRED)
+
+# Core runtime used by lifted code: CPU state, memory, helpers, dispatch, VFS.
+add_library(redshell_runtime STATIC
+    runtime/src/dispatch.cpp
+    runtime/src/fpu.cpp
+    runtime/src/hooks.cpp
+    runtime/src/memory.cpp
+    runtime/src/ops.cpp
+    runtime/src/vfs.cpp
+)
+target_include_directories(redshell_runtime PUBLIC runtime/include)
+target_compile_options(redshell_runtime PRIVATE -Wall -Wextra)
+
+# Native Vulkan + SDL3 host scaffold.
+add_library(redshell_host STATIC runtime/src/vk_host.cpp)
+target_link_libraries(redshell_host PUBLIC redshell_runtime Vulkan::Vulkan SDL3::SDL3)
+# Vulkan structs are initialized as `{sType}`, leaving the remaining fields zeroed.
+target_compile_options(redshell_host PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+
+# Opens a window and presents cleared frames: `redshell_vk_smoke [frames]`.
+add_executable(redshell_vk_smoke runtime/tools/vk_smoke.cpp)
+target_link_libraries(redshell_vk_smoke PRIVATE redshell_host)
+
+if(REDSHELL_BUILD_TESTS)
+    enable_testing()
+    find_package(GTest CONFIG REQUIRED)
+    add_executable(redshell_tests
+        runtime/tests/test_fpu.cpp
+        runtime/tests/test_lifted.cpp
+        runtime/tests/test_memory.cpp
+        runtime/tests/test_ops.cpp
+        runtime/tests/test_vfs.cpp
+        runtime/tests/test_vk_host.cpp
+        runtime/tests/fixtures/sample_guest/dispatch_table.cpp
+        runtime/tests/fixtures/sample_guest/shard_0000.cpp
+    )
+    target_include_directories(redshell_tests PRIVATE runtime/tests)
+    target_link_libraries(redshell_tests PRIVATE redshell_runtime redshell_host GTest::gtest_main)
+    include(GoogleTest)
+    gtest_discover_tests(redshell_tests)
+endif()
+
+if(REDSHELL_GENERATED_DIR)
+    # Builds the lifted game as `redshell_guest` and links a small checker against it.
+    add_subdirectory(${REDSHELL_GENERATED_DIR} ${CMAKE_BINARY_DIR}/guest)
+    add_executable(redshell_guest_check runtime/tools/guest_check.cpp)
+    target_link_libraries(redshell_guest_check PRIVATE redshell_guest)
+endif()
