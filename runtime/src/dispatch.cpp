@@ -24,6 +24,7 @@ GuestFunction lookup(uint32_t address) {
     if (const GuestFunction function = find_function(address)) return function;
     char message[96];
     std::snprintf(message, sizeof(message), "indirect branch to %08X: no lifted function starts there", address);
+    report_fault(message, address);
     throw GuestFault(message, address);
 }
 

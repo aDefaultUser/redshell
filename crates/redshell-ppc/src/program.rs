@@ -1,7 +1,7 @@
 //! The combined guest program: DOL plus pinned, relocated RELs, symbols and patches.
 
 use crate::dol::Dol;
-use crate::manifest::Manifest;
+use crate::manifest::{HleOverride, Manifest};
 use crate::rel::{Rel, RelLayout};
 use crate::symbols::{parse_symbols, SymbolKind};
 use crate::{Error, Result, Section, SectionKind};
@@ -25,6 +25,37 @@ pub struct ModuleInfo {
     pub symbols: usize,
 }
 
+/// A DOL text or data section as the runtime loader copies it from the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DolSegment {
+    pub file_offset: u32,
+    pub address: u32,
+    pub size: u32,
+    pub code: bool,
+}
+
+/// A REL linked at its pinned address, with the metadata the runtime's `OSLink` needs.
+#[derive(Debug, Clone)]
+pub struct LoadedRel {
+    pub name: String,
+    pub id: u32,
+    pub base: u32,
+    pub bss: u32,
+    pub bss_size: u32,
+    pub prolog: Option<u32>,
+    pub epilog: Option<u32>,
+    pub unresolved: Option<u32>,
+    /// The module file with every relocation applied, as it must be placed at `base`.
+    pub image: Vec<u8>,
+}
+
+impl LoadedRel {
+    /// File name of the relocated image written next to the generated code.
+    pub fn image_file_name(&self) -> String {
+        format!("{}.{:08X}.bin", self.name, self.base)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Program {
     pub sections: Vec<Section>,
@@ -38,8 +69,17 @@ pub struct Program {
     /// `(site, target)` for unrelocated data words that look like code addresses (heuristic).
     pub scanned_code_pointers: Vec<(u32, u32)>,
     pub modules: Vec<ModuleInfo>,
-    /// Relocated REL images as they must be placed in guest memory: (file name, base, bytes).
-    pub relocated_images: Vec<(String, u32, Vec<u8>)>,
+    /// DOL sections with their file offsets, plus the DOL BSS range.
+    pub dol_segments: Vec<DolSegment>,
+    pub dol_bss: (u32, u32),
+    /// Linked REL modules in manifest order.
+    pub rels: Vec<LoadedRel>,
+    /// Manifest patches, which the runtime re-applies after loading the unpatched DOL.
+    pub patches: Vec<(u32, u32)>,
+    /// HLE overrides resolved to function addresses (address -> runtime handler name).
+    pub hle: BTreeMap<u32, String>,
+    /// HLE names from the manifest that matched no function symbol.
+    pub hle_unresolved: Vec<String>,
 }
 
 fn read(path: &Path) -> Result<Vec<u8>> {
@@ -60,6 +100,18 @@ impl Program {
         let dol_path = manifest.resolve(&manifest.dol.path);
         let dol = Dol::parse(&read(&dol_path)?)?;
         let mut program = Self::from_sections(dol.sections.clone(), dol.entry);
+        program.dol_segments = dol
+            .sections
+            .iter()
+            .zip(&dol.file_offsets)
+            .map(|(s, &file_offset)| DolSegment {
+                file_offset,
+                address: s.address,
+                size: s.size,
+                code: s.kind == SectionKind::Code,
+            })
+            .collect();
+        program.dol_bss = (dol.bss_address, dol.bss_size);
         if dol.bss_size != 0 {
             program.sections.push(Section {
                 name: "bss".into(),
@@ -123,7 +175,17 @@ impl Program {
                     rel_section_index(section).and_then(|i| rel.section_address(layout, i)).map(|base| base + addr)
                 })?;
             }
-            program.relocated_images.push((info.name.clone(), spec.base, linked.image));
+            program.rels.push(LoadedRel {
+                name: info.name.clone(),
+                id: rel.id,
+                base: spec.base,
+                bss: layout.bss,
+                bss_size: info.bss.1,
+                prolog: linked.prolog,
+                epilog: linked.epilog,
+                unresolved: linked.unresolved,
+                image: linked.image,
+            });
             program.modules.push(info);
         }
 
@@ -131,7 +193,9 @@ impl Program {
         // too, so the runtime loads exactly the bytes that were lifted.
         for patch in &manifest.patches {
             program.apply_patch(patch.address, &patch.words)?;
+            program.patches.extend((0u32..).zip(&patch.words).map(|(i, &word)| (patch.address + i * 4, word)));
         }
+        program.resolve_hle(&manifest.hle)?;
         // Data words in the DOL have no relocation info, so scan them for DOL code addresses.
         program.scanned_code_pointers = scan_data_for_code_pointers(&program.sections[..dol_sections]);
         Ok(program)
@@ -139,6 +203,50 @@ impl Program {
 
     pub fn from_sections(sections: Vec<Section>, entry: u32) -> Self {
         Self { sections, entry, ..Self::default() }
+    }
+
+    /// Maps HLE overrides to function entry points, which become analysis entries.
+    /// Names without a matching function symbol are recorded in `hle_unresolved`.
+    pub fn resolve_hle(&mut self, overrides: &[HleOverride]) -> Result<()> {
+        let mut by_name: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
+        for (&address, symbol) in &self.functions {
+            by_name.entry(symbol.name.as_str()).or_default().push(address);
+        }
+        let mut resolved = BTreeMap::new();
+        for entry in overrides {
+            HleOverride::validate_name(&entry.name)?;
+            let address = match (entry.address, by_name.get(entry.name.as_str()).map(Vec::as_slice)) {
+                (Some(address), _) => address,
+                (None, Some([address])) => *address,
+                (None, Some(addresses)) => {
+                    return Err(Error::Manifest(format!(
+                        "HLE name `{}` matches {} functions; give its address explicitly",
+                        entry.name,
+                        addresses.len()
+                    )))
+                }
+                (None, None) => {
+                    if !self.hle_unresolved.contains(&entry.name) {
+                        self.hle_unresolved.push(entry.name.clone());
+                    }
+                    continue;
+                }
+            };
+            if !self.is_code(address) || address % 4 != 0 {
+                return Err(Error::Manifest(format!("HLE `{}` at {address:#010x} is not code", entry.name)));
+            }
+            if let Some(previous) = resolved.insert(address, entry.name.clone()) {
+                if previous != entry.name {
+                    return Err(Error::Manifest(format!(
+                        "HLE names `{previous}` and `{}` both resolve to {address:#010x}",
+                        entry.name
+                    )));
+                }
+            }
+        }
+        self.extra_entries.extend(resolved.keys().copied());
+        self.hle = resolved;
+        Ok(())
     }
 
     fn add_symbols(&mut self, text: &str, resolve: impl Fn(&str, u32) -> Option<u32>) -> Result<usize> {
@@ -168,9 +276,9 @@ impl Program {
                 .ok_or_else(outside)?;
             let offset = (at - section.address) as usize;
             section.data[offset..offset + 4].copy_from_slice(&word.to_be_bytes());
-            for (_, base, image) in &mut self.relocated_images {
-                let Some(offset) = at.checked_sub(*base).map(|o| o as usize) else { continue };
-                if let Some(bytes) = image.get_mut(offset..offset + 4) {
+            for rel in &mut self.rels {
+                let Some(offset) = at.checked_sub(rel.base).map(|o| o as usize) else { continue };
+                if let Some(bytes) = rel.image.get_mut(offset..offset + 4) {
                     bytes.copy_from_slice(&word.to_be_bytes());
                 }
             }
@@ -246,6 +354,7 @@ mod tests {
                 symbols: Some("rel.txt".into()),
             }],
             patches: Vec::new(),
+            hle: Vec::new(),
         }
     }
 
@@ -266,7 +375,14 @@ mod tests {
         assert!(program.scanned_code_pointers.contains(&(0x8000_5000, 0x8000_4004)));
         assert!(program.code_pointers.iter().any(|&(_, t)| t == rel_text + 4));
         assert_eq!(program.modules.len(), 2);
-        assert_eq!(program.relocated_images[0].1, REL_BASE);
+        let rel = &program.rels[0];
+        assert_eq!((rel.base, rel.id, rel.bss_size), (REL_BASE, 7, 0x40));
+        assert_eq!(rel.image_file_name(), format!("mod.rel.{REL_BASE:08X}.bin"));
+        assert_eq!(program.dol_segments.len(), 2);
+        assert_eq!(
+            program.dol_segments[0],
+            DolSegment { file_offset: 0x100, address: 0x8000_4000, size: 8, code: true }
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -282,15 +398,40 @@ mod tests {
         ];
         let program = Program::load(&manifest).unwrap();
         assert_eq!(program.word(rel_text + 4), Some(0x6000_0000));
-        let (_, base, image) = &program.relocated_images[0];
+        let (base, image) = (program.rels[0].base, &program.rels[0].image);
         let at = (rel_text + 4 - base) as usize;
         assert_eq!(image[at..at + 4], 0x6000_0000u32.to_be_bytes());
         // The relocated branch before the patch is unchanged in both copies.
         let first = (rel_text - base) as usize;
-        assert_eq!(image[first..first + 4], unpatched.relocated_images[0].2[first..first + 4]);
+        assert_eq!(image[first..first + 4], unpatched.rels[0].image[first..first + 4]);
         assert_eq!(program.scanned_code_pointers, vec![(0x8000_5000, 0x8000_4000)]);
+        assert_eq!(program.patches, vec![(rel_text + 4, 0x6000_0000), (0x8000_5000, 0x8000_4000)]);
 
         manifest.patches = vec![Patch { address: 0x8000_6000, words: vec![0], comment: None }];
+        assert!(Program::load(&manifest).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn resolves_hle_overrides_by_name_or_address() {
+        let dir = test_dir("hle");
+        let mut manifest = write_test_modules(&dir);
+        manifest.hle = vec![
+            HleOverride { name: "f".into(), address: None },
+            HleOverride { name: "Explicit".into(), address: Some(0x8000_4004) },
+            HleOverride { name: "Missing".into(), address: None },
+            HleOverride { name: "Missing".into(), address: None },
+        ];
+        let program = Program::load(&manifest).unwrap();
+        assert_eq!(program.hle, BTreeMap::from([(0x8000_4000, "f".into()), (0x8000_4004, "Explicit".into())]));
+        assert_eq!(program.hle_unresolved, vec!["Missing".to_string()]);
+        assert!(program.extra_entries.contains(&0x8000_4004));
+
+        // Names end up in generated C++, so a manifest cannot smuggle in a line break.
+        manifest.hle = vec![HleOverride { name: "f\nint injected;".into(), address: Some(0x8000_4004) }];
+        assert!(Program::load(&manifest).is_err());
+
+        manifest.hle = vec![HleOverride { name: "Data".into(), address: Some(0x8000_5000) }];
         assert!(Program::load(&manifest).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }

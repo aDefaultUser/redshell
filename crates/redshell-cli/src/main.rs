@@ -6,7 +6,7 @@ use redshell_disc::{load_common_key, yaz0, Partition, WiiDisc};
 use redshell_ppc::analysis::analyze;
 use redshell_ppc::codegen::{generate, CodegenOptions, BANNER};
 use redshell_ppc::dol::Dol;
-use redshell_ppc::manifest::Manifest;
+use redshell_ppc::manifest::{HleOverride, Manifest};
 use redshell_ppc::program::Program;
 use redshell_ppc::rel::Rel;
 use redshell_ppc::symbols::parse_u32;
@@ -72,6 +72,9 @@ enum Command {
         /// Emit code even if unsupported instructions are found (they become runtime traps).
         #[arg(long)]
         allow_unsupported: bool,
+        /// HLE override list (`Name` or `0xADDRESS Name` per line), added to the manifest's list.
+        #[arg(long)]
+        hle: Option<PathBuf>,
     },
 }
 
@@ -93,8 +96,9 @@ fn main() -> Result<()> {
             shard_size,
             manifest,
             allow_unsupported,
+            hle,
         } => {
-            let manifest = match manifest {
+            let mut manifest = match manifest {
                 Some(path) => Manifest::load(&path)?,
                 None => {
                     let mut m = Manifest::for_extracted_dir(&extracted, rel_base);
@@ -104,6 +108,10 @@ fn main() -> Result<()> {
                     m
                 }
             };
+            if let Some(path) = hle {
+                let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+                manifest.hle.extend(HleOverride::parse_list(&text)?);
+            }
             lift(&manifest, &out, shard_size, allow_unsupported)
         }
     }
@@ -297,6 +305,16 @@ fn report(analysis: &redshell_ppc::analysis::Analysis) -> String {
     out
 }
 
+/// Writes only when the contents differ, so re-lifting keeps the timestamps of unchanged
+/// shards and an incremental build recompiles just what changed.
+fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<bool> {
+    if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
+        return Ok(false);
+    }
+    write_file(path, bytes)?;
+    Ok(true)
+}
+
 fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -304,15 +322,15 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
     std::fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))
 }
 
-/// Removes generated sources left by earlier runs (for example with more shards).
-/// Only files this tool wrote, recognized by name and banner, are deleted.
-fn remove_stale_sources(out: &Path) -> Result<()> {
+/// Removes generated sources left by earlier runs (for example with more shards) that
+/// are not part of `keep`. Only files this tool wrote, recognized by name and banner, are deleted.
+fn remove_stale_sources(out: &Path, keep: &[&str]) -> Result<()> {
     for entry in std::fs::read_dir(out)? {
         let path = entry?.path();
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        let generated_name = matches!(name, "functions.h" | "dispatch_table.cpp")
+        let generated_name = matches!(name, "functions.h" | "dispatch_table.cpp" | "guest_layout.cpp")
             || (name.starts_with("shard_") && name.ends_with(".cpp"));
-        if generated_name && path.is_file() && starts_with_banner(&path)? {
+        if generated_name && !keep.contains(&name) && path.is_file() && starts_with_banner(&path)? {
             std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
         }
     }
@@ -353,6 +371,10 @@ fn lift(manifest: &Manifest, out: &Path, shard_size: usize, allow_unsupported: b
     println!("  unreached invalid words: {}", s.unreached_invalid_words);
     println!("  bad branch targets:      {}", analysis.bad_targets.len());
     println!("  unsupported instructions: {}", analysis.unsupported.len());
+    println!("  HLE overrides:           {}", program.hle.len());
+    if !program.hle_unresolved.is_empty() {
+        println!("  HLE names without a function symbol (skipped): {}", program.hle_unresolved.join(", "));
+    }
     for u in analysis.unsupported.iter().take(50) {
         println!("    {:#010x}: {:#010x} (primary opcode {})", u.address, u.word, u.word >> 26);
     }
@@ -369,25 +391,27 @@ fn lift(manifest: &Manifest, out: &Path, shard_size: usize, allow_unsupported: b
     let gen_started = Instant::now();
     let files = generate(&program, &analysis, &CodegenOptions { shard_size, ..CodegenOptions::default() })?;
     if out.exists() {
-        remove_stale_sources(out)?;
+        let keep: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+        remove_stale_sources(out, &keep)?;
     }
     std::fs::create_dir_all(out)?;
-    let mut bytes = 0;
+    let (mut bytes, mut changed) = (0, 0);
     for file in &files {
         bytes += file.contents.len();
-        write_file(&out.join(&file.name), file.contents.as_bytes())?;
+        changed += usize::from(write_if_changed(&out.join(&file.name), file.contents.as_bytes())?);
     }
-    for (name, base, image) in &program.relocated_images {
-        write_file(&out.join(format!("{name}.{base:08X}.bin")), image)?;
+    for rel in &program.rels {
+        write_if_changed(&out.join(rel.image_file_name()), &rel.image)?;
     }
     manifest.save(&out.join("manifest.json"))?;
     write_file(&out.join("lift_report.txt"), report(&analysis).as_bytes())?;
     let shards = files.iter().filter(|f| f.name.starts_with("shard_")).count();
     println!(
-        "Generated {} files ({} shards, {:.1} MiB of C++) in {:.2?}; total {:.2?}",
+        "Generated {} files ({} shards, {:.1} MiB of C++, {} changed) in {:.2?}; total {:.2?}",
         files.len(),
         shards,
         bytes as f64 / (1 << 20) as f64,
+        changed,
         gen_started.elapsed(),
         started.elapsed()
     );
@@ -410,11 +434,22 @@ mod tests {
         std::fs::write(dir.join("hooks.cpp"), &generated).unwrap();
         std::fs::write(dir.join("notes.h"), "").unwrap();
 
-        remove_stale_sources(&dir).unwrap();
+        remove_stale_sources(&dir, &["functions.h"]).unwrap();
         let mut left: Vec<_> =
             std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         left.sort();
-        assert_eq!(left, ["hooks.cpp", "notes.h", "shard_0008.cpp"]);
+        assert_eq!(left, ["functions.h", "hooks.cpp", "notes.h", "shard_0008.cpp"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unchanged_files_are_not_rewritten() {
+        let dir = std::env::temp_dir().join(format!("redshell-cli-write-{}", std::process::id()));
+        let path = dir.join("shard_0000.cpp");
+        assert!(write_if_changed(&path, b"a").unwrap());
+        assert!(!write_if_changed(&path, b"a").unwrap());
+        assert!(write_if_changed(&path, b"b").unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"b");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

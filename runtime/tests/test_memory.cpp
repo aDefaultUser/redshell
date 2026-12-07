@@ -79,3 +79,13 @@ TEST(MemoryDeathTest, UnmappedAccessFaultsInsteadOfCorruptingHostMemory) {
         },
         "");
 }
+
+TEST(Memory, HardwareScratchPagesAcceptStoresButAreNotRam) {
+    Memory mem;
+    mem.map_hardware_scratch();
+    mem.write32(0xCC008000, 0x61000000);  // GX write-gather pipe
+    mem.write16(0xCD006C00, 0x1234);
+    EXPECT_EQ(mem.read16(0xCD006C00), 0x1234u);
+    EXPECT_EQ(mem.read32(0xCD800000 + Memory::kHardwareBlockSize - 4), 0u);
+    EXPECT_FALSE(Memory::is_mapped(0xCC008000, 4));
+}

@@ -17,12 +17,36 @@ add_library(redshell_runtime STATIC
     runtime/src/dispatch.cpp
     runtime/src/fpu.cpp
     runtime/src/hooks.cpp
+    runtime/src/loader.cpp
     runtime/src/memory.cpp
     runtime/src/ops.cpp
     runtime/src/vfs.cpp
+    runtime/src/hle/registry.cpp
 )
 target_include_directories(redshell_runtime PUBLIC runtime/include)
 target_compile_options(redshell_runtime PRIVATE -Wall -Wextra)
+
+# Clean-room high-level emulation of the Revolution OS and devices (runtime/src/hle).
+add_library(redshell_hle STATIC
+    runtime/src/hle/abi.cpp
+    runtime/src/hle/audio.cpp
+    runtime/src/hle/diagnostics.cpp
+    runtime/src/hle/dvd.cpp
+    runtime/src/hle/fiber.cpp
+    runtime/src/hle/format.cpp
+    runtime/src/hle/gx.cpp
+    runtime/src/hle/input.cpp
+    runtime/src/hle/ios.cpp
+    runtime/src/hle/kernel.cpp
+    runtime/src/hle/nand.cpp
+    runtime/src/hle/os_system.cpp
+    runtime/src/hle/os_thread.cpp
+    runtime/src/hle/system.cpp
+    runtime/src/hle/vi.cpp
+)
+target_include_directories(redshell_hle PUBLIC runtime/src)
+target_link_libraries(redshell_hle PUBLIC redshell_runtime ${CMAKE_DL_LIBS})
+target_compile_options(redshell_hle PRIVATE -Wall -Wextra)
 
 # Native Vulkan + SDL3 host scaffold.
 add_library(redshell_host STATIC runtime/src/vk_host.cpp)
@@ -39,16 +63,22 @@ if(REDSHELL_BUILD_TESTS)
     find_package(GTest CONFIG REQUIRED)
     add_executable(redshell_tests
         runtime/tests/test_fpu.cpp
+        runtime/tests/test_hle_devices.cpp
+        runtime/tests/test_hle_kernel.cpp
         runtime/tests/test_lifted.cpp
+        runtime/tests/test_loader.cpp
         runtime/tests/test_memory.cpp
         runtime/tests/test_ops.cpp
         runtime/tests/test_vfs.cpp
         runtime/tests/test_vk_host.cpp
         runtime/tests/fixtures/sample_guest/dispatch_table.cpp
+        runtime/tests/fixtures/sample_guest/guest_layout.cpp
         runtime/tests/fixtures/sample_guest/shard_0000.cpp
     )
     target_include_directories(redshell_tests PRIVATE runtime/tests)
-    target_link_libraries(redshell_tests PRIVATE redshell_runtime redshell_host GTest::gtest_main)
+    target_compile_definitions(redshell_tests PRIVATE
+        REDSHELL_HLE_IMPORTS="${CMAKE_CURRENT_SOURCE_DIR}/runtime/hle/imports.txt")
+    target_link_libraries(redshell_tests PRIVATE redshell_hle redshell_host GTest::gtest_main)
     include(GoogleTest)
     gtest_discover_tests(redshell_tests)
 endif()
@@ -58,4 +88,10 @@ if(REDSHELL_GENERATED_DIR)
     add_subdirectory(${REDSHELL_GENERATED_DIR} ${CMAKE_BINARY_DIR}/guest)
     add_executable(redshell_guest_check runtime/tools/guest_check.cpp)
     target_link_libraries(redshell_guest_check PRIVATE redshell_guest)
+
+    # Headless boot of the lifted game. Exported symbols let diagnostics name guest frames.
+    add_executable(redshell_boot runtime/tools/redshell_boot.cpp)
+    target_link_libraries(redshell_boot PRIVATE redshell_guest redshell_hle)
+    target_compile_options(redshell_boot PRIVATE -Wall -Wextra)
+    set_target_properties(redshell_boot PROPERTIES ENABLE_EXPORTS ON)
 endif()

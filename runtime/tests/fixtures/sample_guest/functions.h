@@ -19,5 +19,7 @@ void fn_80003160(PpcContext& ctx, Memory& mem);
 std::span<const FunctionEntry> function_table();
 // Installs function_table() as the runtime's indirect-call table.
 void register_functions();
+// Load layout, patches, HLE imports and function names of the lifted image.
+const GuestLayout& guest_layout();
 
 }  // namespace redshell::guest

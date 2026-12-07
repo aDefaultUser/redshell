@@ -67,6 +67,12 @@ Memory::Memory() {
     }
 }
 
+void Memory::map_hardware_scratch() {
+    for (const uint32_t block : kHardwareBlocks) {
+        if (mprotect(base_ + block, kHardwareBlockSize, PROT_READ | PROT_WRITE) != 0) fail("hardware scratch");
+    }
+}
+
 Memory::~Memory() { release(base_, mem1_fd_, mem2_fd_); }
 
 bool Memory::is_mapped(uint32_t address, uint32_t size) {

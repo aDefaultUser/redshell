@@ -8,7 +8,7 @@ use crate::decode::{Ins, Opcode};
 use crate::disasm::{branch_target, disasm};
 use crate::program::Program;
 use crate::{Error, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 #[derive(Debug, Clone)]
@@ -38,12 +38,25 @@ pub fn function_name(address: u32) -> String {
     format!("fn_{address:08X}")
 }
 
+/// Name of the lifted body of an HLE-overridden function, which handlers may call.
+pub fn original_name(address: u32) -> String {
+    format!("orig_{address:08X}")
+}
+
 pub fn generate(program: &Program, analysis: &Analysis, options: &CodegenOptions) -> Result<Vec<GeneratedFile>> {
     if !options.allow_unsupported && !analysis.unsupported.is_empty() {
         return Err(Error::Lift(format!("{} unsupported instructions", analysis.unsupported.len())));
     }
     let starts = analysis.function_starts();
-    let mut files = vec![header_file(analysis), dispatch_file(analysis)];
+    if let Some(address) = program.hle.keys().find(|a| !starts.contains(a)) {
+        return Err(Error::Lift(format!("HLE override {address:#010x} is not a function entry")));
+    }
+    for name in program.hle.values() {
+        crate::manifest::HleOverride::validate_name(name)?;
+    }
+    // HLE slots are numbered in address order; the runtime binds handlers to them by name.
+    let slots: BTreeMap<u32, usize> = program.hle.keys().enumerate().map(|(slot, &a)| (a, slot)).collect();
+    let mut files = vec![header_file(program, analysis), dispatch_file(analysis), layout_file(program)];
 
     let mut shards: Vec<Vec<&Function>> = vec![Vec::new()];
     let mut shard_instructions = 0;
@@ -65,7 +78,14 @@ pub fn generate(program: &Program, analysis: &Analysis, options: &CodegenOptions
         out.push_str("#include \"functions.h\"\n\nnamespace redshell::guest {\n");
         for function in functions {
             out.push('\n');
-            out.push_str(&lift_function(program, analysis, &starts, function));
+            match slots.get(&function.start) {
+                Some(&slot) => {
+                    let name = original_name(function.start);
+                    out.push_str(&lift_function_as(program, analysis, &starts, function, &name));
+                    out.push_str(&hle_trampoline(function.start, slot, &program.hle[&function.start]));
+                }
+                None => out.push_str(&lift_function(program, analysis, &starts, function)),
+            }
         }
         out.push_str("\n}  // namespace redshell::guest\n");
         files.push(GeneratedFile { name: format!("shard_{index:04}.cpp"), contents: out });
@@ -74,18 +94,124 @@ pub fn generate(program: &Program, analysis: &Analysis, options: &CodegenOptions
     Ok(files)
 }
 
-fn header_file(analysis: &Analysis) -> GeneratedFile {
+/// `fn_X` for an overridden function: the runtime handler bound to `slot` runs instead
+/// of the lifted body, for direct, tail and indirect calls alike.
+fn hle_trampoline(address: u32, slot: usize, name: &str) -> String {
+    format!(
+        "\n// HLE: {name} (lifted body: {})\nvoid {}(PpcContext& ctx, Memory& mem) {{ hle_call({slot}, ctx, mem); }}\n",
+        original_name(address),
+        function_name(address)
+    )
+}
+
+fn header_file(program: &Program, analysis: &Analysis) -> GeneratedFile {
     let mut out = String::from(BANNER);
     out.push_str("#pragma once\n\n#include <redshell/runtime.h>\n\n#include <span>\n\nnamespace redshell::guest {\n\n");
     for f in &analysis.functions {
         let _ = writeln!(out, "void {}(PpcContext& ctx, Memory& mem);", function_name(f.start));
     }
+    if !program.hle.is_empty() {
+        out.push_str("\n// Lifted bodies of HLE-overridden functions.\n");
+        for &address in program.hle.keys() {
+            let _ = writeln!(out, "void {}(PpcContext& ctx, Memory& mem);", original_name(address));
+        }
+    }
     out.push_str(
         "\n// Every lifted function, sorted by guest address.\nstd::span<const FunctionEntry> function_table();\n",
     );
     out.push_str("// Installs function_table() as the runtime's indirect-call table.\nvoid register_functions();\n");
+    out.push_str("// Load layout, patches, HLE imports and function names of the lifted image.\n");
+    out.push_str("const GuestLayout& guest_layout();\n");
     out.push_str("\n}  // namespace redshell::guest\n");
     GeneratedFile { name: "functions.h".into(), contents: out }
+}
+
+/// Escapes a symbol name for a C++ string literal.
+fn cpp_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            ' '..='~' => out.push(c),
+            other => {
+                let mut buf = [0u8; 4];
+                for byte in other.encode_utf8(&mut buf).bytes() {
+                    let _ = write!(out, "\\x{byte:02X}\"\"");
+                }
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A named constant table; C++ has no empty arrays, so an empty table is an empty span.
+fn table(out: &mut String, element: &str, name: &str, rows: &[String]) {
+    if rows.is_empty() {
+        let _ = writeln!(out, "constexpr std::span<const {element}> {name}{{}};\n");
+        return;
+    }
+    let _ = writeln!(out, "constexpr {element} {name}[] = {{");
+    for row in rows {
+        let _ = writeln!(out, "    {{{row}}},");
+    }
+    out.push_str("};\n\n");
+}
+
+fn layout_file(program: &Program) -> GeneratedFile {
+    let mut out = String::from(BANNER);
+    out.push_str("#include \"functions.h\"\n\nnamespace redshell::guest {\nnamespace {\n\n");
+    let dol: Vec<String> = program
+        .dol_segments
+        .iter()
+        .map(|s| format!("0x{:08X}u, 0x{:08X}u, 0x{:08X}u, {}", s.file_offset, s.address, s.size, s.code))
+        .collect();
+    table(&mut out, "GuestSection", "kDolSections", &dol);
+    let optional = |value: Option<u32>| format!("0x{:08X}u", value.unwrap_or(0));
+    let modules: Vec<String> = program
+        .rels
+        .iter()
+        .map(|rel| {
+            format!(
+                "{}, {}, {}u, 0x{:08X}u, 0x{:08X}u, 0x{:08X}u, 0x{:08X}u, {}, {}, {}",
+                cpp_string(&rel.name),
+                cpp_string(&rel.image_file_name()),
+                rel.id,
+                rel.base,
+                rel.image.len(),
+                rel.bss,
+                rel.bss_size,
+                optional(rel.prolog),
+                optional(rel.epilog),
+                optional(rel.unresolved)
+            )
+        })
+        .collect();
+    table(&mut out, "GuestModule", "kModules", &modules);
+    let patches: Vec<String> = program.patches.iter().map(|(a, w)| format!("0x{a:08X}u, 0x{w:08X}u")).collect();
+    table(&mut out, "GuestPatch", "kPatches", &patches);
+    let imports: Vec<String> = program
+        .hle
+        .iter()
+        .map(|(&a, name)| format!("0x{a:08X}u, {}, &{}", cpp_string(name), original_name(a)))
+        .collect();
+    table(&mut out, "HleImport", "kHleImports", &imports);
+    let mut names: BTreeMap<u32, &str> = program.functions.iter().map(|(&a, f)| (a, f.name.as_str())).collect();
+    names.extend(program.hle.iter().map(|(&a, name)| (a, name.as_str())));
+    let symbols: Vec<String> = names.iter().map(|(a, name)| format!("0x{a:08X}u, {}", cpp_string(name))).collect();
+    table(&mut out, "GuestSymbol", "kSymbols", &symbols);
+    let _ = writeln!(
+        out,
+        "constexpr GuestLayout kLayout{{0x{:08X}u, kDolSections, 0x{:08X}u, 0x{:08X}u, kModules, kPatches, \
+         kHleImports, kSymbols}};\n",
+        program.entry, program.dol_bss.0, program.dol_bss.1
+    );
+    out.push_str("}  // namespace\n\nconst GuestLayout& guest_layout() { return kLayout; }\n\n");
+    out.push_str("}  // namespace redshell::guest\n");
+    GeneratedFile { name: "guest_layout.cpp".into(), contents: out }
 }
 
 fn dispatch_file(analysis: &Analysis) -> GeneratedFile {
@@ -112,11 +238,24 @@ fn cmake_file(files: &[GeneratedFile]) -> GeneratedFile {
     out.push_str("target_include_directories(redshell_guest PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})\n");
     out.push_str("target_link_libraries(redshell_guest PUBLIC redshell_runtime)\n");
     out.push_str("target_compile_options(redshell_guest PRIVATE -Wno-unused-parameter -Wno-unused-label)\n");
+    out.push_str("# Guest spin loops (`b .`, polling loops) have no C++ side effects; keep them.\n");
+    out.push_str("target_compile_options(redshell_guest PRIVATE -fno-finite-loops)\n");
     GeneratedFile { name: "CMakeLists.txt".into(), contents: out }
 }
 
 /// Emits one guest function as a C++ function definition.
 pub fn lift_function(program: &Program, analysis: &Analysis, starts: &BTreeSet<u32>, f: &Function) -> String {
+    lift_function_as(program, analysis, starts, f, &function_name(f.start))
+}
+
+/// Like `lift_function`, but emits the body under `cpp_name`.
+fn lift_function_as(
+    program: &Program,
+    analysis: &Analysis,
+    starts: &BTreeSet<u32>,
+    f: &Function,
+    cpp_name: &str,
+) -> String {
     let mut out = String::new();
     let name = f.name.as_deref().map(|n| format!(" ({n})")).unwrap_or_default();
     let _ = writeln!(
@@ -127,7 +266,7 @@ pub fn lift_function(program: &Program, analysis: &Analysis, starts: &BTreeSet<u
         name,
         f.instructions.len()
     );
-    let _ = writeln!(out, "void {}(PpcContext& ctx, Memory& mem) {{", function_name(f.start));
+    let _ = writeln!(out, "void {cpp_name}(PpcContext& ctx, Memory& mem) {{");
     let lifter = Lifter { analysis, starts, function: f };
     for &pc in &f.instructions {
         if f.labels.contains(&pc) {
@@ -706,6 +845,48 @@ mod tests {
         let analysis = Analysis::default();
         let starts = BTreeSet::from([START, OTHER]);
         Lifter { analysis: &analysis, starts: &starts, function: &function }.instruction(START + 4, Ins(word))
+    }
+
+    #[test]
+    fn hle_overrides_become_trampolines_and_layout_entries() {
+        use crate::program::{DolSegment, FunctionSymbol};
+        use crate::{Section, SectionKind};
+        // f: bl g; blr   g: blr
+        let code: Vec<u8> =
+            [0x4800_0009u32, 0x4E80_0020, 0x6000_0000, 0x4E80_0020].iter().flat_map(|w| w.to_be_bytes()).collect();
+        let section = Section { name: "text".into(), kind: SectionKind::Code, address: START, size: 16, data: code };
+        let mut program = Program::from_sections(vec![section], START);
+        program.functions.insert(START, FunctionSymbol { name: "f".into(), size: None });
+        program.functions.insert(START + 8, FunctionSymbol { name: "Odd\"Name".into(), size: None });
+        program.dol_segments = vec![DolSegment { file_offset: 0x100, address: START, size: 16, code: true }];
+        program.patches = vec![(START + 4, 0x6000_0000)];
+        program.hle.insert(START + 8, "OSReport".into());
+        let analysis = crate::analysis::analyze(&program);
+        let files = generate(&program, &analysis, &CodegenOptions::default()).unwrap();
+        let file = |name: &str| &files.iter().find(|f| f.name == name).unwrap().contents;
+
+        let shard = file("shard_0000.cpp");
+        assert!(shard.contains("void fn_80001008(PpcContext& ctx, Memory& mem) { hle_call(0, ctx, mem); }"));
+        assert!(shard.contains("void orig_80001008(PpcContext& ctx, Memory& mem) {\n    ;  // 80001008: ori"));
+        assert!(shard.contains("fn_80001008(ctx, mem);  // 80001000: bl"));
+        assert!(file("functions.h").contains("void orig_80001008(PpcContext& ctx, Memory& mem);"));
+        let layout = file("guest_layout.cpp");
+        assert!(layout.contains("{0x80001008u, \"OSReport\", &orig_80001008},"));
+        assert!(layout.contains("{0x00000100u, 0x80001000u, 0x00000010u, true},"));
+        assert!(layout.contains("{0x80001004u, 0x60000000u},"));
+        assert!(layout.contains("constexpr std::span<const GuestModule> kModules{};"));
+        assert!(layout.contains("{0x80001000u, \"f\"},"));
+        assert!(file("CMakeLists.txt").contains("guest_layout.cpp"));
+
+        // A line break in a name would end the trampoline's comment and inject code.
+        program.hle.insert(START + 8, "OSReport\nvoid injected();".into());
+        assert!(generate(&program, &analysis, &CodegenOptions::default()).is_err());
+    }
+
+    #[test]
+    fn escapes_cpp_strings() {
+        assert_eq!(cpp_string("a\"b\\c"), "\"a\\\"b\\\\c\"");
+        assert_eq!(cpp_string("\u{e9}"), "\"\\xC3\"\"\\xA9\"\"\"");
     }
 
     #[test]

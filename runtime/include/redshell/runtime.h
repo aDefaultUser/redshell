@@ -9,6 +9,7 @@
 #include "redshell/context.h"
 #include "redshell/dispatch.h"
 #include "redshell/fpu.h"
+#include "redshell/guest.h"
 #include "redshell/hooks.h"
 #include "redshell/memory.h"
 #include "redshell/ops.h"

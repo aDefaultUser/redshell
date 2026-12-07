@@ -50,6 +50,14 @@ public:
     void write_f32(uint32_t address, float value) { write32(address, std::bit_cast<uint32_t>(value)); }
     void write_f64(uint32_t address, double value) { write64(address, std::bit_cast<uint64_t>(value)); }
 
+    // Hardware register blocks (0xCC000000, 0xCD000000, 0xCD800000; 64 KiB each, which
+    // includes the GX write-gather pipe at 0xCC008000) as zero-filled scratch pages.
+    // Stores from lifted SDK code then land harmlessly; the HLE layer provides the
+    // behaviour behind them. They are not RAM: is_mapped() stays false for them.
+    static constexpr uint32_t kHardwareBlocks[] = {0xCC000000, 0xCD000000, 0xCD800000};
+    static constexpr uint32_t kHardwareBlockSize = 64u << 10;
+    void map_hardware_scratch();
+
     // Bounds-checked bulk copies for loaders and devices; return false if unmapped.
     bool copy_in(uint32_t address, std::span<const uint8_t> bytes);
     bool copy_out(uint32_t address, std::span<uint8_t> bytes) const;

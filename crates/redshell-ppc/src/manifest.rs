@@ -20,6 +20,9 @@ pub struct Manifest {
     pub rels: Vec<RelModule>,
     #[serde(default)]
     pub patches: Vec<Patch>,
+    /// Functions whose lifted body is replaced by a call into the runtime's HLE layer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hle: Vec<HleOverride>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -54,6 +57,50 @@ pub struct Patch {
     pub comment: Option<String>,
 }
 
+/// A guest function implemented by the runtime. `name` is the key the runtime binds its
+/// handler to; `address` defaults to the address of the function symbol with that name.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HleOverride {
+    pub name: String,
+    #[serde(default, with = "hex_u32_opt", skip_serializing_if = "Option::is_none")]
+    pub address: Option<u32>,
+}
+
+impl HleOverride {
+    /// Checks that `name` can be used as a runtime handler key and inside generated C++
+    /// (comments and string literals): non-empty, without control characters such as newlines.
+    pub fn validate_name(name: &str) -> Result<()> {
+        if name.is_empty() || name.chars().any(char::is_control) {
+            return Err(Error::Manifest(format!("HLE name {name:?} is empty or contains control characters")));
+        }
+        Ok(())
+    }
+
+    /// Parses a plain-text list: one `Name` or `0xADDRESS Name` per line, `#` starts a comment.
+    pub fn parse_list(text: &str) -> Result<Vec<Self>> {
+        let mut list = Vec::new();
+        for (line_no, raw) in text.lines().enumerate() {
+            let line = raw.split('#').next().unwrap_or_default().trim();
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let bad = || Error::Manifest(format!("HLE list line {}: expected `Name` or `0xADDRESS Name`", line_no + 1));
+            match fields.as_slice() {
+                [] => {}
+                [name] => {
+                    Self::validate_name(name)?;
+                    list.push(Self { name: name.to_string(), address: None });
+                }
+                [address, name] => {
+                    let address = crate::symbols::parse_u32(address).ok_or_else(bad)?;
+                    Self::validate_name(name)?;
+                    list.push(Self { name: name.to_string(), address: Some(address) });
+                }
+                _ => return Err(bad()),
+            }
+        }
+        Ok(list)
+    }
+}
+
 impl Manifest {
     /// The standard Mario Kart Wii layout produced by `redshell extract`.
     pub fn for_extracted_dir(root: &Path, rel_base: u32) -> Self {
@@ -62,6 +109,7 @@ impl Manifest {
             dol: ModuleFile { path: "sys/main.dol".into(), symbols: None },
             rels: vec![RelModule { path: "files/rel/StaticR.rel".into(), base: rel_base, bss: None, symbols: None }],
             patches: Vec::new(),
+            hle: Vec::new(),
         }
     }
 
@@ -159,6 +207,31 @@ mod tests {
         parsed.root = manifest.root.clone();
         assert_eq!(parsed, manifest);
         assert_eq!(parsed.resolve(Path::new("sys/main.dol")), PathBuf::from("/x/sys/main.dol"));
+    }
+
+    #[test]
+    fn parses_hle_lists_and_round_trips_them() {
+        let list = HleOverride::parse_list("# OS\nOSReport\n\n0x801A1234 Custom  # explicit\n").unwrap();
+        assert_eq!(
+            list,
+            vec![
+                HleOverride { name: "OSReport".into(), address: None },
+                HleOverride { name: "Custom".into(), address: Some(0x801A1234) },
+            ]
+        );
+        assert!(HleOverride::parse_list("a b c").is_err());
+        assert!(HleOverride::parse_list("0xZZ Name").is_err());
+        assert!(HleOverride::parse_list("Bad\u{1}Name").is_err());
+        assert!(HleOverride::validate_name("Line\nBreak").is_err());
+        assert!(HleOverride::validate_name("").is_err());
+        assert!(HleOverride::validate_name("createScene__Q23EGG12SceneManagerFiPQ23EGG5Scene").is_ok());
+
+        let mut manifest = Manifest::for_extracted_dir(Path::new("/x"), STATICR_PAL_BASE);
+        assert!(!manifest.to_json().contains("hle"));
+        manifest.hle = list;
+        let mut parsed: Manifest = serde_json::from_str(&manifest.to_json()).unwrap();
+        parsed.root = manifest.root.clone();
+        assert_eq!(parsed, manifest);
     }
 
     #[test]
