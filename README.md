@@ -18,8 +18,9 @@
 RedShell reads your own Mario Kart Wii disc, translates every PowerPC instruction
 in `main.dol` and `StaticR.rel` into readable C++20, and links it against a small
 native runtime. The runtime replaces the Wii's operating system and hardware with
-clean-room code and draws the game's GX graphics with Vulkan. Today it boots to the
-title screen and main menu, in a window or headlessly, with keyboard or gamepad input.
+clean-room code, draws the game's GX graphics with Vulkan and mixes its AX audio
+through SDL3. Today it runs from the title screen through the menus into a race, in a
+window or headlessly, with keyboard or gamepad input.
 
 This repository contains no game code, assets or console keys. Everything built
 from your disc lands in `build/`, which is gitignored.
@@ -31,11 +32,14 @@ from your disc lands in `build/`, which is gitignored.
 | 1. Lifter | Disc decryption and extraction, DOL/REL loading and relocation, full Broadway decoder, C++20 code generator | Done |
 | 2. Headless boot | Cooperative OS kernel, DVD, NAND, IOS, VI and AX HLE; boots from `__start` into the game's scene loop | Done |
 | 3. Vulkan GX renderer and input | GX command processor, TEV uber-shader, EFB copies, textures; SDL3 keyboard, gamepad and scripted input | Done |
-| 4. Audio and races | AX audio mixing to SDL3, testing 3D races, Retro Rewind support | Next |
+| 4. Audio and races | AX audio mixing to SDL3, 3D races, Retro Rewind support | In progress |
 
 Stage 3 renders the strap screen, the 50 Hz notice, save creation (`rksys.dat`),
 the title screen and the main menu correctly, both offscreen and in a paced
-1280x720 window.
+1280x720 window. Stage 4 so far adds character and vehicle select, races with
+depth of field, bloom and fog, and a software AX mixer that plays the game's
+music and sound effects at 32 kHz. The window title shows the live frame rate and the
+game's speed, for example `RedShell | MarioKartWii | 50.0 FPS (100%)`.
 
 ## Quick start
 
@@ -92,7 +96,8 @@ the title screen and the main menu correctly, both offscreen and in a paced
        --press 150-155:A --press 400-401:A --press 1050-1053:A \
        --screenshot 100:build/shot_strap.png \
        --screenshot 1000:build/shot_title.png \
-       --screenshot 1400:build/shot_menu.png
+       --screenshot 1400:build/shot_menu.png \
+       --dump-wav build/audio.wav
    ```
 
 ### Useful options
@@ -108,8 +113,10 @@ Both `redshell_play` and `redshell_boot` accept:
 * `--nand-dir DIR` holds the NAND sandbox where saves are written.
 
 `redshell_play` also takes `--size WxH`, `--aspect 4:3|16:9`, `--frames N`,
-`--vsync` and `--unlocked` (no real-time pacing). `redshell_boot` also takes
-`--frames N`, `--render`, `--watchdog SECONDS` and `--trace`.
+`--vsync`, `--unlocked` (no real-time pacing) and `--mute` (no audio device).
+`redshell_boot` also takes `--frames N`, `--render`, `--watchdog SECONDS`,
+`--trace` and `--dump-wav PATH.wav`, which writes the mixed audio as a 32 kHz
+stereo WAV file. Its summary reports voices running, started and ended, and peak and RMS levels.
 
 ## Controls
 
@@ -166,15 +173,17 @@ keys/                your Wii common key goes here (gitignored)
   write-gather pipe. The runtime decodes them, transforms vertices, decodes
   textures and runs the TEV stages in a Vulkan uber-shader. EFB copies become GPU
   textures or the displayed frame.
+* **Audio.** The game's own AX library builds its voice list every 3 ms. The
+  runtime plays the DSP's part: it decodes ADPCM, PCM16 and PCM8 voices, resamples
+  them, applies envelopes, filters and the aux effect buses, and sends 96 stereo
+  samples per frame to SDL3 or a WAV file.
 * **Input.** SDL3 keyboard and gamepad events, or `--press` scripts, feed a
   GameCube controller in port 0 and a Wii Remote on channel 0.
 
 ## Known limitations
 
-* **Audio is silent.** AX runs and calls the game back on time, but nothing is
-  mixed or played yet.
-* **3D races are untested.** Menus render correctly. Culling winding, fog,
-  indirect texturing and other in-race effects still need checking.
+* **Audio is simplified.** Biquad filters, surround panning, the master volume
+  and the Wii Remote speaker are not modeled, so loud race scenes can clip.
 * **EFB copies stay on the GPU.** Textures made with `GXCopyTex` are sampled
   directly but never written back to guest RAM, so CPU reads of them see stale data.
 * **`frsqrte` and `fres` are not yet bit-exact.** They follow Broadway's estimate

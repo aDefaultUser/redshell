@@ -8,6 +8,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -83,12 +84,31 @@ struct GxState {
     bool recording = false;
 };
 
+// Totals over the frames the AX DSP model has mixed.
+struct AudioStats {
+    uint64_t mixed_frames = 0;
+    uint64_t voice_frames = 0;  // running voices summed over frames
+    uint32_t max_voices = 0;    // most voices running in one frame
+    uint64_t started_voices = 0;  // voices found running that were not after the previous frame
+    uint64_t ended_voices = 0;    // voices that stopped at the end of their data
+    int32_t peak = 0;           // largest absolute output sample
+    double sum_squares = 0;     // over every output sample, both channels
+    uint64_t samples = 0;       // output samples, both channels
+};
+
+// Receives each mixed audio frame: interleaved stereo 16-bit samples at 32 kHz.
+using AudioSink = std::function<void(std::span<const int16_t> stereo)>;
+
 struct AudioState {
-    uint32_t ai_callback = 0;
-    uint32_t ax_callback = 0;
-    bool ai_running = false;
-    uint64_t frames = 0;  // audio frames ticked (AX callbacks)
+    uint32_t ai_callback = 0;  // AI DMA interrupt handler (the AX output stage)
+    uint32_t dsp_task = 0;     // the AX task added to the DSP
+    bool awaiting_command_list = false;
+    bool frame_submitted = false;  // a command list is waiting for the DSP
+    uint64_t frames = 0;           // AI DMA interrupts (3 ms audio frames)
     Kernel::EventId event = 0;
+    AudioStats stats;
+    std::vector<bool> running;  // per voice: running after the last mixed frame
+    AudioSink sink;
 };
 
 // IOS file descriptors handed to the guest (IOS_Open).

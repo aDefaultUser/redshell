@@ -18,7 +18,7 @@ namespace redshell::gx {
 // One vertex as the vertex loader produces it, before transformation.
 struct VertexInput {
     float position[3];
-    float normal[3][3];  // normal, binormal, tangent
+    float normal[3][3];  // normal, then NBT's binormal T and B (emboss s and t)
     uint8_t color[2][4];  // RGBA
     float tex[8][2];
     uint8_t position_matrix;

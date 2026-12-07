@@ -277,14 +277,20 @@ void CommandProcessor::load_bp(uint32_t word) {
         regs_.bp[reg] = value;
         return;
     }
-    const uint32_t merged = (regs_.bp[reg] & ~bp_mask_) | (value & bp_mask_);
+    const uint32_t mask = bp_mask_;
     bp_mask_ = 0xFFFFFF;  // the mask applies to the next write only
-    regs_.bp[reg] = merged;
 
     if (reg >= bp::kTevRegister0 && reg < bp::kTevRegister0 + 8) {
-        (bits(merged, 23, 1) ? regs_.tev_konst : regs_.tev_color)[reg - bp::kTevRegister0] = merged;
+        // Bit 23 picks the bank (konst or color); a masked write merges with that bank's
+        // own value, not with whatever the other bank last stored at this address.
+        const bool konst = bits((regs_.bp[reg] & ~mask) | (value & mask), 23, 1);
+        uint32_t& slot = (konst ? regs_.tev_konst : regs_.tev_color)[reg - bp::kTevRegister0];
+        slot = (slot & ~mask) | (value & mask);
+        regs_.bp[reg] = slot;
         return;
     }
+    const uint32_t merged = (regs_.bp[reg] & ~mask) | (value & mask);
+    regs_.bp[reg] = merged;
     switch (reg) {
         case bp::kCopyExecute:
             ++stats_.copies;

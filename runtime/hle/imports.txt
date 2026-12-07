@@ -19,8 +19,6 @@ DSPReadMailFromDSP
 DSPSendMailToDSP
 DSPAddTask
 DSPAssertTask
-__AXOutInit
-AXRegisterCallback
 
 # dvd.cpp
 DVDInit

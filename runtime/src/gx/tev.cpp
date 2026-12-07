@@ -9,6 +9,23 @@ namespace {
 
 int32_t sign_extend11(uint32_t value) { return static_cast<int32_t>(value << 21) >> 21; }
 
+// The three indirect matrices: 2x3, 11-bit signed elements with 10 fractional bits,
+// stored column by column (BP 0x06-0x0E) with a 6-bit power-of-two scale spread over them.
+void indirect_matrices(const Registers& r, float out[6][4]) {
+    for (uint32_t m = 0; m < 3; ++m) {
+        const uint32_t a = r.bp[bp::kIndMatrix + 3 * m], b = r.bp[bp::kIndMatrix + 3 * m + 1];
+        const uint32_t c = r.bp[bp::kIndMatrix + 3 * m + 2];
+        const int scale = static_cast<int>(bits(a, 22, 2) | bits(b, 22, 2) << 2 | bits(c, 22, 2) << 4);
+        const uint32_t columns[3] = {a, b, c};
+        for (int col = 0; col < 3; ++col) {
+            out[2 * m][col] = static_cast<float>(sign_extend11(bits(columns[col], 0, 11))) / 1024.0f;
+            out[2 * m + 1][col] = static_cast<float>(sign_extend11(bits(columns[col], 11, 11))) / 1024.0f;
+        }
+        out[2 * m][3] = std::ldexp(1.0f, scale - 17);
+        out[2 * m + 1][3] = 0.0f;
+    }
+}
+
 // The 20-bit float format of the fog registers: sign, 8-bit exponent, 11-bit mantissa.
 float fog_float(uint32_t value) {
     return std::bit_cast<float>((bits(value, 19, 1) << 31) | (bits(value, 11, 8) << 23) | (bits(value, 0, 11) << 12));
@@ -28,8 +45,16 @@ void build_draw_uniforms(const Registers& r, DrawUniforms& out) {
     const uint32_t fog_select = bits(r.bp[bp::kFog0 + 3], 21, 3);
     out.config[0] = static_cast<int32_t>(stages);
     out.config[1] = static_cast<int32_t>(r.bp[bp::kAlphaCompare]);
-    out.config[2] = pixel_format == 1 ? 0 : kFlagNoAlpha;  // only RGBA6_Z24 keeps alpha
+    const uint32_t dst_alpha = r.bp[bp::kConstantAlpha];
+    int32_t flags = pixel_format == 1 ? 0 : kFlagNoAlpha;  // only RGBA6_Z24 keeps alpha
+    if (bits(dst_alpha, 8, 1)) flags |= kFlagConstantAlpha | static_cast<int32_t>(bits(dst_alpha, 0, 8)) << 8;
+    if (bits(r.bp[bp::kBlendMode], 0, 1)) flags |= kFlagBlending;
+    out.config[2] = flags;
     out.config[3] = static_cast<int32_t>(fog_select);
+    out.ztex[0] = static_cast<int32_t>(indirect_stages(r));
+    out.ztex[1] = static_cast<int32_t>(bits(r.bp[bp::kZTexMode], 2, 2));
+    out.ztex[2] = static_cast<int32_t>(bits(r.bp[bp::kZTexMode], 0, 2));
+    out.ztex[3] = static_cast<int32_t>(bits(r.bp[bp::kZTexBias], 0, 24));
 
     for (uint32_t s = 0; s < 16; ++s) {
         const TevOrder order = tev_order(r, s);
@@ -39,6 +64,20 @@ void build_draw_uniforms(const Registers& r, DrawUniforms& out) {
         out.stage[s][2] = static_cast<int32_t>(order.texmap | order.texcoord << 3 | uint32_t{order.enabled} << 6 |
                                                order.channel << 7);
         out.stage[s][3] = static_cast<int32_t>(bits(ksel, 4, 5) | bits(ksel, 9, 5) << 5);
+        out.stage_ind[s][0] = static_cast<int32_t>(r.bp[bp::kIndCmd0 + s]);
+    }
+    for (uint32_t i = 0; i < 4; ++i) {
+        const IndirectOrder order = indirect_order(r, i);
+        const uint32_t scales = r.bp[i < 2 ? bp::kIndScale0 : bp::kIndScale1] >> (8 * (i % 2));
+        out.ind_stage[i][0] = static_cast<int32_t>(order.texmap);
+        out.ind_stage[i][1] = static_cast<int32_t>(order.texcoord);
+        out.ind_stage[i][2] = static_cast<int32_t>(bits(scales, 0, 4));
+        out.ind_stage[i][3] = static_cast<int32_t>(bits(scales, 4, 4));
+    }
+    indirect_matrices(r, out.ind_matrix);
+    for (uint32_t t = 0; t < 8; ++t) {
+        out.texcoord_scale[t][0] = static_cast<float>(bits(r.bp[bp::kSuSize0 + 2 * t], 0, 16) + 1);
+        out.texcoord_scale[t][1] = static_cast<float>(bits(r.bp[bp::kSuSize0 + 2 * t + 1], 0, 16) + 1);
     }
     for (uint32_t t = 0; t < 4; ++t) {
         const uint32_t rg = r.bp[bp::kTevKSel0 + 2 * t], ba = r.bp[bp::kTevKSel0 + 2 * t + 1];
@@ -61,7 +100,9 @@ void build_draw_uniforms(const Registers& r, DrawUniforms& out) {
     }
 
     out.fog[0] = fog_float(r.bp[bp::kFog0]);
-    out.fog[1] = static_cast<float>(bits(r.bp[bp::kFog0 + 1], 0, 24)) / 8388638.0f;
+    // Perspective fog: ze = a / (b_mag / 2^24 - z / 2^b_shift) for z in [0, 1], which is
+    // the hardware's a * 2^24 / (b_mag - (z24 >> b_shift)).
+    out.fog[1] = static_cast<float>(bits(r.bp[bp::kFog0 + 1], 0, 24)) / 16777216.0f;
     out.fog[2] = 1.0f / static_cast<float>(1u << bits(r.bp[bp::kFog0 + 2], 0, 5));
     out.fog[3] = fog_float(r.bp[bp::kFog0 + 3]);
     const uint32_t fog_color = r.bp[bp::kFogColor];
@@ -95,18 +136,12 @@ PipelineState pipeline_state(const Registers& r, bool lines_or_points, bool* ski
         state.dst_factor = static_cast<uint8_t>(bits(blend, 5, 3));
         if (state.subtract) state.src_factor = state.dst_factor = 1;
     } else if (bits(blend, 1, 1)) {
-        // Logic ops without a logicOp-capable device: the common ones map onto blending.
-        switch (bits(blend, 12, 4)) {
-            case 0:  // clear
-                state.blend_enable = 1, state.src_factor = 0, state.dst_factor = 0;
-                break;
-            case 5:  // no-op
-                state.write_mask = 0;
-                break;
-            default:  // copy and the rest
-                break;
-        }
+        state.logic_op = static_cast<uint8_t>(bits(blend, 12, 4));
+        state.logic_enable = state.logic_op != 3;  // copy is the same as no logic operation
+        if (state.logic_op == 5) state.write_mask = 0;  // no-op
     }
+    state.constant_alpha = static_cast<uint8_t>(bits(r.bp[bp::kConstantAlpha], 8, 1));
+    state.ztex = bits(r.bp[bp::kZTexMode], 2, 2) != 0;
 
     state.depth_test = static_cast<uint8_t>(bits(zmode, 0, 1));
     state.depth_write = static_cast<uint8_t>(state.depth_test && bits(zmode, 4, 1));

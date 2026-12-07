@@ -121,6 +121,28 @@ size_t Dvd::read(int32_t index, uint64_t offset, std::span<uint8_t> out) {
     return count;
 }
 
+uint32_t Dvd::file_start(int32_t index) const {
+    if (index < 0 || static_cast<size_t>(index) >= entries_.size()) return 0;
+    // Overlay-only files are not on the disc. Disc offsets are stored divided by 4, so
+    // real ones stay below 2^31 and these cannot collide with them.
+    if (static_cast<uint32_t>(index) >= fst_count_) return 0x80000000u + static_cast<uint32_t>(index);
+    const Entry* e = entry(index);
+    return e ? e->disc_offset : 0;
+}
+
+std::optional<int32_t> Dvd::open_file(uint32_t info, uint32_t start, uint32_t length) const {
+    // The block a file was opened in, unless the guest has since copied another open
+    // file's start and length over it (a stale, unclosed DVDFileInfo reused).
+    if (const auto it = open_files_.find(info); it != open_files_.end()) {
+        const int32_t index = it->second;
+        if ((start == 0 && length == 0) || (file_start(index) == start && file_size(index) == length)) return index;
+    }
+    for (const auto& [address, index] : open_files_) {
+        if (file_start(index) == start && file_size(index) == length) return index;
+    }
+    return std::nullopt;
+}
+
 void Dvd::note_open(int32_t index) {
     if (opened_.emplace(index, true).second) {
         if (const Entry* e = entry(index)) stats_.opened.push_back(e->path);
@@ -154,9 +176,8 @@ Dvd& dvd() { return System::get().dvd(); }
 std::unordered_map<uint32_t, int32_t>& open_files() { return dvd().open_files(); }
 
 bool open_entry(Memory& mem, int32_t index, uint32_t info) {
-    const Dvd::Entry* e = dvd().entry(index);
     if (!fill(mem, info, kFileInfoSize, 0)) return false;
-    mem.write32(info + kFileStart, e->disc_offset);
+    mem.write32(info + kFileStart, dvd().file_start(index));
     mem.write32(info + kFileLength, static_cast<uint32_t>(dvd().file_size(index)));
     mem.write32(info + kCbState, kStateEnd);
     open_files()[info] = index;
@@ -166,9 +187,10 @@ bool open_entry(Memory& mem, int32_t index, uint32_t info) {
 
 // Reads into guest memory; returns the byte count or -1.
 int32_t read_into(Memory& mem, uint32_t info, uint32_t address, uint32_t length, uint32_t offset) {
-    const auto it = open_files().find(info);
-    if (it == open_files().end() || !valid_guest_ptr(address, length)) return -1;
-    const size_t count = dvd().read(it->second, offset, std::span(mem.host(address), length));
+    if (!valid_guest_ptr(info, kFileInfoSize) || !valid_guest_ptr(address, length)) return -1;
+    const auto index = dvd().open_file(info, mem.read32(info + kFileStart), mem.read32(info + kFileLength));
+    if (!index) return -1;
+    const size_t count = dvd().read(*index, offset, std::span(mem.host(address), length));
     return static_cast<int32_t>(count);
 }
 

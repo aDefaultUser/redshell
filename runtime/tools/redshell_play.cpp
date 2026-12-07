@@ -1,24 +1,31 @@
 // Plays a lifted game in a window: the GX command stream is rendered with Vulkan,
-// VI retraces are paced at the TV rate in real time, and the SDL3 keyboard and
-// gamepad drive the guest's controllers.
+// VI retraces are paced at the TV rate in real time, the mixed audio plays through
+// SDL3, the SDL3 keyboard and gamepad drive the guest's controllers, and the window
+// title shows the frame rate.
 //
 //   redshell_play --extracted build/extracted --generated build/generated
 //                 [--nand-dir build/nand] [--mod-dir DIR] [--controller gc|wiimote|both]
 //                 [--vsync | --unlocked] [--size WxH] [--aspect 4:3|16:9] [--frames N]
-//                 [--press FIRST-LAST:BUTTON]... [--screenshot FRAME:PATH.png]...
+//                 [--press FIRST-LAST:BUTTON]... [--screenshot FRAME:PATH.png]... [--mute]
 
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "boot_session.h"
 #include "gx/vk_renderer.h"
+#include "hle/ax_mixer.h"
+#include "redshell/frame_rate.h"
 #include "redshell/input.h"
+#include "redshell/sdl_audio.h"
 #include "redshell/sdl_input.h"
 #include "redshell/vk_host.h"
 
@@ -36,14 +43,30 @@ struct Arguments {
     float aspect = 4.0f / 3.0f;
     std::vector<tools::Screenshot> screenshots;
     std::vector<ScriptedPress> presses;
+    bool mute = false;
 };
+
+// Audio queued ahead of the device at most; more means the guest is running fast.
+constexpr uint32_t kMaxAudioLatencyMs = 120;
+// How often the window title's frame rate is refreshed.
+constexpr double kTitleInterval = 0.25;
+
+// The game title from the disc header (sys/boot.bin), or empty.
+std::string game_title(const std::filesystem::path& extracted) {
+    std::ifstream header(extracted / "sys" / "boot.bin", std::ios::binary);
+    char name[64] = {};
+    if (!header.seekg(0x20).read(name, sizeof name)) return {};
+    std::string title(name, strnlen(name, sizeof name));
+    while (!title.empty() && title.back() == ' ') title.pop_back();
+    return title;
+}
 
 [[noreturn]] void usage(const std::string& message) {
     std::fprintf(stderr,
                  "%s\nusage: redshell_play --extracted DIR --generated DIR [--nand-dir DIR] [--mod-dir DIR]\n"
                  "                     [--controller gc|wiimote|both] [--vsync | --unlocked] [--size WxH]\n"
                  "                     [--aspect 4:3|16:9] [--frames N] [--press FIRST-LAST:BUTTON]...\n"
-                 "                     [--screenshot FRAME:PATH.png]...\n",
+                 "                     [--screenshot FRAME:PATH.png]... [--mute]\n",
                  message.c_str());
     std::exit(2);
 }
@@ -104,6 +127,8 @@ Arguments parse(int argc, char** argv) {
             tools::Screenshot shot;
             if (!tools::parse_screenshot(value(), &shot, &error)) usage(error);
             args.screenshots.push_back(shot);
+        } else if (flag == "--mute") {
+            args.mute = true;
         } else {
             usage("unknown option " + flag);
         }
@@ -143,8 +168,22 @@ int main(int argc, char** argv) {
 
     System& system = session.system();
     Kernel& kernel = session.kernel();
+    SdlAudioOutput audio;
+    if (args.mute) {
+        std::printf("[play] audio muted\n");
+    } else if (audio.open(kAxSampleRate, kMaxAudioLatencyMs, &error)) {
+        std::printf("[play] audio: %s, %u Hz stereo\n", audio.device_name().c_str(), kAxSampleRate);
+        system.audio().sink = [&audio](std::span<const int16_t> stereo) { audio.push(stereo); };
+    } else {
+        std::fprintf(stderr, "[play] warning: no audio output: %s\n", error.c_str());
+    }
+
     using Clock = std::chrono::steady_clock;
     Clock::time_point deadline = Clock::now();
+    const std::string game = game_title(args.options.extracted);
+    RateMeter frame_rate, retrace_rate;
+    uint64_t shown_frames = 0;
+    double next_title = 0;
     system.vi().host_retrace = [&](uint32_t retrace) {
         if (!host.poll_events([&](const SDL_Event& event) { input.handle_event(event); })) {
             kernel.stop("window closed", false);
@@ -162,16 +201,28 @@ int main(int argc, char** argv) {
             if (shot.frame == retrace) tools::save_screenshot(renderer, shot.path, retrace);
         }
 
+        const double now = std::chrono::duration<double>(Clock::now() - host_start).count();
+        const uint64_t frames = renderer.stats().display_copies;
+        frame_rate.add(now, static_cast<uint32_t>(frames - shown_frames));
+        retrace_rate.add(now);
+        shown_frames = frames;
+        if (now >= next_title) {
+            const Ticks interval = system.vi().interval;
+            const double nominal = interval ? static_cast<double>(kTicksPerSecond) / static_cast<double>(interval) : 0.0;
+            host.set_title(format_title(game, frame_rate.rate(now), retrace_rate.rate(now), nominal));
+            next_title = now + kTitleInterval;
+        }
+
         // Real-time pacing at the TV rate; after a long stall, start over instead of racing.
         if (!args.unlocked) {
             const auto interval = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(
                 static_cast<double>(system.vi().interval) / static_cast<double>(kTicksPerSecond)));
             deadline += interval;
-            const Clock::time_point now = Clock::now();
-            if (now < deadline) {
+            const Clock::time_point current = Clock::now();
+            if (current < deadline) {
                 std::this_thread::sleep_until(deadline);
-            } else if (now - deadline > std::chrono::milliseconds(250)) {
-                deadline = now;
+            } else if (current - deadline > std::chrono::milliseconds(250)) {
+                deadline = current;
             }
         }
     };
@@ -182,6 +233,13 @@ int main(int argc, char** argv) {
     const int status = session.run(args.frames, 0);
     const double host_seconds = std::chrono::duration<double>(Clock::now() - host_start).count();
     session.print_summary(host_seconds, &renderer);
+    if (audio.is_open()) {
+        std::printf("Audio output: %llu frames queued, %llu dropped\n",
+                    static_cast<unsigned long long>(audio.queued_frames()),
+                    static_cast<unsigned long long>(audio.dropped_frames()));
+        system.audio().sink = nullptr;
+        audio.close();
+    }
     std::printf("Exit code: %d\n", status);
     std::fflush(stdout);
     std::_Exit(status);

@@ -1,6 +1,7 @@
 #include "boot_session.h"
 
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -10,6 +11,7 @@
 #include "functions.h"
 #include "gx/png.h"
 #include "gx/vk_renderer.h"
+#include "hle/ax_mixer.h"
 #include "hle/diagnostics.h"
 #include "hle/modules.h"
 #include "redshell/hle.h"
@@ -211,9 +213,9 @@ void Session::print_summary(double host_seconds, const gx::VkRenderer* renderer)
     if (renderer) {
         const gx::VkRenderer::Stats& r = renderer->stats();
         std::printf("Vulkan: %llu draws (%llu triangles, %llu skipped), %llu pipelines, %llu submits, %llu display "
-                    "copies, %llu EFB->texture copies (%llu sampled)\n",
+                    "copies, %llu EFB->texture copies (%llu sampled), %llu EFB format changes\n",
                     ull(r.draws), ull(r.triangles), ull(r.skipped_draws), ull(r.pipelines), ull(r.submits),
-                    ull(r.display_copies), ull(r.efb_copies), ull(r.efb_copy_samples));
+                    ull(r.display_copies), ull(r.efb_copies), ull(r.efb_copy_samples), ull(r.format_changes));
         static const char* kFormats[16] = {"I4", "I8", "IA4", "IA8", "RGB565", "RGB5A3", "RGBA8", "?7",
                                            "C4", "C8", "C14X2", "?11", "?12", "?13", "CMPR", "?15"};
         std::printf("Textures: %llu decoded (%.2f MiB RGBA8), %llu cache hits, %zu cached;", ull(r.texture_decodes),
@@ -224,7 +226,14 @@ void Session::print_summary(double host_seconds, const gx::VkRenderer* renderer)
         }
         std::printf("\n");
     }
-    std::printf("Audio: %llu AX frames\n", ull(system.audio().frames));
+    const AudioState& audio = system.audio();
+    const AudioStats& sound = audio.stats;
+    const double rms = sound.samples ? std::sqrt(sound.sum_squares / static_cast<double>(sound.samples)) : 0.0;
+    std::printf("Audio: %llu AI frames, %llu mixed at %u Hz; voices %u max, %.1f average, %llu started, %llu "
+                "ended; peak %d, RMS %.1f (%.1f dBFS)\n",
+                ull(audio.frames), ull(sound.mixed_frames), kAxSampleRate, sound.max_voices,
+                sound.mixed_frames ? static_cast<double>(sound.voice_frames) / static_cast<double>(sound.mixed_frames) : 0.0,
+                ull(sound.started_voices), ull(sound.ended_voices), sound.peak, rms, rms > 0 ? 20.0 * std::log10(rms / 32768.0) : -INFINITY);
     std::printf("OSReport: %zu lines\n", system.reports().size());
 
     std::printf("HLE: %llu calls; most frequent:", ull(hle::total_calls()));

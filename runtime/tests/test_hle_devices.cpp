@@ -109,6 +109,34 @@ TEST(HleDvd, ModOverlayReplacesAndAddsFiles) {
     EXPECT_EQ(dvd.entry_for_path("/dir/NEW.bin"), added);
 }
 
+TEST(HleDvd, IdentifiesACopiedFileInfoByItsStartAndLength) {
+    TempDir dir;
+    write_file(dir.path() / "files/a.bin", "hello");
+    write_file(dir.path() / "files/Dir/b.txt", "content");
+    write_file(dir.path() / "mod/x.bin", "xxxxx");
+    write_file(dir.path() / "mod/y.bin", "yyyyy");
+    Dvd dvd(Vfs(dir.path() / "files", dir.path() / "mod"), make_fst());
+    const int32_t x = dvd.entry_for_path("/x.bin"), y = dvd.entry_for_path("/y.bin");
+    dvd.open_files()[0x80100000] = 1;
+    dvd.open_files()[0x80100040] = 3;
+    dvd.open_files()[0x80100080] = x;
+    dvd.open_files()[0x801000C0] = y;
+
+    EXPECT_EQ(dvd.open_file(0x80100040, 0, 0), 3);  // the block it was opened in
+    EXPECT_EQ(dvd.open_file(0x80200000, 0x1000, 5), 1);
+    EXPECT_EQ(dvd.open_file(0x80200000, 0x2000, 7), 3);
+    EXPECT_EQ(dvd.open_file(0x80200000, 0x2000, 5), std::nullopt);
+    // Overlay-only files of the same size still have distinct starts.
+    EXPECT_NE(dvd.file_start(x), dvd.file_start(y));
+    EXPECT_EQ(dvd.open_file(0x80200000, dvd.file_start(y), 5), y);
+    // A stale, never-closed block that now holds a copy of another open file's fields
+    // is that other file.
+    EXPECT_EQ(dvd.open_file(0x80100000, 0x2000, 7), 3);
+    EXPECT_EQ(dvd.open_file(0x80100000, 0x1000, 5), 1);
+    EXPECT_EQ(dvd.file_start(-1), 0u);
+    EXPECT_EQ(dvd.file_start(1000), 0u);
+}
+
 TEST(HleNand, KeepsTheTitleDataDirectoryInsideTheSandbox) {
     TempDir dir;
     Nand nand(dir.path(), 0x524D4350);
@@ -406,6 +434,27 @@ TEST_F(HleSystem, DeviceStateDoesNotOutliveItsSystem) {
     EXPECT_EQ(static_cast<int32_t>(ctx.r[3]), -4);
     call("IOS_Open", {kDevice, 0});
     EXPECT_EQ(ctx.r[3], 3u);
+}
+
+// NW4R's DvdFileStream (which loads sound groups from the .brsar) copies the
+// DVDFileInfo it was given and reads through the copy.
+TEST_F(HleSystem, DvdReadsThroughACopyOfAnOpenFileInfo) {
+    constexpr uint32_t kPath = 0x80100000, kInfo = 0x80100100, kCopy = 0x80100200, kBuffer = 0x80100300;
+    mem.copy_in(kPath, bytes(std::string_view("/Dir/b.txt\0", 11)));
+    auto system = make_system();
+    call("DVDOpen", {kPath, kInfo});
+    ASSERT_EQ(ctx.r[3], 1u);
+    for (uint32_t i = 0; i < 0x3C; i += 4) mem.write32(kCopy + i, mem.read32(kInfo + i));
+
+    call("DVDReadPrio", {kCopy, kBuffer, 4, 3, 2});
+    ASSERT_EQ(ctx.r[3], 4u);
+    std::string text(4, '\0');
+    for (uint32_t i = 0; i < 4; ++i) text[i] = static_cast<char>(mem.read8(kBuffer + i));
+    EXPECT_EQ(text, "tent");
+
+    call("DVDClose", {kInfo});
+    call("DVDReadPrio", {kCopy, kBuffer, 4, 3, 2});
+    EXPECT_EQ(static_cast<int32_t>(ctx.r[3]), -1);
 }
 
 TEST_F(HleSystem, IosFsRenameMovesAFileToAFullPath) {

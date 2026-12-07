@@ -34,6 +34,7 @@ public:
         uint64_t efb_copies = 0;
         uint64_t efb_copy_samples = 0;  // texture lookups served by an EFB copy
         uint64_t display_copies = 0;
+        uint64_t format_changes = 0;  // EFB contents reinterpreted between RGB8 and RGBA6
         uint64_t submits = 0;
         uint64_t pipelines = 0;
     };
@@ -74,6 +75,7 @@ private:
         VkImage image = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
         VkImageView view = VK_NULL_HANDLE;
+        VkFramebuffer framebuffer = VK_NULL_HANDLE;  // EFB copy targets only
         uint32_t width = 0, height = 0, levels = 1;
     };
     struct Frame {
@@ -107,7 +109,6 @@ private:
     struct EfbCopy {
         Image image;
         int32_t convert = kConvertNone;
-        bool opaque = false;
         uint32_t marker = 0;
         bool sampled_layout = false;  // SHADER_READ_ONLY (else not yet written)
         uint64_t used_frame = 0;
@@ -116,7 +117,14 @@ private:
         VkImageView view;
         VkSampler sampler;
         int32_t convert;
-        int32_t opaque;
+        uint32_t width, height;  // as the texture registers declare it
+    };
+    // Push constants of the EFB copy shader (see copy_fragment_shader_source()).
+    struct CopyParams {
+        int32_t rect[4];
+        int32_t mode[4];
+        int32_t filter0[4];
+        int32_t filter1[4];
     };
 
     bool create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, Buffer& out, std::string* error);
@@ -126,6 +134,18 @@ private:
     void destroy(Image& image);
     uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags flags) const;
     bool create_pipeline_layout(std::string* error);
+    bool create_copy_pipeline(std::string* error);
+    bool create_framebuffer(Image& image, std::string* error);
+    // Renders an EFB copy into `target` (out_w x out_h at its origin), which is in
+    // `from` layout and ends in `to`; the EFB must be outside a render pass.
+    void run_copy(Image& target, uint32_t out_w, uint32_t out_h, const CopyParams& params, VkImageLayout from,
+                  VkImageLayout to);
+    // Reinterprets the EFB color bits when the pixel format switches between RGB8 and
+    // RGBA6 (both 24 bits per pixel), as the hardware's EFB does.
+    void sync_pixel_format(const Registers& regs);
+    // Runs the copy shader over the EFB color (params.mode selects the rewrite) and
+    // stores the result back inside `region`; the EFB must be outside a render pass.
+    void rewrite_efb(const CopyParams& params, const VkRect2D& region);
     VkPipeline pipeline(const PipelineState& state);
     VkSampler sampler(uint32_t mode0, uint32_t mode1, uint32_t levels);
     VkDescriptorSet texture_set(const std::array<Binding, 8>& bindings);
@@ -152,9 +172,19 @@ private:
     VkCommandPool pool_ = VK_NULL_HANDLE;
 
     Image efb_color_, efb_depth_, display_, dummy_;
+    Image efb_scratch_;  // target of format reinterpretation, copied back into the EFB
+    uint32_t efb_format_ = UINT32_MAX;  // pixel format the EFB color data is in (unknown at first)
     VkRenderPass render_pass_ = VK_NULL_HANDLE;
     VkFramebuffer framebuffer_ = VK_NULL_HANDLE;
-    VkShaderModule vertex_shader_ = VK_NULL_HANDLE, fragment_shader_ = VK_NULL_HANDLE;
+    VkShaderModule vertex_shader_ = VK_NULL_HANDLE;
+    std::array<VkShaderModule, 2> fragment_shaders_{};  // without and with z textures
+    VkShaderModule copy_vertex_shader_ = VK_NULL_HANDLE, copy_fragment_shader_ = VK_NULL_HANDLE;
+    VkRenderPass copy_pass_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout copy_set_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout copy_layout_ = VK_NULL_HANDLE;
+    VkPipeline copy_pipeline_ = VK_NULL_HANDLE;
+    VkDescriptorPool copy_pool_ = VK_NULL_HANDLE;
+    VkDescriptorSet copy_set_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout uniform_layout_ = VK_NULL_HANDLE, texture_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout_ = VK_NULL_HANDLE;
     VkDescriptorPool uniform_pool_ = VK_NULL_HANDLE;

@@ -19,12 +19,14 @@ pkg_check_modules(SHADERC REQUIRED IMPORTED_TARGET shaderc)
 add_library(redshell_runtime STATIC
     runtime/src/dispatch.cpp
     runtime/src/fpu.cpp
+    runtime/src/frame_rate.cpp
     runtime/src/hooks.cpp
     runtime/src/input.cpp
     runtime/src/loader.cpp
     runtime/src/memory.cpp
     runtime/src/ops.cpp
     runtime/src/vfs.cpp
+    runtime/src/wav.cpp
     runtime/src/hle/registry.cpp
 )
 target_include_directories(redshell_runtime PUBLIC runtime/include)
@@ -46,6 +48,7 @@ target_compile_options(redshell_gx PRIVATE -Wall -Wextra)
 add_library(redshell_hle STATIC
     runtime/src/hle/abi.cpp
     runtime/src/hle/audio.cpp
+    runtime/src/hle/ax_mixer.cpp
     runtime/src/hle/diagnostics.cpp
     runtime/src/hle/dvd.cpp
     runtime/src/hle/fiber.cpp
@@ -68,6 +71,7 @@ target_compile_options(redshell_hle PRIVATE -Wall -Wextra)
 # Native Vulkan + SDL3 host: window, swapchain, input and the Vulkan GX renderer.
 add_library(redshell_host STATIC
     runtime/src/vk_host.cpp
+    runtime/src/sdl_audio.cpp
     runtime/src/sdl_input.cpp
     runtime/src/gx/shaders.cpp
     runtime/src/gx/vk_renderer.cpp
@@ -87,7 +91,10 @@ if(REDSHELL_BUILD_TESTS)
     add_executable(redshell_tests
         runtime/tests/test_fpu.cpp
         runtime/tests/test_gx_fifo.cpp
+        runtime/tests/test_audio.cpp
+        runtime/tests/test_frame_rate.cpp
         runtime/tests/test_gx_render.cpp
+        runtime/tests/test_gx_state.cpp
         runtime/tests/test_gx_texture.cpp
         runtime/tests/test_hle_devices.cpp
         runtime/tests/test_input.cpp

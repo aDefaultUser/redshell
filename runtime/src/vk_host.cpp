@@ -178,6 +178,16 @@ bool VkHost::create_device(std::string* error) {
     info.pQueueCreateInfos = &queue_info;
     info.enabledExtensionCount = surface_ ? 1 : 0;
     info.ppEnabledExtensionNames = surface_ ? &swapchain_extension : nullptr;
+    // GX blending stores a different alpha than it blends with (dual-source blending)
+    // and has logic operations.
+    VkPhysicalDeviceFeatures available{};
+    vkGetPhysicalDeviceFeatures(physical_device_, &available);
+    VkPhysicalDeviceFeatures features{};
+    features.dualSrcBlend = available.dualSrcBlend;
+    features.logicOp = available.logicOp;
+    info.pEnabledFeatures = &features;
+    dual_source_blend_ = available.dualSrcBlend;
+    logic_op_ = available.logicOp;
     if (!check(vkCreateDevice(physical_device_, &info, nullptr, &device_), "vkCreateDevice", error)) return false;
     vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
 
@@ -427,6 +437,10 @@ bool VkHost::present_image(VkImage image, uint32_t width, uint32_t height, float
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
     }
     return end_frame(index, last_acquire_, error);
+}
+
+void VkHost::set_title(const std::string& title) {
+    if (window_) SDL_SetWindowTitle(window_, title.c_str());
 }
 
 bool VkHost::poll_events(const std::function<void(const SDL_Event&)>& handler) {

@@ -6,21 +6,24 @@
 //   redshell_boot --extracted build/extracted --generated build/generated
 //                 [--mod-dir DIR] [--nand-dir build/nand] [--frames N] [--trace]
 //                 [--render] [--screenshot FRAME:PATH.png]... [--press FIRST-LAST:BUTTON]...
-//                 [--controller gc|wiimote|both]
+//                 [--controller gc|wiimote|both] [--dump-wav PATH.wav]
 
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "boot_session.h"
 #include "gx/vk_renderer.h"
+#include "hle/ax_mixer.h"
 #include "redshell/input.h"
 #include "redshell/vk_host.h"
+#include "redshell/wav.h"
 
 using namespace redshell;
 using namespace redshell::hle;
@@ -34,6 +37,7 @@ struct Arguments {
     bool render = false;
     std::vector<tools::Screenshot> screenshots;
     std::vector<ScriptedPress> presses;
+    std::filesystem::path wav;  // --dump-wav: the mixed audio as a 32 kHz stereo WAV
 };
 
 [[noreturn]] void usage(const std::string& message) {
@@ -41,7 +45,7 @@ struct Arguments {
                  "%s\nusage: redshell_boot --extracted DIR --generated DIR [--mod-dir DIR] [--nand-dir DIR]\n"
                  "                     [--frames N] [--watchdog SECONDS] [--trace] [--render]\n"
                  "                     [--screenshot FRAME:PATH.png]... [--press FIRST-LAST:BUTTON[+BUTTON]]...\n"
-                 "                     [--controller gc|wiimote|both]\n",
+                 "                     [--controller gc|wiimote|both] [--dump-wav PATH.wav]\n",
                  message.c_str());
     std::exit(2);
 }
@@ -95,6 +99,8 @@ Arguments parse(int argc, char** argv) {
             const auto mode = parse_controller_mode(value());
             if (!mode) usage("--controller must be gc, wiimote or both");
             args.options.controllers = *mode;
+        } else if (flag == "--dump-wav") {
+            args.wav = value();
         } else {
             usage("unknown option " + flag);
         }
@@ -132,6 +138,15 @@ int main(int argc, char** argv) {
     }
 
     System& system = session.system();
+    WavWriter wav;
+    if (!args.wav.empty()) {
+        std::string error;
+        if (!wav.open(args.wav, kAxSampleRate, 2, &error)) {
+            std::fprintf(stderr, "error: --dump-wav: %s\n", error.c_str());
+            return 2;
+        }
+        system.audio().sink = [&wav](std::span<const int16_t> stereo) { wav.write(stereo); };
+    }
     system.vi().host_retrace = [&](uint32_t retrace) {
         system.input().host.buttons = scripted_buttons(args.presses, retrace);
         for (const tools::Screenshot& shot : args.screenshots) {
@@ -142,6 +157,13 @@ int main(int argc, char** argv) {
     const int status = session.run(args.frames, args.watchdog);
     const double host_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - host_start).count();
     session.print_summary(host_seconds, renderer.get());
+    if (wav.is_open()) {
+        const uint64_t frames = wav.frames();
+        const bool written = wav.close();
+        std::printf("WAV: %s, %llu frames (%.2f s at %u Hz, stereo)%s\n", args.wav.c_str(),
+                    static_cast<unsigned long long>(frames), static_cast<double>(frames) / kAxSampleRate, kAxSampleRate,
+                    written ? "" : " - write failed");
+    }
     std::printf("Exit code: %d\n", status);
     std::fflush(stdout);
     // Guest threads still parked on their fibers are not unwound; leave without running destructors.

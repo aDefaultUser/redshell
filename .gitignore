@@ -24,6 +24,9 @@
 *.bin
 *.img
 
+# Audio dumps (--dump-wav) wherever they are written.
+*.wav
+
 # Editor/OS noise.
 .vscode/
 .idea/

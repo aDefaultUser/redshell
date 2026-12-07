@@ -24,7 +24,7 @@ public:
         std::string path;  // "/Race/Common.szs"; "/" for the root
         bool is_dir = false;
         uint32_t name_offset = 0;  // into the FST string table
-        uint32_t disc_offset = 0;  // file: position on disc (as stored); dir: parent
+        uint32_t disc_offset = 0;  // file: position on disc (as stored), 0 if overlay-only; dir: parent
         uint32_t size_or_next = 0; // file: size; dir: index after its last child
     };
 
@@ -52,6 +52,12 @@ public:
 
     // Open guest DVDFileInfo blocks: DVDFileInfo address -> entry number.
     std::unordered_map<uint32_t, int32_t>& open_files() { return open_files_; }
+    // The open file a DVDFileInfo at `info` refers to: the one opened there, or else one
+    // still open whose start and length match, since the DVD library identifies a file
+    // by those fields and NW4R's DvdFileStream reads through its own copy of the block.
+    std::optional<int32_t> open_file(uint32_t info, uint32_t start, uint32_t length) const;
+    // The start a DVDFileInfo records for a file entry.
+    uint32_t file_start(int32_t index) const;
 
 private:
     std::optional<int32_t> lookup(const std::string& absolute) const;

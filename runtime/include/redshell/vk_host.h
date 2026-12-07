@@ -58,6 +58,11 @@ public:
     uint32_t queue_family() const { return queue_family_; }
     const std::string& device_name() const { return device_name_; }
     bool headless() const { return window_ == nullptr; }
+    // Optional device features, enabled when the device has them.
+    bool dual_source_blend() const { return dual_source_blend_; }
+    bool logic_op() const { return logic_op_; }
+    // Sets the window title (no-op when headless).
+    void set_title(const std::string& title);
     // Errors reported by the validation layer so far (always 0 without validation).
     uint64_t validation_errors() const { return validation_errors_.load(std::memory_order_relaxed); }
 
@@ -84,6 +89,8 @@ private:
     VkQueue queue_ = VK_NULL_HANDLE;
     uint32_t queue_family_ = 0;
     std::string device_name_;
+    bool dual_source_blend_ = false;
+    bool logic_op_ = false;
 
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
     VkExtent2D extent_{};

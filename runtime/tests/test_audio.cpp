@@ -1,0 +1,288 @@
+// The AX DSP model (ax_mixer.cpp) on hand-built parameter blocks in guest memory, and
+// the WAV writer that --dump-wav uses.
+#include <gtest/gtest.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <vector>
+
+#include "hle/ax_mixer.h"
+#include "redshell/memory.h"
+#include "redshell/wav.h"
+
+using namespace redshell;
+using namespace redshell::hle;
+
+namespace {
+
+constexpr uint32_t kPbs = 0x80100000;
+constexpr uint32_t kData = 0x00200000;  // sample data, at a physical address like AX uses
+constexpr uint32_t kAuxSend = 0x80110000;
+constexpr uint32_t kAuxReturn = 0x80111000;
+
+class AxMixer : public ::testing::Test {
+protected:
+    // A running voice reading `format` data from kData at 1:1 with no interpolation,
+    // full envelope and full left/right volume.
+    uint32_t voice(int index, uint16_t format, uint32_t start, uint32_t end) {
+        const uint32_t pb = kPbs + index * axpb::kSize;
+        mem.write16(pb + axpb::kState, 1);
+        mem.write16(pb + axpb::kSrcSelect, 2);
+        mem.write16(pb + axpb::kFormat, format);
+        mem.write32(pb + axpb::kCurrentAddress, start);
+        mem.write32(pb + axpb::kEndAddress, end);
+        mem.write32(pb + axpb::kRatio, 0x10000);
+        mem.write16(pb + axpb::kVolume, 0x8000);
+        mem.write16(pb + axpb::kMix + 0, 0x8000);  // L
+        mem.write16(pb + axpb::kMix + 4, 0x8000);  // R
+        frame.voices = std::max<uint32_t>(frame.voices, index + 1);
+        return pb;
+    }
+    void pcm16(uint32_t index, int16_t value) { mem.write16(kData + 2 * index, static_cast<uint16_t>(value)); }
+    AxFrameResult mix() { return mix_ax_frame(mem, frame, out); }
+
+    Memory mem;
+    AxFrame frame{.pbs = kPbs};
+    int16_t out[2 * kAxFrameSamples] = {};
+};
+
+}  // namespace
+
+TEST(AxAdpcm, DecodesNibblesWithScaleAndPrediction) {
+    int16_t coefficients[16] = {};
+    coefficients[2] = 2048;  // predictor 1: 1.0 * history1
+    coefficients[3] = -1024;  //              -0.5 * history2
+    int16_t h1 = 0, h2 = 0;
+    EXPECT_EQ(decode_adpcm(0x3, 0x02, coefficients, h1, h2), 12);  // 3 << 2, predictor 0 is zero
+    EXPECT_EQ(decode_adpcm(0xF, 0x00, coefficients, h1, h2), -1);  // nibbles are signed
+    EXPECT_EQ(h1, -1);
+    EXPECT_EQ(h2, 12);
+    EXPECT_EQ(decode_adpcm(0x1, 0x10, coefficients, h1, h2), 1 - 1 - 6);  // 1 + h1 - h2 / 2
+    h1 = 30000, h2 = 0;
+    EXPECT_EQ(decode_adpcm(0x7, 0x1C, coefficients, h1, h2), 32767);  // clamps
+}
+
+TEST(AxAdpcm, ExtremeInputsSaturateWithoutOverflow) {
+    int16_t coefficients[16];
+    for (int16_t& c : coefficients) c = 32767;
+    int16_t h1 = 32767, h2 = 32767;
+    EXPECT_EQ(decode_adpcm(0x7, 0x7F, coefficients, h1, h2), 32767);
+    for (int16_t& c : coefficients) c = -32768;
+    h1 = 32767, h2 = 32767;
+    EXPECT_EQ(decode_adpcm(0x8, 0x7F, coefficients, h1, h2), -32768);
+    EXPECT_EQ(h1, -32768);
+    EXPECT_EQ(h2, 32767);
+}
+
+TEST_F(AxMixer, PlaysPcm16AndWritesThePositionBack) {
+    for (int i = 0; i < 200; ++i) pcm16(i, static_cast<int16_t>(i * 10));
+    const uint32_t pb = voice(0, axpb::kFormatPcm16, kData / 2, kData / 2 + 199);
+    mem.write16(pb + axpb::kMix + 4, 0x4000);  // right at half volume
+    const AxFrameResult result = mix();
+    EXPECT_EQ(result.active_voices, 1u);
+    for (uint32_t i = 0; i < kAxFrameSamples; ++i) {
+        ASSERT_EQ(out[2 * i], static_cast<int16_t>(i * 10)) << i;
+        ASSERT_EQ(out[2 * i + 1], static_cast<int16_t>(i * 5)) << i;
+    }
+    EXPECT_EQ(mem.read32(pb + axpb::kCurrentAddress), kData / 2 + kAxFrameSamples);
+    EXPECT_EQ(mem.read16(pb + axpb::kState), 1);
+}
+
+TEST_F(AxMixer, Pcm8SamplesScaleToSixteenBits) {
+    mem.write8(kData, 0x40);
+    mem.write8(kData + 1, 0xC0);
+    voice(0, axpb::kFormatPcm8, kData, kData + 1000);
+    mix();
+    EXPECT_EQ(out[0], 0x4000);
+    EXPECT_EQ(out[2], -0x4000);
+}
+
+TEST_F(AxMixer, DecodesAdpcmFramesAndKeepsTheDecoderState) {
+    // Frames with header 0x00 (predictor 0, scale 1) and nibbles alternating 1, 2.
+    for (uint32_t f = 0; f < 8; ++f) {
+        mem.write8(kData + 8 * f, 0x00);
+        for (uint32_t b = 1; b < 8; ++b) mem.write8(kData + 8 * f + b, 0x12);
+    }
+    const uint32_t pb = voice(0, axpb::kFormatAdpcm, kData * 2, kData * 2 + 1000);
+    mix();
+    EXPECT_EQ(out[0], 1);
+    EXPECT_EQ(out[2], 2);
+    EXPECT_EQ(out[2 * 14], 1);  // the second frame's first sample, after its header
+    // 96 samples are 6 frames and 12 samples in: 6 * 16 + 2 + 12 nibbles.
+    EXPECT_EQ(mem.read32(pb + axpb::kCurrentAddress), kData * 2 + 6 * 16 + 14);
+    EXPECT_EQ(mem.read16(pb + axpb::kHistory1), 2u);
+    EXPECT_EQ(mem.read16(pb + axpb::kHistory2), 1u);
+}
+
+TEST_F(AxMixer, LoopsBackAndStopsAtTheEnd) {
+    for (int i = 0; i < 10; ++i) pcm16(i, static_cast<int16_t>(100 + i));
+    const uint32_t looping = voice(0, axpb::kFormatPcm16, kData / 2, kData / 2 + 9);
+    mem.write16(looping + axpb::kLoopFlag, 1);
+    mem.write32(looping + axpb::kLoopAddress, kData / 2 + 5);
+    AxFrameResult result = mix();
+    EXPECT_EQ(out[2 * 9], 109);
+    EXPECT_EQ(out[2 * 10], 105);
+    EXPECT_EQ(out[2 * 15], 105);
+    EXPECT_EQ(mem.read16(looping + axpb::kState), 1);
+    EXPECT_EQ(result.ended_voices, 0u);
+
+    mem.write16(looping + axpb::kLoopFlag, 0);
+    mem.write32(looping + axpb::kCurrentAddress, kData / 2);
+    result = mix();
+    EXPECT_EQ(out[2 * 9], 109);
+    EXPECT_EQ(out[2 * 10], 0);
+    EXPECT_EQ(result.ended_voices, 1u);
+    EXPECT_EQ(mem.read16(looping + axpb::kState), 0);
+    EXPECT_EQ(mem.read32(looping + axpb::kCurrentAddress), kData / 2 + 10);
+}
+
+TEST_F(AxMixer, TheResamplingRatioSetsThePitch) {
+    for (int i = 0; i < 400; ++i) pcm16(i, static_cast<int16_t>(i));
+    const uint32_t fast = voice(0, axpb::kFormatPcm16, kData / 2, kData / 2 + 399);
+    mem.write16(fast + axpb::kSrcSelect, 1);    // linear interpolation
+    mem.write32(fast + axpb::kRatio, 0x20000);  // an octave up: two inputs per output
+    mix();
+    EXPECT_EQ(mem.read32(fast + axpb::kCurrentAddress), kData / 2 + 2 * kAxFrameSamples);
+    EXPECT_EQ(out[2 * 10], 20);  // no fraction left: the older of the two newest inputs
+
+    mem.write32(fast + axpb::kCurrentAddress, kData / 2);
+    mem.write32(fast + axpb::kRatio, 0x8000);  // an octave down
+    for (int i = 0; i < 4; ++i) mem.write16(fast + axpb::kLastSamples + 2 * i, 0);
+    mix();
+    EXPECT_EQ(mem.read32(fast + axpb::kCurrentAddress), kData / 2 + kAxFrameSamples / 2);
+    EXPECT_EQ(mem.read16(fast + axpb::kFraction), 0u);
+    // Linear between the two older inputs: every other output lands halfway.
+    EXPECT_EQ(out[2 * 21], 9);
+    EXPECT_EQ(out[2 * 22], 10);  // 9.5 rounds up
+    EXPECT_EQ(out[2 * 23], 10);
+}
+
+TEST_F(AxMixer, NoSampleRateConversionPlaysOneToOne) {
+    for (int i = 0; i < 200; ++i) pcm16(i, static_cast<int16_t>(i));
+    const uint32_t pb = voice(0, axpb::kFormatPcm16, kData / 2, kData / 2 + 199);
+    mem.write32(pb + axpb::kRatio, 0);  // stale: AX leaves the ratio alone for SRC type none
+    mem.write16(pb + axpb::kFraction, 0x8000);
+    mix();
+    EXPECT_EQ(mem.read32(pb + axpb::kCurrentAddress), kData / 2 + kAxFrameSamples);
+    EXPECT_EQ(out[2 * 10], 10);
+    EXPECT_EQ(mem.read16(pb + axpb::kFraction), 0u);
+}
+
+TEST_F(AxMixer, Pcm16AddressesThatWouldWrapAreRejected) {
+    for (int i = 0; i < 200; ++i) pcm16(i, 1000);
+    // Doubled to a byte address this wraps around to kData.
+    const uint32_t pb = voice(0, axpb::kFormatPcm16, 0x80000000u + kData / 2, 0x80000000u + kData / 2 + 199);
+    const AxFrameResult result = mix();
+    EXPECT_EQ(out[0], 0);
+    EXPECT_EQ(result.ended_voices, 1u);
+    EXPECT_EQ(mem.read16(pb + axpb::kState), 0);
+}
+
+TEST_F(AxMixer, AnEnvelopeAboveUnityClampsInsteadOfWrapping) {
+    for (int i = 0; i < 100; ++i) pcm16(i, i % 2 ? -30000 : 30000);
+    const uint32_t pb = voice(0, axpb::kFormatPcm16, kData / 2, kData / 2 + 99);
+    mem.write16(pb + axpb::kVolume, 0xFFFF);  // almost 2.0
+    mix();
+    EXPECT_EQ(out[0], 32767);
+    EXPECT_EQ(out[2], -32768);
+}
+
+TEST_F(AxMixer, ExtremeFilterAndAuxValuesSaturate) {
+    for (int i = 0; i < 100; ++i) pcm16(i, 32767);
+    const uint32_t pb = voice(0, axpb::kFormatPcm16, kData / 2, kData / 2 + 99);
+    mem.write16(pb + axpb::kLowPass, 1);
+    mem.write16(pb + axpb::kLowPass + 2, 32767);  // history
+    mem.write16(pb + axpb::kLowPass + 4, 0xFFFF);  // a0
+    mem.write16(pb + axpb::kLowPass + 6, 0xFFFF);  // b0
+    for (uint32_t i = 0; i < kAxFrameSamples; ++i) mem.write32(kAuxReturn + 4 * i, 0x7FFFFFFF);
+    frame.aux[0] = {.send = kAuxSend, .ret = kAuxReturn, .return_volume = 0xFFFF};
+    mix();
+    EXPECT_EQ(mem.read16(pb + axpb::kLowPass + 2), 32767u);
+    EXPECT_EQ(out[0], 32767);
+    EXPECT_EQ(out[2 * 95 + 1], 32767);
+}
+
+TEST_F(AxMixer, TheVolumeEnvelopeRampsAndPersists) {
+    for (int i = 0; i < 100; ++i) pcm16(i, 1000);
+    const uint32_t pb = voice(0, axpb::kFormatPcm16, kData / 2, kData / 2 + 99);
+    mem.write16(pb + axpb::kVolume + 2, static_cast<uint16_t>(-0x100));
+    mix();
+    EXPECT_EQ(out[0], 1000);
+    EXPECT_LT(out[2 * 95], out[2 * 1]);
+    EXPECT_EQ(mem.read16(pb + axpb::kVolume), 0x8000 - 96 * 0x100);
+    EXPECT_EQ(mem.read16(pb + axpb::kVolume + 2), static_cast<uint16_t>(-0x100));
+}
+
+TEST_F(AxMixer, VoicesSumAndTheOutputClamps) {
+    for (int i = 0; i < 100; ++i) pcm16(i, 30000);
+    voice(0, axpb::kFormatPcm16, kData / 2, kData / 2 + 99);
+    voice(1, axpb::kFormatPcm16, kData / 2, kData / 2 + 99);
+    const uint32_t stopped = voice(2, axpb::kFormatPcm16, kData / 2, kData / 2 + 99);
+    mem.write16(stopped + axpb::kState, 0);
+    EXPECT_EQ(mix().active_voices, 2u);
+    EXPECT_EQ(out[0], 32767);
+    EXPECT_EQ(out[1], 32767);
+}
+
+TEST_F(AxMixer, AuxSendsReachTheCallbackBufferAndReturnsMixBack) {
+    for (int i = 0; i < 100; ++i) pcm16(i, 1000);
+    const uint32_t pb = voice(0, axpb::kFormatPcm16, kData / 2, kData / 2 + 99);
+    mem.write16(pb + axpb::kMix + 0, 0);       // no dry left
+    mem.write16(pb + axpb::kMix + 8, 0x4000);  // aux A left at half
+    for (uint32_t i = 0; i < kAxFrameSamples; ++i) mem.write32(kAuxReturn + 4 * i, 300);  // returned left
+    frame.aux[0] = {.send = kAuxSend, .ret = kAuxReturn, .return_volume = 0x4000};
+    mix();
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(kAuxSend)), 500);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(kAuxSend + 384)), 0);  // nothing sent right
+    EXPECT_EQ(out[0], 150);                                          // the return at half volume
+    EXPECT_EQ(out[1], 1000);
+
+    frame.aux[0].send = 0;  // no callback: no send, no return
+    mem.write32(kAuxSend, 0);
+    mem.write32(pb + axpb::kCurrentAddress, kData / 2);
+    mix();
+    EXPECT_EQ(mem.read32(kAuxSend), 0u);
+    EXPECT_EQ(out[0], 0);
+}
+
+TEST(WavWriter, WritesAPcmHeaderWithTheFinalSizes) {
+    const auto path = std::filesystem::temp_directory_path() / "redshell_test.wav";
+    {
+        WavWriter wav;
+        std::string error;
+        ASSERT_TRUE(wav.open(path, 32000, 2, &error)) << error;
+        const int16_t samples[] = {1, -1, 0x1234, -0x1234};
+        wav.write(samples);
+        EXPECT_EQ(wav.frames(), 2u);
+        EXPECT_TRUE(wav.close());
+    }
+    std::ifstream file(path, std::ios::binary);
+    const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(file)), {});
+    std::filesystem::remove(path);
+    ASSERT_EQ(bytes.size(), 44u + 8u);
+    auto u32 = [&](size_t at) { return bytes[at] | bytes[at + 1] << 8 | bytes[at + 2] << 16 | uint32_t{bytes[at + 3]} << 24; };
+    EXPECT_EQ(std::string(bytes.begin(), bytes.begin() + 4), "RIFF");
+    EXPECT_EQ(u32(4), 36u + 8u);
+    EXPECT_EQ(std::string(bytes.begin() + 8, bytes.begin() + 16), "WAVEfmt ");
+    EXPECT_EQ(u32(24), 32000u);
+    EXPECT_EQ(u32(28), 32000u * 4);
+    EXPECT_EQ(u32(40), 8u);
+    EXPECT_EQ(bytes[44], 1);
+    EXPECT_EQ(bytes[46], 0xFF);
+    EXPECT_EQ(bytes[48], 0x34);
+    EXPECT_EQ(bytes[49], 0x12);
+}
+
+TEST(WavWriter, RejectsAnEmptyFormat) {
+    const auto path = std::filesystem::temp_directory_path() / "redshell_test_empty.wav";
+    WavWriter wav;
+    std::string error;
+    EXPECT_FALSE(wav.open(path, 32000, 0, &error));
+    EXPECT_FALSE(error.empty());
+    EXPECT_FALSE(wav.open(path, 0, 2, &error));
+    EXPECT_FALSE(wav.is_open());
+    EXPECT_FALSE(std::filesystem::exists(path));
+}

@@ -137,6 +137,7 @@ void transform_vertices(const Registers& r, const DrawCall& call, std::vector<Ou
     for (uint32_t c = 0; c < num_colors; ++c) {
         lighting |= bits(r.xf[xf::kColorControl0 + c], 1, 1) || bits(r.xf[xf::kAlphaControl0 + c], 1, 1);
     }
+    for (uint32_t t = 0; t < num_texgens; ++t) lighting |= bits(r.xf[xf::kTexGen0 + t], 4, 3) == 1;  // emboss
     Light lights[8];
     if (lighting) {
         for (int l = 0; l < 8; ++l) lights[l] = read_light(r, l);
@@ -207,10 +208,17 @@ void transform_vertices(const Registers& r, const DrawCall& call, std::vector<Ou
                 s = o.color[type - 2][0];
                 tt = o.color[type - 2][1];
                 q = 1.0f;
-            } else if (type == 1) {  // emboss: shift an earlier coordinate (approximated by a copy)
+            } else if (type == 1) {
+                // Emboss: an earlier coordinate shifted by the direction to a light,
+                // projected onto the transformed second (s) and third (t) NBT vectors,
+                // the XF's binormal T and B rows. They stay unnormalized: the normal
+                // matrix's scale sets the strength of the effect.
                 const uint32_t from = std::min<uint32_t>(bits(gen, 12, 3), 7);
-                s = o.tex[from][0];
-                tt = o.tex[from][1];
+                const Vec3 to_light = normalize(lights[bits(gen, 15, 3)].position - eye);
+                const Vec3 binormal_t = normal_transform(r, nm, in.normal[1]);
+                const Vec3 binormal_b = normal_transform(r, nm, in.normal[2]);
+                s = o.tex[from][0] + dot(to_light, binormal_t);
+                tt = o.tex[from][1] + dot(to_light, binormal_b);
                 q = o.tex[from][2];
             } else {
                 const uint32_t tm = in.tex_matrix[t] * 4u;
