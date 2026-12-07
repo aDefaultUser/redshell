@@ -25,6 +25,7 @@ void retrace(PpcContext& irq) {
     Memory& mem = system.memory();
     ViState& state = system.vi();
     ++state.retraces;
+    if (state.host_retrace) state.host_retrace(state.retraces);
     if (state.pre_callback != 0) call_guest(irq, mem, state.pre_callback, {state.retraces});
     if (state.current_framebuffer != state.next_framebuffer) {
         state.current_framebuffer = state.next_framebuffer;

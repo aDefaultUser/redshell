@@ -47,6 +47,7 @@ void hle_call(uint32_t slot, PpcContext& ctx, Memory& mem) {
                      ctx.r[5], ctx.r[6], ctx.lr);
     }
     entry.handler(ctx, mem);
+    if (g_trace) std::fprintf(stderr, "[hle]   %s -> %08X\n", entry.import->name, ctx.r[3]);
     if (g_epilogue) g_epilogue(ctx, mem);
 }
 

@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <vector>
 
 namespace redshell {
 
@@ -43,10 +44,22 @@ public:
     double read_f64(uint32_t address) const { return std::bit_cast<double>(read64(address)); }
 
     // Narrow writes take the full register and keep the low bits, like stb/sth.
-    void write8(uint32_t address, uint32_t value) { base_[address] = static_cast<uint8_t>(value); }
-    void write16(uint32_t address, uint32_t value) { store(address, __builtin_bswap16(static_cast<uint16_t>(value))); }
-    void write32(uint32_t address, uint32_t value) { store(address, __builtin_bswap32(value)); }
-    void write64(uint32_t address, uint64_t value) { store(address, __builtin_bswap64(value)); }
+    void write8(uint32_t address, uint32_t value) {
+        if (gathered(address)) [[unlikely]] return gather(value, 1);
+        base_[address] = static_cast<uint8_t>(value);
+    }
+    void write16(uint32_t address, uint32_t value) {
+        if (gathered(address)) [[unlikely]] return gather(value, 2);
+        store(address, __builtin_bswap16(static_cast<uint16_t>(value)));
+    }
+    void write32(uint32_t address, uint32_t value) {
+        if (gathered(address)) [[unlikely]] return gather(value, 4);
+        store(address, __builtin_bswap32(value));
+    }
+    void write64(uint32_t address, uint64_t value) {
+        if (gathered(address)) [[unlikely]] return gather(value, 8);
+        store(address, __builtin_bswap64(value));
+    }
     void write_f32(uint32_t address, float value) { write32(address, std::bit_cast<uint32_t>(value)); }
     void write_f64(uint32_t address, double value) { write64(address, std::bit_cast<uint64_t>(value)); }
 
@@ -58,11 +71,26 @@ public:
     static constexpr uint32_t kHardwareBlockSize = 64u << 10;
     void map_hardware_scratch();
 
+    // The GX write-gather pipe. With a sink attached, every store to its page is appended
+    // to the sink in guest (big-endian) byte order, so the command stream lifted GX code
+    // writes reaches the command processor verbatim. Without one, stores land in the
+    // scratch page as before.
+    static constexpr uint32_t kGatherPipe = 0xCC008000;
+    void attach_gather_pipe(std::vector<uint8_t>* sink) { gather_pipe_ = sink; }
+    std::vector<uint8_t>* gather_pipe() const { return gather_pipe_; }
+
     // Bounds-checked bulk copies for loaders and devices; return false if unmapped.
     bool copy_in(uint32_t address, std::span<const uint8_t> bytes);
     bool copy_out(uint32_t address, std::span<uint8_t> bytes) const;
 
 private:
+    bool gathered(uint32_t address) const {
+        return (address & 0xFFFFF000u) == kGatherPipe && gather_pipe_ != nullptr;
+    }
+    // Appends the low `size` bytes of `value`, most significant first. Out of line and
+    // cold so the check stays small at the many inlined store sites.
+    [[gnu::noinline, gnu::cold]] void gather(uint64_t value, int size);
+
     template <typename T>
     T load(uint32_t address) const {
         T value;
@@ -77,6 +105,7 @@ private:
     uint8_t* base_ = nullptr;
     int mem1_fd_ = -1;
     int mem2_fd_ = -1;
+    std::vector<uint8_t>* gather_pipe_ = nullptr;
 };
 
 }  // namespace redshell

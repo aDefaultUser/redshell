@@ -5,16 +5,19 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "gx/fifo.h"
 #include "hle/dvd.h"
 #include "hle/kernel.h"
 #include "hle/nand.h"
 #include "redshell/guest.h"
+#include "redshell/input.h"
 #include "redshell/loader.h"
 #include "redshell/memory.h"
 
@@ -34,6 +37,25 @@ struct ViState {
     Ticks interval = 0;
     Kernel::EventId retrace_event = 0;  // the periodic retrace, once VIInit started it
     uint32_t stop_after = 0;  // stop the kernel after this many retraces (0: never)
+    // Called by the host at the start of every retrace (input, pacing, presentation).
+    std::function<void(uint32_t retrace)> host_retrace;
+};
+
+struct InputHle {
+    InputState host;  // the host's controller, updated every retrace
+    ControllerMode mode = ControllerMode::GameCube;
+    bool gamecube() const { return mode != ControllerMode::WiiRemote; }
+    bool wiimote() const { return mode != ControllerMode::GameCube; }
+    // Wii Remote buttons at the latest retrace KPAD/WPAD was read in and the one before,
+    // so every read within one retrace reports the same edges.
+    uint32_t read_retrace = UINT32_MAX;
+    uint16_t previous = 0;
+    uint16_t current = 0;
+    uint32_t connect_callback[4] = {};
+    uint32_t extension_callback[4] = {};
+    uint32_t sampling_callback[4] = {};
+    uint32_t data_format[4] = {};
+    bool dpd_enabled[4] = {};
 };
 
 struct GxState {
@@ -52,6 +74,13 @@ struct GxState {
     // GXBegin runs for every draw: its lifted body is looked up once.
     GuestFunction begin_original = nullptr;
     bool begin_resolved = false;
+    // Rendering: the bytes written to the write-gather pipe and the command processor
+    // that executes them (both absent when the GPU is not emulated).
+    std::vector<uint8_t> fifo;
+    gx::CommandProcessor* processor = nullptr;
+    // Display lists being recorded (GXBeginDisplayList) collect here instead.
+    std::vector<uint8_t> display_list;
+    bool recording = false;
 };
 
 struct AudioState {
@@ -81,6 +110,7 @@ public:
         std::optional<std::filesystem::path> mod_dir;
         std::filesystem::path nand_dir;
         bool trace = false;
+        ControllerMode controllers = ControllerMode::GameCube;
     };
 
     System(Memory& mem, const GuestLayout& layout, LoadedImage image, const BootEnvironment& env, Options options);
@@ -102,6 +132,7 @@ public:
     GxState& gx() { return gx_; }
     AudioState& audio() { return audio_; }
     IosState& ios() { return ios_; }
+    InputHle& input() { return input_; }
 
     // Records the first time a boot milestone is reached.
     void milestone(const std::string& name);
@@ -137,6 +168,7 @@ private:
     GxState gx_;
     AudioState audio_;
     IosState ios_;
+    InputHle input_;
     std::vector<Milestone> milestones_;
     std::vector<std::string> reports_;
     std::vector<std::string> logged_;

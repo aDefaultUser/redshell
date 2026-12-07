@@ -195,6 +195,15 @@ void h_ioctlv_async(PpcContext& ctx, Memory& mem) {
 void h_ioctlv_reboot(PpcContext& ctx, Memory&) { return_s32(ctx, kIosInvalid); }
 
 void nothing(PpcContext&, Memory&) {}
+
+// IPCInit/IPCReInit only record the IPC buffer bounds the boot environment left in
+// low memory; libraries such as NCD then reserve their heaps from that arena.
+void ipc_init(PpcContext& ctx, Memory& mem) {
+    if (GuestFunction original = hle::original("IPCInit")) original(ctx, mem);
+}
+void ipc_reinit(PpcContext& ctx, Memory& mem) {
+    if (GuestFunction original = hle::original("IPCReInit")) original(ctx, mem);
+}
 void return_zero(PpcContext& ctx, Memory&) { return_u32(ctx, 0); }
 void return_false(PpcContext& ctx, Memory&) { return_bool(ctx, false); }
 void return_true(PpcContext& ctx, Memory&) { return_bool(ctx, true); }
@@ -257,8 +266,8 @@ constexpr HandlerEntry kHandlers[] = {
     {"IOS_Ioctlv", &h_ioctlv},
     {"IOS_IoctlvAsync", &h_ioctlv_async},
     {"IOS_IoctlvReboot", &h_ioctlv_reboot},
-    {"IPCInit", &nothing},
-    {"IPCReInit", &nothing},
+    {"IPCInit", &ipc_init},
+    {"IPCReInit", &ipc_reinit},
     {"ESP_GetTitleId", &es_get_title_id},
     {"ESP_GetDataDir", &es_get_data_dir},
     {"SCInit", &sc_init},

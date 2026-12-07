@@ -68,6 +68,9 @@ GXCopyDisp
 GXCopyTex
 GXBegin
 GXCallDisplayList
+GXFlush
+GXBeginDisplayList
+GXEndDisplayList
 
 # input.cpp
 PADInit

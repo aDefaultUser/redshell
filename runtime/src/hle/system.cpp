@@ -6,6 +6,7 @@
 #include <fstream>
 #include <stdexcept>
 
+#include "hle/wc24.h"
 #include "redshell/dispatch.h"
 
 namespace redshell::hle {
@@ -30,7 +31,9 @@ System::System(Memory& mem, const GuestLayout& layout, LoadedImage image, const 
       dvd_(Vfs(options_.extracted / "files", options_.mod_dir), read_fst(options_.extracted / "sys")),
       nand_(options_.nand_dir, env.title_id_low) {
     if (g_system != nullptr) throw std::logic_error("only one System may exist at a time");
+    seed_wc24_files(options_.nand_dir);
     vi_.tv_format = env.tv_format;
+    input_.mode = options_.controllers;
     g_system = this;
 }
 

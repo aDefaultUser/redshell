@@ -1,16 +1,19 @@
 #pragma once
 
-// Minimal native Vulkan + SDL3 host: instance, physical/logical device, and
-// (when not headless) an SDL window, surface and swapchain that can present a
-// cleared frame. The future GX backend builds on these handles.
+// Native Vulkan + SDL3 host: instance, physical/logical device, and (when not
+// headless) an SDL window, surface and swapchain. The GX renderer draws with these
+// handles and presents its frames through present_image().
 
 #include <vulkan/vulkan.h>
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
 struct SDL_Window;
+union SDL_Event;
 
 namespace redshell {
 
@@ -20,7 +23,11 @@ struct VkHostConfig {
     uint32_t height = 720;
     // Headless hosts skip SDL entirely: no window, surface or swapchain.
     bool headless = false;
+    // Enables VK_LAYER_KHRONOS_validation (init fails if it is not installed) and counts
+    // the errors it reports; each message is printed to stderr.
     bool validation = false;
+    // FIFO presentation (wait for vertical blank); otherwise mailbox/immediate when available.
+    bool vsync = true;
 };
 
 class VkHost {
@@ -34,10 +41,15 @@ public:
     bool init(const VkHostConfig& config, std::string* error);
     void shutdown();
 
-    // Pumps SDL events; returns false once the window has been closed.
-    bool poll_events();
+    // Pumps SDL events, passing each to `handler`; returns false once the window has been closed.
+    bool poll_events(const std::function<void(const SDL_Event&)>& handler = {});
     // Clears the next swapchain image to the given color and presents it.
     bool present_clear(float r, float g, float b, std::string* error);
+    // Scales `image` (in TRANSFER_SRC_OPTIMAL, `width` x `height` used) into the window
+    // at `aspect` (width / height), letterboxed or pillarboxed on black, and presents it.
+    // Work that wrote the image must have been submitted to queue() before.
+    bool present_image(VkImage image, uint32_t width, uint32_t height, float aspect, std::string* error);
+    SDL_Window* window() const { return window_; }
 
     VkInstance instance() const { return instance_; }
     VkPhysicalDevice physical_device() const { return physical_device_; }
@@ -46,6 +58,8 @@ public:
     uint32_t queue_family() const { return queue_family_; }
     const std::string& device_name() const { return device_name_; }
     bool headless() const { return window_ == nullptr; }
+    // Errors reported by the validation layer so far (always 0 without validation).
+    uint64_t validation_errors() const { return validation_errors_.load(std::memory_order_relaxed); }
 
 private:
     bool create_instance(const VkHostConfig& config, std::string* error);
@@ -54,10 +68,16 @@ private:
     bool create_swapchain(std::string* error);
     bool create_swapchain_resources(std::string* error);
     void destroy_swapchain();
+    // Acquires a swapchain image and begins its command buffer; false (no error) when
+    // there is nothing to draw to right now (minimized, out of date).
+    bool begin_frame(uint32_t* index, bool* skipped, std::string* error);
+    bool end_frame(uint32_t index, VkResult acquired, std::string* error);
 
     SDL_Window* window_ = nullptr;
     bool sdl_initialized_ = false;
     VkInstance instance_ = VK_NULL_HANDLE;
+    VkDebugUtilsMessengerEXT messenger_ = VK_NULL_HANDLE;
+    std::atomic<uint64_t> validation_errors_{0};
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
     VkPhysicalDevice physical_device_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
@@ -73,6 +93,8 @@ private:
     VkSemaphore image_available_ = VK_NULL_HANDLE;
     std::vector<VkSemaphore> render_finished_;  // one per swapchain image
     VkFence frame_fence_ = VK_NULL_HANDLE;
+    VkResult last_acquire_ = VK_SUCCESS;
+    bool vsync_ = true;
 };
 
 }  // namespace redshell

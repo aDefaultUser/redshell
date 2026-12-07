@@ -13,12 +13,15 @@
 #include <string>
 #include <vector>
 
+#include "gx/fifo.h"
 #include "hle/abi.h"
 #include "hle/dvd.h"
 #include "hle/format.h"
 #include "hle/modules.h"
 #include "hle/nand.h"
 #include "hle/system.h"
+#include "redshell/guest.h"
+#include "redshell/input.h"
 
 using namespace redshell;
 using namespace redshell::hle;
@@ -473,6 +476,204 @@ TEST_F(HleSystem, ViConfigureChangesTheRetraceRate) {
     EXPECT_FALSE(kernel.failed()) << kernel.stop_reason();
     EXPECT_EQ(system->vi().retraces, 2u);
     EXPECT_EQ(kernel.now(), 2 * (kTicksPerSecond / 50));  // no stray 60 Hz retrace
+}
+
+TEST_F(HleSystem, PadReadReportsTheGameCubeControllerInPortZero) {
+    constexpr uint32_t kStatus = 0x80100000;
+    options.controllers = ControllerMode::GameCube;
+    auto system = make_system();
+    system->input().host.buttons = button::kA | button::kStart;
+    system->input().host.stick_x = 1.0f;
+    system->input().host.trigger_r = 1.0f;
+    call("PADRead", {kStatus});
+    EXPECT_EQ(ctx.r[3], 0x80000000u);  // port 0 was read
+    EXPECT_EQ(mem.read16(kStatus), 0x1100);
+    EXPECT_EQ(static_cast<int8_t>(mem.read8(kStatus + 2)), 100);
+    EXPECT_EQ(mem.read8(kStatus + 7), 255);
+    EXPECT_EQ(mem.read8(kStatus + 10), 0);
+    for (uint32_t port = 1; port < 4; ++port) {
+        EXPECT_EQ(static_cast<int8_t>(mem.read8(kStatus + 12 * port + 10)), -1) << port;  // no controller
+    }
+    // Without a GameCube controller every port is empty, and the Wii Remote is probed instead.
+    system->input().mode = ControllerMode::WiiRemote;
+    call("PADRead", {kStatus});
+    EXPECT_EQ(ctx.r[3], 0u);
+    EXPECT_EQ(static_cast<int8_t>(mem.read8(kStatus + 10)), -1);
+    call("WPADProbe", {0, kStatus + 0x40});
+    EXPECT_EQ(ctx.r[3], 0u);
+    EXPECT_EQ(mem.read32(kStatus + 0x40), 0u);  // core controller
+    call("WPADProbe", {1, kStatus + 0x40});
+    EXPECT_EQ(static_cast<int32_t>(ctx.r[3]), -1);
+}
+
+TEST_F(HleSystem, KpadReadLatchesButtonEdgesOncePerRetrace) {
+    constexpr uint32_t kSamples = 0x80100000, kWpad = 0x80100400;
+    options.controllers = ControllerMode::WiiRemote;
+    auto system = make_system();
+    InputState& host = system->input().host;
+    host.buttons = button::kA;
+    system->vi().retraces = 10;
+    call("KPADRead", {0, kSamples, 16});
+    ASSERT_EQ(ctx.r[3], 1u);
+    EXPECT_EQ(mem.read32(kSamples + 0x00), 0x0800u);  // hold
+    EXPECT_EQ(mem.read32(kSamples + 0x04), 0x0800u);  // trig
+    EXPECT_EQ(mem.read8(kSamples + 0x5D), 0);         // wpad_err
+    // Every read within the same retrace sees the same edge.
+    call("KPADRead", {0, kSamples, 16});
+    EXPECT_EQ(mem.read32(kSamples + 0x04), 0x0800u);
+    system->vi().retraces = 11;
+    call("KPADRead", {0, kSamples, 16});
+    EXPECT_EQ(mem.read32(kSamples + 0x04), 0u);
+    host.buttons = button::kUp;  // the remote is held sideways: screen up is its right
+    system->vi().retraces = 12;
+    call("KPADRead", {0, kSamples, 16});
+    EXPECT_EQ(mem.read32(kSamples + 0x00), 0x0002u);
+    EXPECT_EQ(mem.read32(kSamples + 0x08), 0x0800u);  // release
+
+    call("WPADRead", {0, kWpad});
+    EXPECT_EQ(mem.read16(kWpad), 0x0002);
+    EXPECT_EQ(mem.read8(kWpad + 0x29), 0);  // err
+    call("KPADRead", {1, kSamples, 16});
+    EXPECT_EQ(ctx.r[3], 0u);
+    EXPECT_EQ(static_cast<int8_t>(mem.read8(kSamples + 0x5D)), -1);
+}
+
+TEST_F(HleSystem, KpadAndWpadRejectEmptyBuffersAndUnknownChannels) {
+    constexpr uint32_t kSamples = 0x80100000;
+    options.controllers = ControllerMode::WiiRemote;
+    auto system = make_system();
+    // A zero-length sample buffer is never written, not even the error sample.
+    fill(mem, kSamples, 0x84, 0xAB);
+    call("KPADRead", {0, kSamples, 0});
+    EXPECT_EQ(ctx.r[3], 0u);
+    for (uint32_t i = 0; i < 0x84; ++i) ASSERT_EQ(mem.read8(kSamples + i), 0xAB) << i;
+    call("KPADRead", {1, kSamples, 1});  // no remote on channel 1: one error sample
+    EXPECT_EQ(static_cast<int8_t>(mem.read8(kSamples + 0x5D)), -1);
+
+    // Channel 4 does not alias channel 0.
+    call("WPADSetExtensionCallback", {0, 0x80001234});
+    call("WPADSetExtensionCallback", {4, 0x80005678});
+    EXPECT_EQ(ctx.r[3], 0u);
+    call("WPADSetExtensionCallback", {0, 0});
+    EXPECT_EQ(ctx.r[3], 0x80001234u);
+    call("WPADSetSamplingCallback", {0xFFFFFFFF, 0x80005678});
+    EXPECT_EQ(ctx.r[3], 0u);
+    call("WPADSetDataFormat", {0, 7});
+    call("WPADGetDataFormat", {4});
+    EXPECT_EQ(ctx.r[3], 0u);
+    call("WPADGetDataFormat", {0});
+    EXPECT_EQ(ctx.r[3], 7u);
+    call("WPADControlDpd", {0, 1, 0});
+    call("WPADIsDpdEnabled", {4});
+    EXPECT_EQ(ctx.r[3], 0u);
+    call("WPADIsDpdEnabled", {0});
+    EXPECT_EQ(ctx.r[3], 1u);
+}
+
+TEST_F(HleSystem, PadReadClampsAnalogTriggers) {
+    constexpr uint32_t kStatus = 0x80100000;
+    options.controllers = ControllerMode::GameCube;
+    auto system = make_system();
+    system->input().host.trigger_l = 2.5f;
+    system->input().host.trigger_r = -1.0f;
+    call("PADRead", {kStatus});
+    EXPECT_EQ(mem.read8(kStatus + 6), 255);
+    EXPECT_EQ(mem.read8(kStatus + 7), 0);
+}
+
+// Stand-ins for the lifted SDK bodies the display-list handlers wrap. GXBeginDisplayList
+// points the PI FIFO at the list like GXSetCPUFifo; GXFlush writes the dirty state (one
+// BP command) and 32 bytes of padding; GXEndDisplayList flushes through its HLE
+// trampoline and then reads the write pointer back, as the real one does.
+constexpr uint32_t kPiBase = 0xCC00300C, kPiEnd = 0xCC003010, kPiWrite = 0xCC003014;
+constexpr uint32_t kFlushedState = 0x28ABCDEF;
+
+void fake_begin_display_list(PpcContext& ctx, Memory& mem) {
+    mem.write32(kPiBase, ctx.r[3] & 0x1FFFFFE0);
+    mem.write32(kPiEnd, (ctx.r[3] + ctx.r[4] - 4) & 0x1FFFFFE0);
+    mem.write32(kPiWrite, ctx.r[3] & 0x1FFFFFE0);
+}
+
+void fake_flush(PpcContext&, Memory& mem) {
+    mem.write8(Memory::kGatherPipe, 0x61);
+    mem.write32(Memory::kGatherPipe, kFlushedState);
+    for (int i = 0; i < 8; ++i) mem.write32(Memory::kGatherPipe, 0);
+}
+
+void fake_end_display_list(PpcContext& ctx, Memory& mem) {
+    hle_call(1, ctx, mem);  // GXFlush
+    const uint32_t write = mem.read32(kPiWrite);
+    ctx.r[3] = (write & 0x20000000) ? 0 : write - mem.read32(kPiBase);
+}
+
+constexpr HleImport kDisplayListImports[] = {
+    {0x80001000, "GXBeginDisplayList", &fake_begin_display_list},
+    {0x80001100, "GXFlush", &fake_flush},
+    {0x80001200, "GXEndDisplayList", &fake_end_display_list},
+};
+
+TEST_F(HleSystem, DisplayListsKeepTheStateFlushedByGXEndDisplayList) {
+    constexpr uint32_t kList = 0x80200000;
+    mem.map_hardware_scratch();
+    auto system = make_system();
+    gx::CommandProcessor processor(mem, nullptr);
+    system->gx().processor = &processor;
+    mem.attach_gather_pipe(&system->gx().fifo);
+    register_handlers(gx_handlers());
+    ASSERT_EQ(bind(kDisplayListImports).bound, 3u);
+
+    fill(mem, kList, 128, 0xEE);
+    call("GXBeginDisplayList", {kList, 64});
+    const uint8_t command[] = {0x08, 0x50, 0x00, 0x00, 0x12, 0x34};  // a CP load
+    for (const uint8_t byte : command) mem.write8(Memory::kGatherPipe, byte);
+    call("GXEndDisplayList", {});
+    EXPECT_EQ(ctx.r[3], 64u);  // 6 + 5 + 32 bytes, padded to 32
+    for (size_t i = 0; i < sizeof command; ++i) EXPECT_EQ(mem.read8(kList + i), command[i]) << i;
+    EXPECT_EQ(mem.read8(kList + 6), 0x61);
+    EXPECT_EQ(mem.read32(kList + 7), kFlushedState);
+    for (uint32_t i = 11; i < 64; ++i) EXPECT_EQ(mem.read8(kList + i), 0) << i;
+    EXPECT_EQ(mem.read8(kList + 64), 0xEE);  // nothing past the list
+    EXPECT_TRUE(system->gx().fifo.empty());   // the flush did not leak into the main FIFO
+    EXPECT_EQ(mem.gather_pipe(), &system->gx().fifo);
+
+    // Buffers without room (none at all, or less than the list) report overflow and stay untouched.
+    for (const uint32_t capacity : {0u, 32u}) {
+        fill(mem, kList, 128, 0xEE);
+        call("GXBeginDisplayList", {kList, capacity});
+        call("GXEndDisplayList", {});
+        EXPECT_EQ(ctx.r[3], 0u) << capacity;
+        EXPECT_EQ(mem.read8(kList), 0xEE) << capacity;
+        EXPECT_TRUE(system->gx().fifo.empty()) << capacity;
+        EXPECT_EQ(mem.gather_pipe(), &system->gx().fifo);
+    }
+}
+
+TEST_F(HleSystem, NandStartsWithTheWiiConnect24SystemFiles) {
+    auto system = make_system();
+    const fs::path wc24 = options.nand_dir / "shared2/wc24";
+    std::ifstream file(wc24 / "nwc24msg.cfg", std::ios::binary);
+    std::vector<uint8_t> config((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    ASSERT_EQ(config.size(), 0x400u);
+    auto word = [&config](size_t offset) {
+        return uint32_t{config[offset]} << 24 | uint32_t{config[offset + 1]} << 16 | uint32_t{config[offset + 2]} << 8 |
+               config[offset + 3];
+    };
+    EXPECT_EQ(word(0), 0x57634366u);  // "WcCf"
+    EXPECT_EQ(word(4), 8u);
+    uint32_t sum = 0;
+    for (size_t offset = 0; offset < 0x3FC; offset += 4) sum += word(offset);
+    EXPECT_EQ(word(0x3FC), sum);
+    for (const char* name : {"nwc24msg.cbk", "nwc24fl.bin", "nwc24fls.bin", "nwc24dl.bin", "mbox/wc24send.ctl",
+                             "mbox/wc24send.mbx", "mbox/wc24recv.ctl", "mbox/wc24recv.mbx"}) {
+        EXPECT_TRUE(fs::is_regular_file(wc24 / name)) << name;
+    }
+    EXPECT_EQ(fs::file_size(wc24 / "nwc24dl.bin"), 0x800u + 120 * 0x200);
+
+    // Files the guest has changed are kept by later boots.
+    system.reset();
+    write_file(wc24 / "nwc24fl.bin", "changed");
+    system = make_system();
+    EXPECT_EQ(fs::file_size(wc24 / "nwc24fl.bin"), 7u);
 }
 
 TEST(HleImports, ListMatchesTheRegisteredHandlers) {

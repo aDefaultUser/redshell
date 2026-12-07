@@ -11,12 +11,16 @@ set(REDSHELL_GENERATED_DIR "" CACHE PATH "Output directory of `redshell lift` to
 
 find_package(SDL3 CONFIG REQUIRED)
 find_package(Vulkan REQUIRED)
+find_package(ZLIB REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(SHADERC REQUIRED IMPORTED_TARGET shaderc)
 
 # Core runtime used by lifted code: CPU state, memory, helpers, dispatch, VFS.
 add_library(redshell_runtime STATIC
     runtime/src/dispatch.cpp
     runtime/src/fpu.cpp
     runtime/src/hooks.cpp
+    runtime/src/input.cpp
     runtime/src/loader.cpp
     runtime/src/memory.cpp
     runtime/src/ops.cpp
@@ -25,6 +29,18 @@ add_library(redshell_runtime STATIC
 )
 target_include_directories(redshell_runtime PUBLIC runtime/include)
 target_compile_options(redshell_runtime PRIVATE -Wall -Wextra)
+
+# GX command processor, transform unit, texture decoders and TEV state (runtime/src/gx), no GPU API.
+add_library(redshell_gx STATIC
+    runtime/src/gx/fifo.cpp
+    runtime/src/gx/png.cpp
+    runtime/src/gx/tev.cpp
+    runtime/src/gx/texture.cpp
+    runtime/src/gx/xf.cpp
+)
+target_include_directories(redshell_gx PUBLIC runtime/src)
+target_link_libraries(redshell_gx PUBLIC redshell_runtime PRIVATE ZLIB::ZLIB)
+target_compile_options(redshell_gx PRIVATE -Wall -Wextra)
 
 # Clean-room high-level emulation of the Revolution OS and devices (runtime/src/hle).
 add_library(redshell_hle STATIC
@@ -43,14 +59,21 @@ add_library(redshell_hle STATIC
     runtime/src/hle/os_thread.cpp
     runtime/src/hle/system.cpp
     runtime/src/hle/vi.cpp
+    runtime/src/hle/wc24.cpp
 )
 target_include_directories(redshell_hle PUBLIC runtime/src)
-target_link_libraries(redshell_hle PUBLIC redshell_runtime ${CMAKE_DL_LIBS})
+target_link_libraries(redshell_hle PUBLIC redshell_runtime redshell_gx ${CMAKE_DL_LIBS})
 target_compile_options(redshell_hle PRIVATE -Wall -Wextra)
 
-# Native Vulkan + SDL3 host scaffold.
-add_library(redshell_host STATIC runtime/src/vk_host.cpp)
-target_link_libraries(redshell_host PUBLIC redshell_runtime Vulkan::Vulkan SDL3::SDL3)
+# Native Vulkan + SDL3 host: window, swapchain, input and the Vulkan GX renderer.
+add_library(redshell_host STATIC
+    runtime/src/vk_host.cpp
+    runtime/src/sdl_input.cpp
+    runtime/src/gx/shaders.cpp
+    runtime/src/gx/vk_renderer.cpp
+)
+target_link_libraries(redshell_host PUBLIC redshell_runtime redshell_gx Vulkan::Vulkan SDL3::SDL3
+                      PRIVATE PkgConfig::SHADERC)
 # Vulkan structs are initialized as `{sType}`, leaving the remaining fields zeroed.
 target_compile_options(redshell_host PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 
@@ -63,7 +86,11 @@ if(REDSHELL_BUILD_TESTS)
     find_package(GTest CONFIG REQUIRED)
     add_executable(redshell_tests
         runtime/tests/test_fpu.cpp
+        runtime/tests/test_gx_fifo.cpp
+        runtime/tests/test_gx_render.cpp
+        runtime/tests/test_gx_texture.cpp
         runtime/tests/test_hle_devices.cpp
+        runtime/tests/test_input.cpp
         runtime/tests/test_hle_kernel.cpp
         runtime/tests/test_lifted.cpp
         runtime/tests/test_loader.cpp
@@ -89,9 +116,16 @@ if(REDSHELL_GENERATED_DIR)
     add_executable(redshell_guest_check runtime/tools/guest_check.cpp)
     target_link_libraries(redshell_guest_check PRIVATE redshell_guest)
 
-    # Headless boot of the lifted game. Exported symbols let diagnostics name guest frames.
-    add_executable(redshell_boot runtime/tools/redshell_boot.cpp)
-    target_link_libraries(redshell_boot PRIVATE redshell_guest redshell_hle)
-    target_compile_options(redshell_boot PRIVATE -Wall -Wextra)
-    set_target_properties(redshell_boot PROPERTIES ENABLE_EXPORTS ON)
+    # Headless boot (optionally rendering offscreen) and the windowed player. Exported
+    # symbols let diagnostics name guest frames.
+    add_library(redshell_session STATIC runtime/tools/boot_session.cpp)
+    target_include_directories(redshell_session PUBLIC runtime/tools)
+    target_link_libraries(redshell_session PUBLIC redshell_guest redshell_hle redshell_host)
+    target_compile_options(redshell_session PRIVATE -Wall -Wextra)
+    foreach(tool redshell_boot redshell_play)
+        add_executable(${tool} runtime/tools/${tool}.cpp)
+        target_link_libraries(${tool} PRIVATE redshell_session)
+        target_compile_options(${tool} PRIVATE -Wall -Wextra)
+        set_target_properties(${tool} PROPERTIES ENABLE_EXPORTS ON)
+    endforeach()
 endif()

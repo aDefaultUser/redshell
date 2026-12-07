@@ -85,6 +85,10 @@ bool Memory::is_mapped(uint32_t address, uint32_t size) {
     return within(address, size, kLockedCacheBase, kLockedCacheSize);
 }
 
+void Memory::gather(uint64_t value, int size) {
+    for (int shift = 8 * (size - 1); shift >= 0; shift -= 8) gather_pipe_->push_back(static_cast<uint8_t>(value >> shift));
+}
+
 bool Memory::copy_in(uint32_t address, std::span<const uint8_t> bytes) {
     if (bytes.size() > UINT32_MAX || !is_mapped(address, static_cast<uint32_t>(bytes.size()))) return false;
     if (!bytes.empty()) std::memcpy(host(address), bytes.data(), bytes.size());

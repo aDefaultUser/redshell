@@ -1,0 +1,266 @@
+#include "boot_session.h"
+
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <exception>
+#include <unordered_set>
+
+#include "functions.h"
+#include "gx/png.h"
+#include "gx/vk_renderer.h"
+#include "hle/diagnostics.h"
+#include "hle/modules.h"
+#include "redshell/hle.h"
+#include "redshell/loader.h"
+
+namespace redshell::tools {
+namespace {
+
+using namespace redshell::hle;
+
+// Seconds from 2000-01-01 (the Wii epoch) to now, in time-base ticks.
+Ticks wall_clock_ticks() {
+    constexpr std::time_t kWiiEpoch = 946684800;
+    return static_cast<Ticks>(std::time(nullptr) - kWiiEpoch) * kTicksPerSecond;
+}
+
+const char* state_name(ThreadState state) {
+    switch (state) {
+        case ThreadState::Ready: return "ready";
+        case ThreadState::Running: return "running";
+        case ThreadState::Waiting: return "waiting";
+        case ThreadState::Moribund: return "exited";
+        case ThreadState::Dead: return "dead";
+    }
+    return "?";
+}
+
+std::string wait_name(WaitKey key) {
+    char text[48];
+    const auto low = static_cast<uint32_t>(key);
+    if (key == host_wait_key(0x56490001)) {
+        std::snprintf(text, sizeof text, "VI retrace");
+    } else if (key > 0xFFFFFFFFu && low >= 0x10000000u && low < 0x20000000u) {
+        std::snprintf(text, sizeof text, "sleep timer");
+    } else if (key > 0xFFFFFFFFu) {
+        std::snprintf(text, sizeof text, "host event %X", low);
+    } else {
+        std::snprintf(text, sizeof text, "queue %08X", static_cast<uint32_t>(key));
+    }
+    return text;
+}
+
+void print_list(const char* title, const std::vector<std::string>& items, size_t limit) {
+    std::printf("  %s (%zu):", title, items.size());
+    for (size_t i = 0; i < items.size() && i < limit; ++i) std::printf("%s %s", i ? "," : "", items[i].c_str());
+    if (items.size() > limit) std::printf(", ...");
+    std::printf("\n");
+}
+
+unsigned long long ull(uint64_t value) { return static_cast<unsigned long long>(value); }
+
+}  // namespace
+
+bool parse_screenshot(const std::string& spec, Screenshot* out, std::string* error) {
+    const size_t colon = spec.find(':');
+    if (colon == std::string::npos || colon == 0 || colon + 1 == spec.size()) {
+        *error = "--screenshot needs FRAME:PATH, got \"" + spec + "\"";
+        return false;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long frame = std::strtoull(spec.c_str(), &end, 10);
+    if (end != spec.c_str() + colon || errno != 0 || frame == 0 || frame > UINT32_MAX) {
+        *error = "--screenshot frame must be a retrace number of at least 1, got \"" + spec + "\"";
+        return false;
+    }
+    out->frame = static_cast<uint32_t>(frame);
+    out->path = spec.substr(colon + 1);
+    return true;
+}
+
+Session::Session() : mem_(std::make_unique<Memory>()) { mem_->map_hardware_scratch(); }
+
+Session::~Session() = default;
+
+bool Session::load(const System::Options& options) {
+    const GuestLayout& layout = guest::guest_layout();
+    guest::register_functions();
+
+    LoadedImage image;
+    BootEnvironment env;
+    try {
+        image = load_guest_image(*mem_, layout, options.extracted / "sys" / "main.dol", options.generated);
+        env = setup_boot_environment(*mem_, options.extracted / "sys");
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "error: %s\n", error.what());
+        return false;
+    }
+    std::printf("[boot] %s: entry %08X, %zu DOL sections, %zu REL module(s), FST %08X (%u bytes), arena hi %08X\n",
+                env.game_id.c_str(), layout.entry, layout.dol_sections.size(), layout.modules.size(), env.fst_address,
+                env.fst_size, env.arena_hi);
+
+    for (auto handlers : {os_thread_handlers(), os_system_handlers(), dvd_handlers(), nand_handlers(), ios_handlers(),
+                          vi_handlers(), gx_handlers(), audio_handlers(), input_handlers()}) {
+        hle::register_handlers(handlers);
+    }
+    const hle::BindReport bound = hle::bind(layout.hle_imports);
+    std::printf("[boot] HLE: %zu of %zu imports bound\n", bound.bound, layout.hle_imports.size());
+    for (const std::string& name : bound.missing) std::printf("[boot] warning: import %s has no handler\n", name.c_str());
+    if (!bound.unused.empty()) {
+        std::printf("[boot] note: %zu handlers are not imported by this image (re-lift with --hle?):", bound.unused.size());
+        for (const std::string& name : bound.unused) std::printf(" %s", name.c_str());
+        std::printf("\n");
+    }
+    hle::set_trace(options.trace);
+
+    kernel_ = std::make_unique<Kernel>(*mem_, Kernel::Config{env.interrupt_stack_top, env.interrupt_context,
+                                                             wall_clock_ticks()});
+    try {
+        system_ = std::make_unique<System>(*mem_, layout, std::move(image), env, options);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "error: %s\n", error.what());
+        return false;
+    }
+    return true;
+}
+
+void Session::attach_gpu(gx::Backend* backend) {
+    processor_ = std::make_unique<gx::CommandProcessor>(*mem_, backend);
+    system_->gx().processor = processor_.get();
+    mem_->attach_gather_pipe(&system_->gx().fifo);
+}
+
+int Session::run(uint32_t frames, unsigned watchdog_seconds) {
+    system_->vi().stop_after = frames;
+    install_diagnostics(*mem_);
+    start_watchdog(*kernel_, watchdog_seconds);
+    kernel_->boot(guest::guest_layout().entry);
+    int status = 0;
+    try {
+        kernel_->run();
+    } catch (const GuestFault& fault) {
+        kernel_->stop(std::string("guest fault: ") + fault.what(), true);
+        status = 3;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "\n[fault] %s\n", error.what());
+        print_guest_state(stderr);
+        kernel_->stop(std::string("runtime error: ") + error.what(), true);
+        status = 3;
+    }
+    stop_watchdog();
+    if (status == 0 && (kernel_->failed() || (frames != 0 && system_->vi().retraces < frames))) status = 1;
+    return status;
+}
+
+void Session::print_summary(double host_seconds, const gx::VkRenderer* renderer) {
+    System& system = *system_;
+    Kernel& kernel = *kernel_;
+    const double virtual_seconds =
+        static_cast<double>(kernel.now() - kernel.config().start_time) / static_cast<double>(kTicksPerSecond);
+    std::printf("\n==== RedShell boot summary ====\n");
+    std::printf("Result: %s\n", kernel.stop_reason().c_str());
+    std::printf("Time: %.3f s virtual, %.2f s host\n", virtual_seconds, host_seconds);
+
+    std::printf("Milestones:\n");
+    for (const System::Milestone& m : system.milestones()) {
+        std::printf("  [retrace %4u, %7.3f s] %s\n", m.retrace,
+                    static_cast<double>(m.time - kernel.config().start_time) / kTicksPerSecond, m.name.c_str());
+    }
+
+    std::printf("Threads (%zu):\n", kernel.threads().size());
+    for (const auto& thread : kernel.threads()) {
+        const char* entry = system.symbol_at(thread->entry);
+        std::printf("  #%-2u OSThread %08X prio %2d %-8s switches %-6llu entry %s", thread->id, thread->guest,
+                    thread->priority, state_name(thread->state), ull(thread->switches), entry ? entry : "?");
+        if (thread->state == ThreadState::Waiting) std::printf(" (waiting on %s)", wait_name(thread->waiting_on).c_str());
+        std::printf("\n");
+    }
+
+    const Dvd::Stats& dvd = system.dvd().stats();
+    std::printf("DVD (Vfs): %zu files opened, %llu reads, %.2f MiB\n", dvd.opened.size(), ull(dvd.reads),
+                static_cast<double>(dvd.bytes) / (1 << 20));
+    print_list("files", dvd.opened, 40);
+
+    const Nand::Stats& nand = system.nand().stats();
+    std::printf("NAND (%s): %llu bytes read, %llu bytes written\n", system.options().nand_dir.c_str(),
+                ull(nand.bytes_read), ull(nand.bytes_written));
+    print_list("created", nand.created, 10);
+    print_list("opened", nand.opened, 10);
+
+    const ViState& vi = system.vi();
+    std::printf("VI: %u retraces (%s), %u frame buffer flips, %llu VIFlush calls\n", vi.retraces,
+                vi.tv_format == 1 ? "PAL 50 Hz" : "60 Hz", vi.framebuffer_changes, ull(vi.flushes));
+    const GxState& gx = system.gx();
+    std::printf("GX: %llu GXCopyDisp, %llu GXCopyTex, %llu GXDrawDone, %llu GXSetDrawDone, %llu draw syncs, "
+                "%llu GXBegin draws, %llu display lists\n",
+                ull(gx.copy_disp), ull(gx.copy_tex), ull(gx.draw_done), ull(gx.set_draw_done), ull(gx.draw_syncs),
+                ull(gx.begins), ull(gx.display_lists));
+    if (processor_) {
+        const gx::CommandProcessor::Stats& cp = processor_->stats();
+        std::printf("GX FIFO: %llu commands, %llu primitives (%llu vertices), %llu display lists, %llu CP / %llu XF "
+                    "(+%llu indexed) / %llu BP loads, %llu TLUT loads, %llu EFB copies, %llu unknown opcodes",
+                    ull(cp.commands), ull(cp.draws), ull(cp.vertices), ull(cp.display_lists), ull(cp.cp_loads),
+                    ull(cp.xf_loads), ull(cp.indexed_xf_loads), ull(cp.bp_loads), ull(cp.tlut_loads), ull(cp.copies),
+                    ull(cp.unknown_opcodes));
+        if (cp.unknown_opcodes) std::printf(" (last 0x%02X)", cp.last_unknown_opcode);
+        std::printf("\n");
+    }
+    if (renderer) {
+        const gx::VkRenderer::Stats& r = renderer->stats();
+        std::printf("Vulkan: %llu draws (%llu triangles, %llu skipped), %llu pipelines, %llu submits, %llu display "
+                    "copies, %llu EFB->texture copies (%llu sampled)\n",
+                    ull(r.draws), ull(r.triangles), ull(r.skipped_draws), ull(r.pipelines), ull(r.submits),
+                    ull(r.display_copies), ull(r.efb_copies), ull(r.efb_copy_samples));
+        static const char* kFormats[16] = {"I4", "I8", "IA4", "IA8", "RGB565", "RGB5A3", "RGBA8", "?7",
+                                           "C4", "C8", "C14X2", "?11", "?12", "?13", "CMPR", "?15"};
+        std::printf("Textures: %llu decoded (%.2f MiB RGBA8), %llu cache hits, %zu cached;", ull(r.texture_decodes),
+                    static_cast<double>(r.texture_bytes) / (1 << 20), ull(r.texture_hits),
+                    renderer->cached_textures());
+        for (int f = 0; f < 16; ++f) {
+            if (r.texture_formats[f]) std::printf(" %s x%llu", kFormats[f], ull(r.texture_formats[f]));
+        }
+        std::printf("\n");
+    }
+    std::printf("Audio: %llu AX frames\n", ull(system.audio().frames));
+    std::printf("OSReport: %zu lines\n", system.reports().size());
+
+    std::printf("HLE: %llu calls; most frequent:", ull(hle::total_calls()));
+    const auto counts = hle::call_counts();
+    for (size_t i = 0; i < counts.size() && i < 12; ++i) {
+        std::printf("%s %s x%llu", i ? "," : "", counts[i].name, ull(counts[i].calls));
+    }
+    std::printf("\n");
+}
+
+bool save_screenshot(gx::VkRenderer& renderer, const std::filesystem::path& path, uint32_t retrace) {
+    std::vector<uint8_t> rgba;
+    std::string error;
+    if (!renderer.read_display(rgba, &error) ||
+        !gx::write_png(path, renderer.display_width(), renderer.display_height(), rgba, &error)) {
+        std::printf("[screenshot] retrace %u: %s\n", retrace, error.c_str());
+        return false;
+    }
+    // Coverage: pixels that are not (nearly) black; distinct colors; average color.
+    const size_t pixels = rgba.size() / 4;
+    size_t lit = 0;
+    uint64_t sum[3] = {};
+    std::unordered_set<uint32_t> colors;
+    for (size_t i = 0; i < pixels; ++i) {
+        const uint8_t* p = &rgba[4 * i];
+        if (p[0] > 16 || p[1] > 16 || p[2] > 16) ++lit;
+        for (int c = 0; c < 3; ++c) sum[c] += p[c];
+        if (colors.size() < 1000000) colors.insert(uint32_t{p[0]} << 16 | uint32_t{p[1]} << 8 | p[2]);
+    }
+    std::printf("[screenshot] retrace %u: %s (%ux%u), %.1f%% non-black, %zu distinct colors, mean RGB (%.0f, %.0f, "
+                "%.0f)\n",
+                retrace, path.c_str(), renderer.display_width(), renderer.display_height(),
+                100.0 * static_cast<double>(lit) / static_cast<double>(pixels), colors.size(),
+                static_cast<double>(sum[0]) / pixels, static_cast<double>(sum[1]) / pixels,
+                static_cast<double>(sum[2]) / pixels);
+    return true;
+}
+
+}  // namespace redshell::tools
