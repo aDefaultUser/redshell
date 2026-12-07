@@ -131,6 +131,10 @@ public:
         std::filesystem::path nand_dir;
         bool trace = false;
         ControllerMode controllers = ControllerMode::GameCube;
+        // System settings (SC): EuRGB60 (60 Hz) and progressive output on PAL consoles,
+        // and a 16:9 television.
+        bool pal60 = false;
+        bool widescreen = false;
     };
 
     System(Memory& mem, const GuestLayout& layout, LoadedImage image, const BootEnvironment& env, Options options);

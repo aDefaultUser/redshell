@@ -17,3 +17,21 @@ TEST(VkHost, CreatesHeadlessInstanceAndDevice) {
     host.shutdown();
     EXPECT_EQ(host.device(), VK_NULL_HANDLE);
 }
+
+TEST(VkHost, PresentModesFallBackInTheirOrder) {
+    using redshell::PresentMode;
+    using redshell::choose_present_mode;
+    const VkPresentModeKHR all[] = {VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_MAILBOX_KHR,
+                                    VK_PRESENT_MODE_IMMEDIATE_KHR};
+    const VkPresentModeKHR fifo_mailbox[] = {VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_MAILBOX_KHR};
+    const VkPresentModeKHR fifo_immediate[] = {VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR};
+    const VkPresentModeKHR fifo[] = {VK_PRESENT_MODE_FIFO_KHR};
+    EXPECT_EQ(choose_present_mode(PresentMode::Immediate, all), VK_PRESENT_MODE_IMMEDIATE_KHR);
+    EXPECT_EQ(choose_present_mode(PresentMode::Immediate, fifo_mailbox), VK_PRESENT_MODE_MAILBOX_KHR);
+    EXPECT_EQ(choose_present_mode(PresentMode::Immediate, fifo), VK_PRESENT_MODE_FIFO_KHR);
+    EXPECT_EQ(choose_present_mode(PresentMode::Mailbox, all), VK_PRESENT_MODE_MAILBOX_KHR);
+    EXPECT_EQ(choose_present_mode(PresentMode::Mailbox, fifo_immediate), VK_PRESENT_MODE_IMMEDIATE_KHR);
+    EXPECT_EQ(choose_present_mode(PresentMode::Mailbox, fifo), VK_PRESENT_MODE_FIFO_KHR);
+    EXPECT_EQ(choose_present_mode(PresentMode::Fifo, all), VK_PRESENT_MODE_FIFO_KHR);
+    EXPECT_STREQ(redshell::present_mode_name(VK_PRESENT_MODE_IMMEDIATE_KHR), "immediate");
+}

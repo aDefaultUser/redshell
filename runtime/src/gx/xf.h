@@ -14,6 +14,7 @@
 
 namespace redshell::gx {
 
+// The EFB in GX pixels; the Vulkan renderer may render it at a multiple of this size.
 inline constexpr uint32_t kEfbWidth = 640;
 inline constexpr uint32_t kEfbHeight = 528;
 
@@ -21,6 +22,7 @@ struct OutputVertex {
     float position[4];  // Vulkan clip space for a kEfbWidth x kEfbHeight target, depth in [0, 1]
     float color[2][4];
     float tex[8][3];  // s, t, q
+    uint32_t matrix;  // the position matrix index (VkRenderer: the draw's motion slot)
 };
 
 // Transforms, lights and texture-maps every vertex of `call` (one output per input).

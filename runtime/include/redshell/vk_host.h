@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -16,6 +17,17 @@ struct SDL_Window;
 union SDL_Event;
 
 namespace redshell {
+
+// How frames reach the screen. FIFO waits for the vertical blank; IMMEDIATE (may tear)
+// and MAILBOX (replaces a queued frame) never block, so frame rates can exceed the
+// display's refresh rate.
+enum class PresentMode { Fifo, Immediate, Mailbox };
+
+// The first of the preferred mode's fallbacks the surface supports: IMMEDIATE, then
+// MAILBOX, then FIFO for Immediate; MAILBOX, then IMMEDIATE, then FIFO for Mailbox;
+// FIFO (always supported) for Fifo.
+VkPresentModeKHR choose_present_mode(PresentMode preferred, std::span<const VkPresentModeKHR> available);
+const char* present_mode_name(VkPresentModeKHR mode);
 
 struct VkHostConfig {
     std::string title = "RedShell";
@@ -26,8 +38,7 @@ struct VkHostConfig {
     // Enables VK_LAYER_KHRONOS_validation (init fails if it is not installed) and counts
     // the errors it reports; each message is printed to stderr.
     bool validation = false;
-    // FIFO presentation (wait for vertical blank); otherwise mailbox/immediate when available.
-    bool vsync = true;
+    PresentMode present_mode = PresentMode::Fifo;
 };
 
 class VkHost {
@@ -43,12 +54,15 @@ public:
 
     // Pumps SDL events, passing each to `handler`; returns false once the window has been closed.
     bool poll_events(const std::function<void(const SDL_Event&)>& handler = {});
-    // Clears the next swapchain image to the given color and presents it.
-    bool present_clear(float r, float g, float b, std::string* error);
+    // Clears the next swapchain image to the given color and presents it. `skipped`, if
+    // given, is set when there was nothing to present to (minimized, out of date).
+    bool present_clear(float r, float g, float b, std::string* error, bool* skipped = nullptr);
     // Scales `image` (in TRANSFER_SRC_OPTIMAL, `width` x `height` used) into the window
     // at `aspect` (width / height), letterboxed or pillarboxed on black, and presents it.
-    // Work that wrote the image must have been submitted to queue() before.
-    bool present_image(VkImage image, uint32_t width, uint32_t height, float aspect, std::string* error);
+    // Work that wrote the image must have been submitted to queue() before. `skipped` as
+    // for present_clear().
+    bool present_image(VkImage image, uint32_t width, uint32_t height, float aspect, std::string* error,
+                       bool* skipped = nullptr);
     SDL_Window* window() const { return window_; }
 
     VkInstance instance() const { return instance_; }
@@ -61,6 +75,8 @@ public:
     // Optional device features, enabled when the device has them.
     bool dual_source_blend() const { return dual_source_blend_; }
     bool logic_op() const { return logic_op_; }
+    // The present mode of the current swapchain (FIFO before one exists).
+    VkPresentModeKHR present_mode() const { return present_mode_; }
     // Sets the window title (no-op when headless).
     void set_title(const std::string& title);
     // Errors reported by the validation layer so far (always 0 without validation).
@@ -101,7 +117,8 @@ private:
     std::vector<VkSemaphore> render_finished_;  // one per swapchain image
     VkFence frame_fence_ = VK_NULL_HANDLE;
     VkResult last_acquire_ = VK_SUCCESS;
-    bool vsync_ = true;
+    PresentMode preferred_present_mode_ = PresentMode::Fifo;
+    VkPresentModeKHR present_mode_ = VK_PRESENT_MODE_FIFO_KHR;
 };
 
 }  // namespace redshell

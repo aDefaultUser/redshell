@@ -147,6 +147,7 @@ void transform_vertices(const Registers& r, const DrawCall& call, std::vector<Ou
         const VertexInput& in = call.vertices[v];
         OutputVertex& o = out[v];
         std::memset(&o, 0, sizeof o);
+        o.matrix = in.position_matrix;
 
         const uint32_t pm = in.position_matrix * 4u;
         const Vec3 eye = {row_dot(r, pm, 0, in.position[0], in.position[1], in.position[2], 1),

@@ -436,6 +436,26 @@ TEST_F(HleSystem, DeviceStateDoesNotOutliveItsSystem) {
     EXPECT_EQ(ctx.r[3], 3u);
 }
 
+TEST_F(HleSystem, VideoSettingsFollowTheOptions) {
+    {
+        auto system = make_system();  // the defaults: 50 Hz, interlaced, 4:3
+        for (const char* name : {"SCGetEuRgb60Mode", "SCGetProgressiveMode", "SCGetAspectRatio"}) {
+            call(name, {});
+            EXPECT_EQ(ctx.r[3], 0u) << name;
+        }
+    }
+    options.pal60 = true;
+    options.widescreen = true;
+    auto system = make_system();
+    for (const char* name : {"SCGetEuRgb60Mode", "SCGetAspectRatio"}) {
+        call(name, {});
+        EXPECT_EQ(ctx.r[3], 1u) << name;
+    }
+    // 480p is its own setting, independent of 60 Hz: still interlaced.
+    call("SCGetProgressiveMode", {});
+    EXPECT_EQ(ctx.r[3], 0u);
+}
+
 // NW4R's DvdFileStream (which loads sound groups from the .brsar) copies the
 // DVDFileInfo it was given and reads through the copy.
 TEST_F(HleSystem, DvdReadsThroughACopyOfAnOpenFileInfo) {

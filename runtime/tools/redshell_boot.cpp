@@ -2,11 +2,14 @@
 // runs `__start` under the HLE kernel for a number of virtual VI frames and prints
 // what happened. With --render the GX command stream is executed by the Vulkan
 // renderer offscreen, and --screenshot saves the displayed frame at a retrace.
+// --interpolated-shot saves the frame halfway between the last two the game rendered,
+// as redshell_play's frame interpolation shows it.
 //
 //   redshell_boot --extracted build/extracted --generated build/generated
 //                 [--mod-dir DIR] [--nand-dir build/nand] [--frames N] [--trace]
-//                 [--render] [--screenshot FRAME:PATH.png]... [--press FIRST-LAST:BUTTON]...
-//                 [--controller gc|wiimote|both] [--dump-wav PATH.wav]
+//                 [--render] [--scale 1-4] [--60hz] [--widescreen]
+//                 [--screenshot FRAME:PATH.png]... [--interpolated-shot FRAME:PATH.png]...
+//                 [--press FIRST-LAST:BUTTON]... [--controller gc|wiimote|both] [--dump-wav PATH.wav]
 
 #include <cerrno>
 #include <chrono>
@@ -35,7 +38,9 @@ struct Arguments {
     uint32_t frames = 180;
     unsigned watchdog = 30;
     bool render = false;
+    uint32_t scale = 1;
     std::vector<tools::Screenshot> screenshots;
+    std::vector<tools::Screenshot> interpolated_shots;  // at alpha 0.5
     std::vector<ScriptedPress> presses;
     std::filesystem::path wav;  // --dump-wav: the mixed audio as a 32 kHz stereo WAV
 };
@@ -43,8 +48,9 @@ struct Arguments {
 [[noreturn]] void usage(const std::string& message) {
     std::fprintf(stderr,
                  "%s\nusage: redshell_boot --extracted DIR --generated DIR [--mod-dir DIR] [--nand-dir DIR]\n"
-                 "                     [--frames N] [--watchdog SECONDS] [--trace] [--render]\n"
-                 "                     [--screenshot FRAME:PATH.png]... [--press FIRST-LAST:BUTTON[+BUTTON]]...\n"
+                 "                     [--frames N] [--watchdog SECONDS] [--trace] [--render] [--scale 1-4]\n"
+                 "                     [--60hz] [--widescreen] [--screenshot FRAME:PATH.png]...\n"
+                 "                     [--interpolated-shot FRAME:PATH.png]... [--press FIRST-LAST:BUTTON[+BUTTON]]...\n"
                  "                     [--controller gc|wiimote|both] [--dump-wav PATH.wav]\n",
                  message.c_str());
     std::exit(2);
@@ -87,10 +93,17 @@ Arguments parse(int argc, char** argv) {
             args.options.trace = true;
         } else if (flag == "--render") {
             args.render = true;
-        } else if (flag == "--screenshot") {
+        } else if (flag == "--scale") {
+            args.scale = parse_count(flag, value(), 1);
+            if (args.scale > 4) usage("--scale must be 1 to 4");
+        } else if (flag == "--60hz") {
+            args.options.pal60 = true;
+        } else if (flag == "--widescreen") {
+            args.options.widescreen = true;
+        } else if (flag == "--screenshot" || flag == "--interpolated-shot") {
             tools::Screenshot shot;
             if (!tools::parse_screenshot(value(), &shot, &error)) usage(error);
-            args.screenshots.push_back(shot);
+            (flag == "--screenshot" ? args.screenshots : args.interpolated_shots).push_back(shot);
         } else if (flag == "--press") {
             const auto press = parse_press(value(), &error);
             if (!press) usage("--press: " + error);
@@ -106,7 +119,9 @@ Arguments parse(int argc, char** argv) {
         }
     }
     if (args.options.extracted.empty() || args.options.generated.empty()) usage("--extracted and --generated are required");
-    if (!args.screenshots.empty() && !args.render) usage("--screenshot needs --render");
+    if ((!args.screenshots.empty() || !args.interpolated_shots.empty()) && !args.render) {
+        usage("--screenshot and --interpolated-shot need --render");
+    }
     return args;
 }
 
@@ -128,13 +143,15 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "error: Vulkan: %s\n", error.c_str());
             return 2;
         }
-        renderer = std::make_unique<gx::VkRenderer>(host, session.memory());
+        renderer = std::make_unique<gx::VkRenderer>(host, session.memory(), args.scale);
         if (!renderer->init(&error)) {
             std::fprintf(stderr, "error: GX renderer: %s\n", error.c_str());
             return 2;
         }
+        renderer->set_interpolation(!args.interpolated_shots.empty());
         session.attach_gpu(renderer.get());
-        std::printf("[boot] rendering offscreen with Vulkan on %s\n", host.device_name().c_str());
+        std::printf("[boot] rendering offscreen with Vulkan on %s at %ux (%ux%u EFB)\n", host.device_name().c_str(),
+                    renderer->scale(), renderer->efb_width(), renderer->efb_height());
     }
 
     System& system = session.system();
@@ -151,6 +168,18 @@ int main(int argc, char** argv) {
         system.input().host.buttons = scripted_buttons(args.presses, retrace);
         for (const tools::Screenshot& shot : args.screenshots) {
             if (shot.frame == retrace && renderer) tools::save_screenshot(*renderer, shot.path, retrace);
+        }
+        for (const tools::Screenshot& shot : args.interpolated_shots) {
+            if (shot.frame != retrace || !renderer) continue;
+            const uint64_t moved = renderer->stats().interpolated_draws;
+            if (renderer->render_interpolated(0.5f) == gx::VkRenderer::Interpolated::None) {
+                std::printf("[screenshot] retrace %u: no recorded frame to interpolate\n", retrace);
+                continue;
+            }
+            std::printf("[screenshot] retrace %u: interpolated at 0.5, %llu draws moved\n", retrace,
+                        static_cast<unsigned long long>(renderer->stats().interpolated_draws - moved));
+            tools::save_screenshot(*renderer, shot.path, retrace);
+            renderer->render_interpolated(1.0f);  // back to the frame the game rendered
         }
     };
 

@@ -36,3 +36,7 @@ compile_commands.json
 
 # Local NAND sandboxes (game saves).
 nand*/
+
+# Screenshots (--screenshot) wherever they are written; the project's own assets stay.
+*.png
+!/assets/*.png

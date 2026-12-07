@@ -4,6 +4,14 @@
 // embedded frame buffer (EFB) through the TEV uber-shader; EFB copies become
 // sampleable textures (GXCopyTex) or the display image (GXCopyDisp), which can be
 // read back for captures or presented to the host window.
+//
+// The EFB, its copies and the display image are rendered at `scale` times the GX
+// resolution. GX coordinates (viewport, scissor, copy rectangles) stay in GX pixels
+// and are scaled where they reach Vulkan.
+//
+// With interpolation enabled every frame (the commands up to a display copy) is also
+// recorded, and render_interpolated() replays the newest one with its 3D draws moved
+// part of the way from the previous frame (see interpolator.h).
 
 #include <vulkan/vulkan.h>
 
@@ -14,6 +22,7 @@
 #include <vector>
 
 #include "gx/fifo.h"
+#include "gx/interpolator.h"
 #include "gx/tev.h"
 #include "gx/xf.h"
 #include "redshell/memory.h"
@@ -37,9 +46,13 @@ public:
         uint64_t format_changes = 0;  // EFB contents reinterpreted between RGB8 and RGBA6
         uint64_t submits = 0;
         uint64_t pipelines = 0;
+        uint64_t recorded_frames = 0;       // frames complete for interpolation
+        uint64_t interpolated_frames = 0;   // replays by render_interpolated()
+        uint64_t interpolated_draws = 0;    // draws those replays moved
     };
 
-    VkRenderer(VkHost& host, Memory& mem);
+    // `scale` (1-4) multiplies the EFB and display resolution.
+    VkRenderer(VkHost& host, Memory& mem, uint32_t scale = 1);
     ~VkRenderer() override;
     VkRenderer(const VkRenderer&) = delete;
     VkRenderer& operator=(const VkRenderer&) = delete;
@@ -54,11 +67,28 @@ public:
     void flush();
     // The last display copy, as RGBA8 rows (display_width() x display_height()).
     bool read_display(std::vector<uint8_t>& rgba, std::string* error);
-    // The EFB color buffer, as RGBA8 rows (kEfbWidth x kEfbHeight).
+    // The EFB color buffer, as RGBA8 rows (efb_width() x efb_height()).
     bool read_efb(std::vector<uint8_t>& rgba, std::string* error);
-    // Shows the last display copy in the host window at `aspect` (width / height).
-    bool present(float aspect, std::string* error);
+    // Shows the last display copy in the host window at `aspect` (width / height);
+    // `skipped` as for VkHost::present_image().
+    bool present(float aspect, std::string* error, bool* skipped = nullptr);
 
+    // Records every frame from the next display copy on, for render_interpolated().
+    void set_interpolation(bool enabled);
+    enum class Interpolated {
+        None,       // no recorded frame to replay (the display image holds the game's latest)
+        Unchanged,  // nothing in the newest frame moves: the display image already shows it
+        Rendered,   // the display image now shows the newest frame at `alpha`
+    };
+    // Replays the newest recorded frame into the display image with its 3D draws at
+    // `alpha` between the previous frame (0) and it (1).
+    Interpolated render_interpolated(float alpha);
+    // Recorded frames completed so far (each display copy completes one).
+    uint64_t recorded_frames() const { return stats_.recorded_frames; }
+
+    uint32_t scale() const { return scale_; }
+    uint32_t efb_width() const { return kEfbWidth * scale_; }
+    uint32_t efb_height() const { return kEfbHeight * scale_; }
     uint32_t display_width() const { return display_width_; }
     uint32_t display_height() const { return display_height_; }
     const Stats& stats() const { return stats_; }
@@ -125,6 +155,63 @@ private:
         int32_t mode[4];
         int32_t filter0[4];
         int32_t filter1[4];
+        int32_t scale[4];
+    };
+    // An EFB copy as the BP registers request it, in GX pixels.
+    struct CopyCommand {
+        CopyParams params{};  // rect and filter lines in GX pixels
+        int32_t x = 0, y = 0;
+        uint32_t w = 0, h = 0;
+        uint32_t dest = 0;
+        bool display = false, depth = false;
+        uint32_t lines = 0;              // display copies: external frame buffer lines
+        uint32_t out_w = 0, out_h = 0;   // texture copies: the texture size
+        int32_t convert = kConvertNone;  // texture copies: how the texture is sampled
+        bool clear_color = false, clear_alpha = false, clear_depth = false, no_alpha = false;
+        uint8_t clear_rgba[4] = {};
+        float clear_z = 0;
+    };
+    // The vertex shader's motion corrections (binding 1 of the uniform set).
+    struct MotionBlock {
+        int32_t enabled[4];
+        float slots[kMotionSlots][16];
+    };
+    // One recorded draw: everything a replay binds, the vertices staying in the
+    // recording's own buffers.
+    struct DrawRecord {
+        VkPipeline pipeline;
+        std::array<Binding, 8> bindings;
+        uint32_t uniforms;  // index into Recording::uniforms
+        VkRect2D scissor;   // in target pixels
+        VkBuffer vertex_buffer;
+        VkDeviceSize vertex_offset;
+        uint32_t vertex_count;
+    };
+    // The commands of one frame, in order: draws, EFB copies, pixel format changes.
+    struct Recording {
+        enum class Kind : uint8_t { Draw, Copy, Format };
+        struct Command {
+            Kind kind;
+            uint32_t index;  // into draws (and motion), copies or formats
+        };
+        std::vector<Command> commands;
+        std::vector<DrawRecord> draws;
+        std::vector<DrawMotion> motion;
+        std::vector<DrawUniforms> uniforms;
+        std::vector<CopyCommand> copies;
+        std::vector<uint32_t> formats;
+        uint32_t initial_format = UINT32_MAX;
+        std::vector<Buffer> vertex_chunks;  // kept between frames
+        size_t chunk = 0;
+        VkDeviceSize chunk_used = 0;
+        std::vector<Image> keepalive;  // images retired while the recording may use them
+        bool started = false;          // the guest has drawn or copied in this frame (recorded or not)
+        // Its display copy clears color, alpha and depth: a replay starts from, and leaves
+        // behind, the EFB the guest left wherever it is shown. Overscan drawn outside the
+        // copied rectangle (608x456 of a 640x480 viewport, say) is drawn over again, but
+        // nothing shows it.
+        bool ends_cleared = false;
+        bool valid = false;
     };
 
     bool create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, Buffer& out, std::string* error);
@@ -153,6 +240,25 @@ private:
     bool upload_texture(const TextureKey& key, const uint8_t* tlut, CachedTexture& entry);
     // Copies `size` bytes into the frame's staging buffer (or a dedicated one); returns its buffer/offset.
     uint8_t* stage(VkDeviceSize size, VkBuffer* buffer, VkDeviceSize* offset);
+    // Releases `image` once no submitted or recorded work can use it any more.
+    void retire(const Image& image);
+    // Room for `bytes` of vertices in the recording's buffers; nullptr when it is full.
+    uint8_t* record_vertices(VkDeviceSize bytes, VkBuffer* buffer, VkDeviceSize* offset);
+    // Records the motion data of a draw (key, matrices, bounds).
+    DrawMotion draw_motion(const Registers& regs, const DrawCall& call, const PipelineState& state,
+                           uint32_t bound_maps, const std::array<uint8_t, 64>& slot_of, uint32_t slots) const;
+    // Writes `uniforms` (and the motion block, if any) for the next draw; false when full.
+    bool push_uniforms(const DrawUniforms& uniforms, const MotionBlock* motion, uint32_t offsets[2]);
+    // Binds and draws `vertex_count` vertices; the render pass must be active.
+    void record_draw(VkPipeline pipeline, VkDescriptorSet textures, const uint32_t offsets[2], VkBuffer buffer,
+                     VkDeviceSize offset, uint32_t vertex_count, const VkRect2D& scissor);
+    CopyCommand decode_copy(const Registers& regs, uint32_t execute) const;
+    // Runs an EFB copy; a replay renders into existing targets only and leaves guest memory alone.
+    void execute_copy(const CopyCommand& copy, bool replay);
+    void apply_pixel_format(uint32_t format);
+    // Ends the current recording (at a display copy) and starts the next one.
+    void finish_recording();
+    VkRect2D scaled(int32_t x, int32_t y, uint32_t w, uint32_t h) const;
 
     void begin_frame();
     void ensure_render_pass();
@@ -165,6 +271,7 @@ private:
 
     VkHost& host_;
     Memory& mem_;
+    uint32_t scale_ = 1;
     VkDevice device_ = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties memory_properties_{};
     VkDeviceSize uniform_alignment_ = 256;
@@ -195,7 +302,9 @@ private:
     std::unordered_map<TextureKey, CachedTexture, TextureKeyHash> textures_;
     std::unordered_map<uint32_t, EfbCopy> efb_copies_;  // by physical destination address
 
-    std::array<Frame, 2> frames_;
+    // Frames in flight: flush() waits for the submission kFrameSlots back before reusing a slot.
+    static constexpr size_t kFrameSlots = 2;
+    std::array<Frame, kFrameSlots> frames_;
     size_t frame_index_ = 0;
     uint64_t frame_counter_ = 1;
     bool in_render_pass_ = false;
@@ -209,6 +318,24 @@ private:
     VkDeviceSize last_uniform_offset_ = VK_WHOLE_SIZE;
 
     uint32_t display_width_ = 0, display_height_ = 0;
+    VkDeviceSize motion_bytes_ = 0;  // aligned size of a MotionBlock (an identity one leads each frame)
+
+    // Interpolation: frames are recorded in turn into three slots: the newest complete
+    // frame (replayed), the one before it (motion only) and the one being recorded.
+    // A slot is recorded into again kRecordingSlots - 1 display copies (each a flush)
+    // after the last replay that read its vertex chunks; the GPU must have finished that
+    // replay by then, which takes kFrameSlots - 1 flushes.
+    static constexpr size_t kRecordingSlots = 3;
+    static_assert(kRecordingSlots >= 3 && kRecordingSlots >= kFrameSlots,
+                  "recorded vertex chunks would be overwritten while the GPU may still read them");
+    bool interpolation_ = false;
+    bool replaying_ = false;
+    std::array<Recording, kRecordingSlots> recordings_;
+    size_t recording_ = 0;  // the slot being recorded; the newest is the one before it, then the previous
+    std::vector<int32_t> matches_;  // newest frame's draws -> previous frame's
+    MotionPlan plan_;
+    float shown_alpha_ = 1.0f;  // the display image holds the newest frame at this alpha
+
     std::vector<OutputVertex> transformed_, triangles_;
     std::vector<uint8_t> decoded_;
     Stats stats_;

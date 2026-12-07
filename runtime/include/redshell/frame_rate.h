@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -32,8 +33,12 @@ private:
     std::deque<Sample> samples_;
 };
 
-// "RedShell | <game> | 50.0 FPS (100%)": frames per second, and the guest's speed as
-// a percentage of its nominal retrace rate. An empty `game` is left out.
-std::string format_title(std::string_view game, double fps, double retrace_rate, double nominal_retrace_rate);
+// "RedShell | <game> | 50.0 FPS (100%) | 3x": frames per second, the guest's speed as a
+// percentage of its nominal retrace rate and the internal resolution scale. With frame
+// interpolation, `game_fps` (the game's own frame rate) joins the speed:
+// "RedShell | <game> | 240.0 FPS (60.0 Hz, 100%) | 3x". An empty `game` and a zero
+// `scale` are left out.
+std::string format_title(std::string_view game, double fps, double retrace_rate, double nominal_retrace_rate,
+                         uint32_t scale = 0, std::optional<double> game_fps = std::nullopt);
 
 }  // namespace redshell

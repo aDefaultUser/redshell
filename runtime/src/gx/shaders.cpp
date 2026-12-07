@@ -4,19 +4,27 @@
 
 namespace redshell::gx {
 
+// Positions arrive in clip space (XF runs on the CPU). Interpolated frames move each
+// vertex by the clip-space correction of its position matrix's motion slot.
 const char* vertex_shader_source() {
     return R"(#version 450
 layout(location = 0) in vec4 a_position;
 layout(location = 1) in vec4 a_color0;
 layout(location = 2) in vec4 a_color1;
 layout(location = 3) in vec3 a_tex[8];
+layout(location = 11) in uint a_slot;
+
+layout(std140, set = 0, binding = 1) uniform Motion {
+    ivec4 enabled;  // x: apply the corrections
+    mat4 slots[10];
+} motion;
 
 layout(location = 0) out vec4 v_color0;
 layout(location = 1) out vec4 v_color1;
 layout(location = 2) out vec3 v_tex[8];
 
 void main() {
-    gl_Position = a_position;
+    gl_Position = motion.enabled.x != 0 ? motion.slots[min(a_slot, 9u)] * a_position : a_position;
     v_color0 = a_color0;
     v_color1 = a_color1;
     for (int i = 0; i < 8; ++i) v_tex[i] = a_tex[i];
@@ -413,6 +421,7 @@ layout(push_constant) uniform Copy {
                     // y: half (5: 1 clears color, 2 alpha); z: gamma; w: clamp
     ivec4 filter0;  // vertical filter coefficients 0-3 (sum 64); 5: the clear color
     ivec4 filter1;  // coefficients 4-6, w: output lines
+    ivec4 scale;    // x: target pixels per GX pixel (the internal resolution scale)
 } pc;
 layout(location = 0) out vec4 o_color;
 
@@ -464,7 +473,9 @@ void main() {
         } else {
             float above = float(pc.filter0.x + pc.filter0.y), here = float(pc.filter0.z + pc.filter0.w + pc.filter1.x);
             float below = float(pc.filter1.y + pc.filter1.z);
-            c = (load(x, y - 1) * above + load(x, y) * here + load(x, y + 1) * below) / 64.0;
+            // The taps are GX lines apart, so the filter keeps its reach at any scale.
+            int line = pc.scale.x;
+            c = (load(x, y - line) * above + load(x, y) * here + load(x, y + line) * below) / 64.0;
         }
     }
     if (pc.mode.x == 1) {

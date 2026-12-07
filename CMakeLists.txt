@@ -19,6 +19,7 @@ pkg_check_modules(SHADERC REQUIRED IMPORTED_TARGET shaderc)
 add_library(redshell_runtime STATIC
     runtime/src/dispatch.cpp
     runtime/src/fpu.cpp
+    runtime/src/frame_pacing.cpp
     runtime/src/frame_rate.cpp
     runtime/src/hooks.cpp
     runtime/src/input.cpp
@@ -35,6 +36,7 @@ target_compile_options(redshell_runtime PRIVATE -Wall -Wextra)
 # GX command processor, transform unit, texture decoders and TEV state (runtime/src/gx), no GPU API.
 add_library(redshell_gx STATIC
     runtime/src/gx/fifo.cpp
+    runtime/src/gx/interpolator.cpp
     runtime/src/gx/png.cpp
     runtime/src/gx/tev.cpp
     runtime/src/gx/texture.cpp
@@ -91,7 +93,9 @@ if(REDSHELL_BUILD_TESTS)
     add_executable(redshell_tests
         runtime/tests/test_fpu.cpp
         runtime/tests/test_gx_fifo.cpp
+        runtime/tests/test_gx_interpolator.cpp
         runtime/tests/test_audio.cpp
+        runtime/tests/test_frame_pacing.cpp
         runtime/tests/test_frame_rate.cpp
         runtime/tests/test_gx_render.cpp
         runtime/tests/test_gx_state.cpp

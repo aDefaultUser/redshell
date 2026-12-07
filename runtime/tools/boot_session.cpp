@@ -216,6 +216,12 @@ void Session::print_summary(double host_seconds, const gx::VkRenderer* renderer)
                     "copies, %llu EFB->texture copies (%llu sampled), %llu EFB format changes\n",
                     ull(r.draws), ull(r.triangles), ull(r.skipped_draws), ull(r.pipelines), ull(r.submits),
                     ull(r.display_copies), ull(r.efb_copies), ull(r.efb_copy_samples), ull(r.format_changes));
+        std::printf("Resolution: %ux EFB (%ux%u)", renderer->scale(), renderer->efb_width(), renderer->efb_height());
+        if (r.recorded_frames) {
+            std::printf("; interpolation: %llu frames recorded, %llu interpolated frames (%llu draws moved)",
+                        ull(r.recorded_frames), ull(r.interpolated_frames), ull(r.interpolated_draws));
+        }
+        std::printf("\n");
         static const char* kFormats[16] = {"I4", "I8", "IA4", "IA8", "RGB565", "RGB5A3", "RGBA8", "?7",
                                            "C4", "C8", "C14X2", "?11", "?12", "?13", "CMPR", "?15"};
         std::printf("Textures: %llu decoded (%.2f MiB RGBA8), %llu cache hits, %zu cached;", ull(r.texture_decodes),

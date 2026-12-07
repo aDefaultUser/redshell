@@ -38,8 +38,11 @@ Stage 3 renders the strap screen, the 50 Hz notice, save creation (`rksys.dat`),
 the title screen and the main menu correctly, both offscreen and in a paced
 1280x720 window. Stage 4 so far adds character and vehicle select, races with
 depth of field, bloom and fog, and a software AX mixer that plays the game's
-music and sound effects at 32 kHz. The window title shows the live frame rate and the
-game's speed, for example `RedShell | MarioKartWii | 50.0 FPS (100%)`.
+music and sound effects at 32 kHz. `redshell_play` renders at 3x the native
+resolution in 60 Hz widescreen mode and presents as many frames as the GPU allows by
+interpolating 3D motion between the game's frames. The window title shows the presented
+frame rate, the game's own rate and speed, and the scale, for example
+`RedShell | MarioKartWii | 240.0 FPS (60.0 Hz, 100%) | 3x`.
 
 ## Quick start
 
@@ -112,11 +115,34 @@ Both `redshell_play` and `redshell_boot` accept:
 * `--mod-dir DIR` overlays files on top of the disc.
 * `--nand-dir DIR` holds the NAND sandbox where saves are written.
 
-`redshell_play` also takes `--size WxH`, `--aspect 4:3|16:9`, `--frames N`,
-`--vsync`, `--unlocked` (no real-time pacing) and `--mute` (no audio device).
+`redshell_play` also takes:
+
+* `--scale 1-4` sets the internal resolution as a multiple of the 640x528 EFB
+  (default 3, so 1920x1584).
+* `--fps uncapped|native|N` sets the presented frame rate. `uncapped` (the default)
+  presents as fast as the GPU allows, `N` presents N frames per second on an even
+  schedule (also below the game's own rate), and `native` shows only the game's own
+  frames. Presented frames are interpolated: 3D objects and the camera move smoothly
+  between the last two game frames, one game frame behind, while 2D layouts and the
+  HUD stay as drawn. The game itself and its audio always run at the console's rate.
+* `--no-interpolate` turns interpolation off, the same as `--fps native`, wherever it
+  appears among the options.
+* `--60hz` (default) or `--50hz` picks the console's PAL60 setting, and
+  `--widescreen` (default) or `--4:3` its aspect ratio setting.
+* `--aspect auto|4:3|16:9` sets the window's picture shape. `auto` follows the
+  console setting.
+* `--vsync` waits for the display (FIFO), `--tear-free` presents without tearing
+  but without waiting (mailbox), and without either the fastest mode the driver
+  offers is used.
+* `--size WxH`, `--frames N`, `--unlocked` (no real-time pacing, no interpolation)
+  and `--mute` (no audio device).
+
 `redshell_boot` also takes `--frames N`, `--render`, `--watchdog SECONDS`,
 `--trace` and `--dump-wav PATH.wav`, which writes the mixed audio as a 32 kHz
 stereo WAV file. Its summary reports voices running, started and ended, and peak and RMS levels.
+It renders at 1x in PAL 50 Hz 4:3 mode unless given `--scale 1-4`, `--60hz` or
+`--widescreen`, and `--interpolated-shot FRAME:PATH.png` saves an interpolated
+frame halfway between the last two game frames shown at FRAME.
 
 ## Controls
 
@@ -172,7 +198,13 @@ keys/                your Wii common key goes here (gitignored)
 * **Graphics.** The game's own GX code writes real command packets to the
   write-gather pipe. The runtime decodes them, transforms vertices, decodes
   textures and runs the TEV stages in a Vulkan uber-shader. EFB copies become GPU
-  textures or the displayed frame.
+  textures or the displayed frame. Every render target is scaled by `--scale`, while
+  the GX state keeps its native 640x528 coordinates.
+* **Frame interpolation.** Each game frame's draws are recorded. Between two game
+  frames, draws are paired by their state and geometry, their model-view matrices
+  are blended (rotation by slerp, scale and translation linearly) and the vertex
+  shader moves the newer frame's vertices to the blended pose. Orthographic draws stay
+  as recorded, and camera cuts or teleports snap to the newest frame.
 * **Audio.** The game's own AX library builds its voice list every 3 ms. The
   runtime plays the DSP's part: it decodes ADPCM, PCM16 and PCM8 voices, resamples
   them, applies envelopes, filters and the aux effect buses, and sends 96 stereo
@@ -193,6 +225,12 @@ keys/                your Wii common key goes here (gitignored)
   Broadway.
 * **The GPU finishes instantly.** Draw-done and draw-sync interrupts fire as soon
   as the game asks for them.
+* **Interpolation moves positions only.** Lighting, texture coordinate matrices and
+  effects built from EFB copies come from the newest frame. Draws using more than 10
+  position matrices are drawn as recorded, and a game frame that starts before the
+  next display refresh is not interpolated.
+* **Race scenes are GPU-bound.** A race issues about 12,000 small draws per frame,
+  which limits the interpolated rate to roughly 60 to 150 FPS at 3x on an RX 9070 XT.
 * **Linux only.** The memory model relies on `mmap` and `memfd_create`.
 
 ## Legal and clean-room notice

@@ -30,13 +30,20 @@ void RateMeter::expire(double now) {
     while (!samples_.empty() && samples_.front().time <= now - window_) samples_.pop_front();
 }
 
-std::string format_title(std::string_view game, double fps, double retrace_rate, double nominal_retrace_rate) {
+std::string format_title(std::string_view game, double fps, double retrace_rate, double nominal_retrace_rate,
+                         uint32_t scale, std::optional<double> game_fps) {
     const double speed = nominal_retrace_rate > 0 ? 100.0 * retrace_rate / nominal_retrace_rate : 0.0;
-    char rates[64];
-    std::snprintf(rates, sizeof rates, "%.1f FPS (%.0f%%)", fps, std::round(speed));
+    char rates[96];
+    if (game_fps) {
+        std::snprintf(rates, sizeof rates, "%.1f FPS (%.1f Hz, %.0f%%)", fps, *game_fps, std::round(speed));
+    } else {
+        std::snprintf(rates, sizeof rates, "%.1f FPS (%.0f%%)", fps, std::round(speed));
+    }
     std::string title = "RedShell";
     if (!game.empty()) title.append(" | ").append(game);
-    return title.append(" | ").append(rates);
+    title.append(" | ").append(rates);
+    if (scale != 0) title.append(" | ").append(std::to_string(scale)).append("x");
+    return title;
 }
 
 }  // namespace redshell

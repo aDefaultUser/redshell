@@ -37,4 +37,8 @@ TEST(WindowTitle, ShowsFramesPerSecondAndSpeed) {
     EXPECT_EQ(format_title("Mario Kart Wii", 29.94, 45.0, 50.0), "RedShell | Mario Kart Wii | 29.9 FPS (90%)");
     EXPECT_EQ(format_title("", 60.0, 60.0, 59.94), "RedShell | 60.0 FPS (100%)");
     EXPECT_EQ(format_title("Game", 0.0, 0.0, 0.0), "RedShell | Game | 0.0 FPS (0%)");
+    EXPECT_EQ(format_title("MarioKartWii", 60.0, 59.94, 59.94, 3), "RedShell | MarioKartWii | 60.0 FPS (100%) | 3x");
+    EXPECT_EQ(format_title("MarioKartWii", 240.04, 59.94, 59.94, 3, 59.94),
+              "RedShell | MarioKartWii | 240.0 FPS (59.9 Hz, 100%) | 3x");
+    EXPECT_EQ(format_title("", 144.0, 30.0, 60.0, 1, 30.0), "RedShell | 144.0 FPS (30.0 Hz, 50%) | 1x");
 }

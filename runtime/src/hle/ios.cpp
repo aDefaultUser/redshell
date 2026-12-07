@@ -1,7 +1,8 @@
 // IOS inter-processor calls and the system libraries built on them. IOS_* is the
 // boundary: device nodes under /dev are stubs that accept every request (with a few
 // answers games depend on, like the title ID from /dev/es), and file paths go to the
-// sandboxed NAND. SC (system settings) answers with fixed console defaults.
+// sandboxed NAND. SC (system settings) answers with fixed console defaults, except for
+// the video settings System::Options selects.
 
 #include "hle/abi.h"
 #include "hle/kernel.h"
@@ -229,6 +230,11 @@ void es_get_data_dir(PpcContext& ctx, Memory& mem) {
 
 void sc_init(PpcContext&, Memory&) { System::get().milestone("SCInit"); }
 void sc_language(PpcContext& ctx, Memory&) { return_u32(ctx, 1); }       // English
+
+// Settings from System::Options; the console defaults (50 Hz, 4:3) without a system.
+bool option(bool System::Options::*setting) { return System::active() && System::get().options().*setting; }
+void sc_aspect_ratio(PpcContext& ctx, Memory&) { return_u32(ctx, option(&System::Options::widescreen)); }  // 1: 16:9
+void sc_eurgb60(PpcContext& ctx, Memory&) { return_u32(ctx, option(&System::Options::pal60)); }  // 1: 60 Hz
 void sc_sound_mode(PpcContext& ctx, Memory&) { return_u32(ctx, 1); }     // stereo
 void sc_product_area(PpcContext& ctx, Memory&) { return_s32(ctx, 2); }   // Europe
 void sc_game_region(PpcContext& ctx, Memory&) { return_s32(ctx, 2); }    // Europe
@@ -282,10 +288,10 @@ constexpr HandlerEntry kHandlers[] = {
     {"SCReplaceByteArrayItem", &return_false},
     {"SCReplaceIntegerItem", &return_false},
     {"SCReplaceU8Item", &return_false},
-    {"SCGetAspectRatio", &return_zero},     // 4:3
+    {"SCGetAspectRatio", &sc_aspect_ratio},
     {"SCGetDisplayOffsetH", &return_zero},
-    {"SCGetEuRgb60Mode", &return_zero},     // 50 Hz
-    {"SCGetProgressiveMode", &return_zero},
+    {"SCGetEuRgb60Mode", &sc_eurgb60},
+    {"SCGetProgressiveMode", &return_zero},  // interlaced, as VIGetDTVStatus() reports no component cable
     {"SCGetLanguage", &sc_language},
     {"SCGetSoundMode", &sc_sound_mode},
     {"SCGetScreenSaverMode", &sc_screen_saver},

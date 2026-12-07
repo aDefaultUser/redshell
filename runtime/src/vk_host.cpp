@@ -4,6 +4,7 @@
 #include <SDL3/SDL_vulkan.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
 
@@ -62,11 +63,31 @@ VkCompositeAlphaFlagBitsKHR pick_composite_alpha(VkCompositeAlphaFlagsKHR suppor
 
 }  // namespace
 
+VkPresentModeKHR choose_present_mode(PresentMode preferred, std::span<const VkPresentModeKHR> available) {
+    std::array<VkPresentModeKHR, 2> order{VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_FIFO_KHR};
+    if (preferred == PresentMode::Immediate) order = {VK_PRESENT_MODE_IMMEDIATE_KHR, VK_PRESENT_MODE_MAILBOX_KHR};
+    if (preferred == PresentMode::Mailbox) order = {VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR};
+    for (const VkPresentModeKHR mode : order) {
+        if (std::ranges::find(available, mode) != available.end()) return mode;
+    }
+    return VK_PRESENT_MODE_FIFO_KHR;  // every surface supports it
+}
+
+const char* present_mode_name(VkPresentModeKHR mode) {
+    switch (mode) {
+        case VK_PRESENT_MODE_IMMEDIATE_KHR: return "immediate";
+        case VK_PRESENT_MODE_MAILBOX_KHR: return "mailbox";
+        case VK_PRESENT_MODE_FIFO_KHR: return "fifo";
+        case VK_PRESENT_MODE_FIFO_RELAXED_KHR: return "fifo relaxed";
+        default: return "other";
+    }
+}
+
 VkHost::~VkHost() { shutdown(); }
 
 bool VkHost::init(const VkHostConfig& config, std::string* error) {
     shutdown();
-    vsync_ = config.vsync;
+    preferred_present_mode_ = config.present_mode;
     bool ok = true;
     if (!config.headless) {
         if (!SDL_Init(SDL_INIT_VIDEO)) return fail(std::string("SDL_Init: ") + SDL_GetError(), error);
@@ -257,19 +278,12 @@ bool VkHost::create_swapchain_resources(std::string* error) {
     info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.preTransform = caps.currentTransform;
     info.compositeAlpha = pick_composite_alpha(caps.supportedCompositeAlpha);
-    info.presentMode = VK_PRESENT_MODE_FIFO_KHR;  // always available
-    if (!vsync_) {
-        uint32_t mode_count = 0;
-        vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device_, surface_, &mode_count, nullptr);
-        std::vector<VkPresentModeKHR> modes(mode_count);
-        vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device_, surface_, &mode_count, modes.data());
-        for (const VkPresentModeKHR mode : {VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR}) {
-            if (std::ranges::find(modes, mode) != modes.end()) {
-                info.presentMode = mode;
-                break;
-            }
-        }
-    }
+    uint32_t mode_count = 0;
+    vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device_, surface_, &mode_count, nullptr);
+    std::vector<VkPresentModeKHR> modes(mode_count);
+    vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device_, surface_, &mode_count, modes.data());
+    modes.resize(mode_count);
+    info.presentMode = present_mode_ = choose_present_mode(preferred_present_mode_, modes);
     info.clipped = VK_TRUE;
     if (!check(vkCreateSwapchainKHR(device_, &info, nullptr, &swapchain_), "vkCreateSwapchainKHR", error)) return false;
 
@@ -391,22 +405,25 @@ bool VkHost::end_frame(uint32_t index, VkResult acquired, std::string* error) {
     return check(presented, "vkQueuePresentKHR", error);
 }
 
-bool VkHost::present_clear(float r, float g, float b, std::string* error) {
+bool VkHost::present_clear(float r, float g, float b, std::string* error, bool* skipped) {
     uint32_t index = 0;
-    bool skipped = false;
-    if (!begin_frame(&index, &skipped, error)) return false;
-    if (skipped) return true;
+    bool nothing = false;
+    const bool ok = begin_frame(&index, &nothing, error);
+    if (skipped) *skipped = ok && nothing;
+    if (!ok || nothing) return ok;
     const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     const VkClearColorValue color{{r, g, b, 1.0f}};
     vkCmdClearColorImage(command_buffer_, images_[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
     return end_frame(index, last_acquire_, error);
 }
 
-bool VkHost::present_image(VkImage image, uint32_t width, uint32_t height, float aspect, std::string* error) {
+bool VkHost::present_image(VkImage image, uint32_t width, uint32_t height, float aspect, std::string* error,
+                           bool* skipped) {
     uint32_t index = 0;
-    bool skipped = false;
-    if (!begin_frame(&index, &skipped, error)) return false;
-    if (skipped) return true;
+    bool nothing = false;
+    const bool ok = begin_frame(&index, &nothing, error);
+    if (skipped) *skipped = ok && nothing;
+    if (!ok || nothing) return ok;
     const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     const VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
     vkCmdClearColorImage(command_buffer_, images_[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
