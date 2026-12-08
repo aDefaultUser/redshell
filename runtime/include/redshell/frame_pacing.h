@@ -25,15 +25,17 @@ std::optional<PresentRate> parse_fps(std::string_view text);
 // flags win whatever their order on the command line.
 PresentRate resolve_present_rate(PresentRate rate, bool no_interpolate, bool unlocked);
 
-// Where presents fall between the game's frames. A frame that completes at time T, a
-// gap G after the one before it, is shown over [T, T + G) moving from that previous
-// frame (alpha 0, where the last gap ended) to itself (alpha 1): presented motion lags
-// one game frame and never steps back.
+// Where presents fall between the game's frames. A frame that completes at time T with
+// a span S is shown over [T, T + S) moving from the previous frame (alpha 0, where the
+// last span ended) to itself (alpha 1), then held: presented motion lags one game frame
+// and never steps back.
 class FrameTimeline {
 public:
-    // A new game frame completed at `time` (non-decreasing). Gaps longer than
-    // `max_gap` (a stall, loading) are not interpolated.
-    void add_frame(double time, double max_gap);
+    // A new game frame completed at `time` (non-decreasing), moving over `span` seconds:
+    // a steady figure such as the retraces since the previous frame, so that jitter in
+    // when the game finishes its frames does not change the speed of the motion. Frames
+    // more than `max_gap` after the previous one (a stall, loading) are not interpolated.
+    void add_frame(double time, double span, double max_gap);
     // Whether the newest frame has a previous one to move from.
     bool interpolating() const { return span_ > 0; }
     // From 0 (the previous frame) to 1 (the newest) at `now`; 1 when not interpolating.

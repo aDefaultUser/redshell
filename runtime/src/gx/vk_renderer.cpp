@@ -134,8 +134,8 @@ size_t VkRenderer::TextureKeyHash::operator()(const TextureKey& k) const {
     return hash_bytes(reinterpret_cast<const uint8_t*>(&k), sizeof k);
 }
 
-VkRenderer::VkRenderer(VkHost& host, Memory& mem, uint32_t scale)
-    : host_(host), mem_(mem), scale_(std::clamp(scale, 1u, 4u)) {}
+VkRenderer::VkRenderer(VkHost& host, Memory& mem, uint32_t scale, const RenderOptions& options)
+    : host_(host), mem_(mem), scale_(std::clamp(scale, 1u, 4u)), options_(options) {}
 
 VkRenderer::~VkRenderer() {
     if (device_ == VK_NULL_HANDLE) return;
@@ -158,20 +158,30 @@ VkRenderer::~VkRenderer() {
     for (auto& [key, p] : pipelines_) vkDestroyPipeline(device_, p, nullptr);
     for (auto& [key, s] : samplers_) vkDestroySampler(device_, s, nullptr);
     if (default_sampler_) vkDestroySampler(device_, default_sampler_, nullptr);
-    destroy(efb_color_);
-    destroy(efb_depth_);
+    for (auto& [key, copy] : replay_copies_) destroy(copy.image);
+    for (Efb* efb : {&efb_, &replay_efb_}) {
+        destroy(efb->color);
+        destroy(efb->spare);
+        destroy(efb->depth);
+        for (VkFramebuffer framebuffer : {efb->framebuffer, efb->spare_framebuffer}) {
+            if (framebuffer) vkDestroyFramebuffer(device_, framebuffer, nullptr);
+        }
+    }
     destroy(display_);
-    destroy(efb_scratch_);
     destroy(dummy_);
-    if (framebuffer_) vkDestroyFramebuffer(device_, framebuffer_, nullptr);
     if (render_pass_) vkDestroyRenderPass(device_, render_pass_, nullptr);
-    if (copy_pipeline_) vkDestroyPipeline(device_, copy_pipeline_, nullptr);
+    for (VkPipeline pipeline : {copy_pipeline_, copy_sample_pipeline_, fill_pipelines_[0], fill_pipelines_[1]}) {
+        if (pipeline) vkDestroyPipeline(device_, pipeline, nullptr);
+    }
     if (copy_layout_) vkDestroyPipelineLayout(device_, copy_layout_, nullptr);
     if (copy_set_layout_) vkDestroyDescriptorSetLayout(device_, copy_set_layout_, nullptr);
     if (copy_pool_) vkDestroyDescriptorPool(device_, copy_pool_, nullptr);
-    if (copy_pass_) vkDestroyRenderPass(device_, copy_pass_, nullptr);
-    for (VkShaderModule module : {vertex_shader_, fragment_shaders_[0], fragment_shaders_[1], copy_vertex_shader_,
-                                  copy_fragment_shader_}) {
+    for (VkRenderPass pass : {copy_pass_, copy_sample_pass_}) {
+        if (pass) vkDestroyRenderPass(device_, pass, nullptr);
+    }
+    for (VkShaderModule module : {vertex_shader_, fragment_shaders_[0][0], fragment_shaders_[0][1],
+                                  fragment_shaders_[1][0], fragment_shaders_[1][1], copy_vertex_shader_,
+                                  copy_fragment_shader_, copy_sample_shader_, fill_shader_}) {
         if (module) vkDestroyShaderModule(device_, module, nullptr);
     }
     if (pipeline_layout_) vkDestroyPipelineLayout(device_, pipeline_layout_, nullptr);
@@ -214,14 +224,15 @@ bool VkRenderer::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, Buff
 }
 
 bool VkRenderer::create_image(uint32_t width, uint32_t height, uint32_t levels, VkFormat format,
-                              VkImageUsageFlags usage, VkImageAspectFlags aspect, Image& out, std::string* error) {
+                              VkImageUsageFlags usage, VkImageAspectFlags aspect, Image& out, std::string* error,
+                              VkSampleCountFlagBits samples) {
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     info.imageType = VK_IMAGE_TYPE_2D;
     info.format = format;
     info.extent = {width, height, 1};
     info.mipLevels = levels;
     info.arrayLayers = 1;
-    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.samples = samples;
     info.tiling = VK_IMAGE_TILING_OPTIMAL;
     info.usage = usage;
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -238,6 +249,7 @@ bool VkRenderer::create_image(uint32_t width, uint32_t height, uint32_t levels, 
     out.width = width;
     out.height = height;
     out.levels = levels;
+    out.samples = samples;
     // Transfer-only images (the display copy) cannot have a view.
     constexpr VkImageUsageFlags kViewable = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
@@ -305,28 +317,6 @@ bool VkRenderer::create_pipeline_layout(std::string* error) {
 }
 
 bool VkRenderer::create_copy_pipeline(std::string* error) {
-    // The copy target is written whole (DONT_CARE) and stays a color attachment;
-    // run_copy() moves it in and out of that layout.
-    VkAttachmentDescription attachment{};
-    attachment.format = kColorFormat;
-    attachment.samples = VK_SAMPLE_COUNT_1_BIT;
-    attachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-    attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-    attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    attachment.initialLayout = attachment.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    VkAttachmentReference color_ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-    VkSubpassDescription subpass{};
-    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-    subpass.colorAttachmentCount = 1;
-    subpass.pColorAttachments = &color_ref;
-    VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
-    rp.attachmentCount = 1;
-    rp.pAttachments = &attachment;
-    rp.subpassCount = 1;
-    rp.pSubpasses = &subpass;
-    if (!check(vkCreateRenderPass(device_, &rp, nullptr, &copy_pass_), "copy render pass", error)) return false;
-
     const VkDescriptorSetLayoutBinding bindings[2] = {
         {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
@@ -348,41 +338,60 @@ bool VkRenderer::create_copy_pipeline(std::string* error) {
         return false;
     }
 
-    const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2};
+    // Two sets (color and spare color) per EFB (see create_efb()).
+    const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8};
     VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    pool.maxSets = 1;
+    pool.maxSets = 4;
     pool.poolSizeCount = 1;
     pool.pPoolSizes = &size;
     if (!check(vkCreateDescriptorPool(device_, &pool, nullptr, &copy_pool_), "copy descriptor pool", error)) {
         return false;
     }
-    VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    alloc.descriptorPool = copy_pool_;
-    alloc.descriptorSetCount = 1;
-    alloc.pSetLayouts = &copy_set_layout_;
-    if (!check(vkAllocateDescriptorSets(device_, &alloc, &copy_set_), "copy descriptor set", error)) return false;
-    const VkDescriptorImageInfo images[2] = {
-        {default_sampler_, efb_color_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-        {default_sampler_, efb_depth_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
-    };
-    VkWriteDescriptorSet writes[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET},
-                                      {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
-    for (uint32_t i = 0; i < 2; ++i) {
-        writes[i].dstSet = copy_set_;
-        writes[i].dstBinding = i;
-        writes[i].descriptorCount = 1;
-        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        writes[i].pImageInfo = &images[i];
-    }
-    vkUpdateDescriptorSets(device_, 2, writes, 0, nullptr);
+    constexpr VkColorComponentFlags kRgb =
+        VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+    return create_copy_pass(VK_SAMPLE_COUNT_1_BIT, copy_fragment_shader_, &copy_pass_, &copy_pipeline_, error) &&
+           (samples_ == VK_SAMPLE_COUNT_1_BIT ||
+            create_copy_pass(samples_, copy_sample_shader_, &copy_sample_pass_, &copy_sample_pipeline_, error)) &&
+           create_screen_pipeline(render_pass_, samples_, fill_shader_, kRgb, &fill_pipelines_[0], error) &&
+           create_screen_pipeline(render_pass_, samples_, fill_shader_, VK_COLOR_COMPONENT_A_BIT, &fill_pipelines_[1],
+                                  error);
+}
 
+bool VkRenderer::create_copy_pass(VkSampleCountFlagBits samples, VkShaderModule fragment, VkRenderPass* pass,
+                                  VkPipeline* pipeline, std::string* error) {
+    // The copy target is written whole (DONT_CARE) and stays a color attachment;
+    // run_copy() moves it in and out of that layout.
+    VkAttachmentDescription attachment{};
+    attachment.format = kColorFormat;
+    attachment.samples = samples;
+    attachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attachment.initialLayout = attachment.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkAttachmentReference color_ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1;
+    subpass.pColorAttachments = &color_ref;
+    VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    rp.attachmentCount = 1;
+    rp.pAttachments = &attachment;
+    rp.subpassCount = 1;
+    rp.pSubpasses = &subpass;
+    if (!check(vkCreateRenderPass(device_, &rp, nullptr, pass), "copy render pass", error)) return false;
+    return create_screen_pipeline(*pass, samples, fragment, 0xF, pipeline, error);
+}
+
+bool VkRenderer::create_screen_pipeline(VkRenderPass pass, VkSampleCountFlagBits samples, VkShaderModule fragment,
+                                        VkColorComponentFlags write_mask, VkPipeline* pipeline, std::string* error) {
     VkPipelineShaderStageCreateInfo stages[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
                                                  {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
     stages[0].module = copy_vertex_shader_;
     stages[0].pName = "main";
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    stages[1].module = copy_fragment_shader_;
+    stages[1].module = fragment;
     stages[1].pName = "main";
     VkPipelineVertexInputStateCreateInfo input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
@@ -394,9 +403,11 @@ bool VkRenderer::create_copy_pipeline(std::string* error) {
     raster.polygonMode = VK_POLYGON_MODE_FILL;
     raster.lineWidth = 1.0f;
     VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-    multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    multisample.rasterizationSamples = samples;
     VkPipelineColorBlendAttachmentState blend{};
-    blend.colorWriteMask = 0xF;
+    blend.colorWriteMask = write_mask;
+    // No depth test or write (the EFB render pass has a depth attachment).
+    VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     VkPipelineColorBlendStateCreateInfo color_blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     color_blend.attachmentCount = 1;
     color_blend.pAttachments = &blend;
@@ -412,23 +423,81 @@ bool VkRenderer::create_copy_pipeline(std::string* error) {
     info.pViewportState = &viewport;
     info.pRasterizationState = &raster;
     info.pMultisampleState = &multisample;
+    info.pDepthStencilState = &depth;
     info.pColorBlendState = &color_blend;
     info.pDynamicState = &dynamic;
     info.layout = copy_layout_;
-    info.renderPass = copy_pass_;
-    return check(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &info, nullptr, &copy_pipeline_),
-                 "copy pipeline", error);
+    info.renderPass = pass;
+    return check(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &info, nullptr, pipeline), "copy pipeline",
+                 error);
 }
 
 bool VkRenderer::create_framebuffer(Image& image, std::string* error) {
     VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-    fb.renderPass = copy_pass_;
+    fb.renderPass = image.samples == VK_SAMPLE_COUNT_1_BIT ? copy_pass_ : copy_sample_pass_;
     fb.attachmentCount = 1;
     fb.pAttachments = &image.view;
     fb.width = image.width;
     fb.height = image.height;
     fb.layers = 1;
     return check(vkCreateFramebuffer(device_, &fb, nullptr, &image.framebuffer), "vkCreateFramebuffer", error);
+}
+
+bool VkRenderer::create_efb(Efb& efb, std::string* error) {
+    // The copy shader samples the color and depth, and rewrites render a color through it.
+    // With MSAA all three are multisampled: copies resolve them as they read them.
+    const VkImageUsageFlags transfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (!create_image(efb_width(), efb_height(), 1, kDepthFormat,
+                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | transfer,
+                      VK_IMAGE_ASPECT_DEPTH_BIT, efb.depth, error, samples_)) {
+        return false;
+    }
+    Image* colors[] = {&efb.color, &efb.spare};
+    VkFramebuffer* framebuffers[] = {&efb.framebuffer, &efb.spare_framebuffer};
+    VkDescriptorSet* copy_sets[] = {&efb.copy_set, &efb.spare_copy_set};
+    for (int c = 0; c < 2; ++c) {
+        Image& color = *colors[c];
+        if (!create_image(efb_width(), efb_height(), 1, kColorFormat,
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | transfer,
+                          VK_IMAGE_ASPECT_COLOR_BIT, color, error, samples_) ||
+            !create_framebuffer(color, error)) {
+            return false;
+        }
+        const VkImageView views[] = {color.view, efb.depth.view};
+        VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+        fb.renderPass = render_pass_;
+        fb.attachmentCount = 2;
+        fb.pAttachments = views;
+        fb.width = efb_width();
+        fb.height = efb_height();
+        fb.layers = 1;
+        if (!check(vkCreateFramebuffer(device_, &fb, nullptr, framebuffers[c]), "vkCreateFramebuffer", error)) {
+            return false;
+        }
+
+        VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        alloc.descriptorPool = copy_pool_;
+        alloc.descriptorSetCount = 1;
+        alloc.pSetLayouts = &copy_set_layout_;
+        if (!check(vkAllocateDescriptorSets(device_, &alloc, copy_sets[c]), "copy descriptor set", error)) {
+            return false;
+        }
+        const VkDescriptorImageInfo images[2] = {
+            {default_sampler_, color.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {default_sampler_, efb.depth.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
+        };
+        VkWriteDescriptorSet writes[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET},
+                                          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+        for (uint32_t i = 0; i < 2; ++i) {
+            writes[i].dstSet = *copy_sets[c];
+            writes[i].dstBinding = i;
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[i].pImageInfo = &images[i];
+        }
+        vkUpdateDescriptorSets(device_, 2, writes, 0, nullptr);
+    }
+    return true;
 }
 
 bool VkRenderer::init(std::string* error) {
@@ -443,25 +512,33 @@ bool VkRenderer::init(std::string* error) {
     uniform_alignment_ = std::max<VkDeviceSize>(properties.limits.minUniformBufferOffsetAlignment, 16);
     motion_bytes_ = (sizeof(MotionBlock) + uniform_alignment_ - 1) & ~(uniform_alignment_ - 1);
     max_lod_bias_ = properties.limits.maxSamplerLodBias;
+    const VkPhysicalDeviceLimits& limits = properties.limits;
+    if (host_.sampler_anisotropy()) {
+        anisotropy_ = std::clamp(static_cast<float>(options_.anisotropy), 1.0f, limits.maxSamplerAnisotropy);
+    }
+    // MSAA needs multisampled EFB images the copy shader can read, and per-sample
+    // shading to rewrite them in place.
+    const VkSampleCountFlags sample_counts =
+        limits.framebufferColorSampleCounts & limits.framebufferDepthSampleCounts &
+        limits.sampledImageColorSampleCounts & limits.sampledImageDepthSampleCounts;
+    if (host_.sample_rate_shading()) {
+        for (uint32_t n = options_.msaa >= 4 ? 4 : options_.msaa >= 2 ? 2 : 1; n > 1; n /= 2) {
+            if (sample_counts & n) {
+                samples_ = static_cast<VkSampleCountFlagBits>(n);
+                break;
+            }
+        }
+    }
 
     VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pool_info.queueFamilyIndex = host_.queue_family();
     if (!check(vkCreateCommandPool(device_, &pool_info, nullptr, &pool_), "vkCreateCommandPool", error)) return false;
 
-    // The EFB is sampled by the copy shader; the display copy is rendered by it.
+    // The display copy is rendered by the copy shader.
     const VkImageUsageFlags transfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    const VkImageUsageFlags sampled = VK_IMAGE_USAGE_SAMPLED_BIT;
-    if (!create_image(efb_width(), efb_height(), 1, kColorFormat,
-                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | sampled | transfer, VK_IMAGE_ASPECT_COLOR_BIT, efb_color_,
-                      error) ||
-        !create_image(efb_width(), efb_height(), 1, kDepthFormat,
-                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | sampled | transfer, VK_IMAGE_ASPECT_DEPTH_BIT,
-                      efb_depth_, error) ||
-        !create_image(efb_width(), kDisplayMaxHeight * scale_, 1, kColorFormat,
+    if (!create_image(efb_width(), kDisplayMaxHeight * scale_, 1, kColorFormat,
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | transfer, VK_IMAGE_ASPECT_COLOR_BIT, display_, error) ||
-        !create_image(efb_width(), efb_height(), 1, kColorFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | transfer,
-                      VK_IMAGE_ASPECT_COLOR_BIT, efb_scratch_, error) ||
         !create_image(1, 1, 1, kColorFormat, VK_IMAGE_USAGE_SAMPLED_BIT | transfer, VK_IMAGE_ASPECT_COLOR_BIT, dummy_,
                       error)) {
         return false;
@@ -470,7 +547,7 @@ bool VkRenderer::init(std::string* error) {
     // The EFB keeps its contents between render pass instances: load and store everything.
     VkAttachmentDescription attachments[2] = {};
     attachments[0].format = kColorFormat;
-    attachments[0].samples = VK_SAMPLE_COUNT_1_BIT;
+    attachments[0].samples = samples_;
     attachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     attachments[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     attachments[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
@@ -506,31 +583,33 @@ bool VkRenderer::init(std::string* error) {
     rp.dependencyCount = 2;
     rp.pDependencies = dependencies;
     if (!check(vkCreateRenderPass(device_, &rp, nullptr, &render_pass_), "vkCreateRenderPass", error)) return false;
-    const VkImageView views[] = {efb_color_.view, efb_depth_.view};
-    VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-    fb.renderPass = render_pass_;
-    fb.attachmentCount = 2;
-    fb.pAttachments = views;
-    fb.width = efb_width();
-    fb.height = efb_height();
-    fb.layers = 1;
-    if (!check(vkCreateFramebuffer(device_, &fb, nullptr, &framebuffer_), "vkCreateFramebuffer", error)) return false;
 
     const char* dual = host_.dual_source_blend() ? "DUAL_SOURCE" : "SINGLE_SOURCE";
-    for (const auto& [stage, source, name, module, ztex] :
-         {std::tuple{ShaderStage::Vertex, vertex_shader_source(), "gx.vert", &vertex_shader_, false},
-          std::tuple{ShaderStage::Fragment, fragment_shader_source(), "gx_tev.frag", &fragment_shaders_[0], false},
-          std::tuple{ShaderStage::Fragment, fragment_shader_source(), "gx_tev_ztex.frag", &fragment_shaders_[1], true},
-          std::tuple{ShaderStage::Vertex, copy_vertex_shader_source(), "gx_copy.vert", &copy_vertex_shader_, false},
-          std::tuple{ShaderStage::Fragment, copy_fragment_shader_source(), "gx_copy.frag", &copy_fragment_shader_,
-                     false}}) {
-        const std::vector<uint32_t> spirv =
-            ztex ? compile_glsl(source, stage, name, error, {dual, "ZTEX"}) : compile_glsl(source, stage, name, error, {dual});
+    auto create_module = [&](const char* source, ShaderStage stage, const char* name,
+                             std::initializer_list<const char*> defines, VkShaderModule* module) {
+        const std::vector<uint32_t> spirv = compile_glsl(source, stage, name, error, defines);
         if (spirv.empty()) return false;
         VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         info.codeSize = spirv.size() * sizeof(uint32_t);
         info.pCode = spirv.data();
-        if (!check(vkCreateShaderModule(device_, &info, nullptr, module), "vkCreateShaderModule", error)) return false;
+        return check(vkCreateShaderModule(device_, &info, nullptr, module), "vkCreateShaderModule", error);
+    };
+    const char* tev = fragment_shader_source();
+    if (!create_module(vertex_shader_source(), ShaderStage::Vertex, "gx.vert", {}, &vertex_shader_) ||
+        !create_module(tev, ShaderStage::Fragment, "gx_tev.frag", {dual}, &fragment_shaders_[0][0]) ||
+        !create_module(tev, ShaderStage::Fragment, "gx_tev_atest.frag", {dual, "ALPHA_TEST"},
+                       &fragment_shaders_[0][1]) ||
+        !create_module(tev, ShaderStage::Fragment, "gx_tev_ztex.frag", {dual, "ZTEX"}, &fragment_shaders_[1][0]) ||
+        !create_module(tev, ShaderStage::Fragment, "gx_tev_ztex_atest.frag", {dual, "ZTEX", "ALPHA_TEST"},
+                       &fragment_shaders_[1][1]) ||
+        !create_module(copy_vertex_shader_source(), ShaderStage::Vertex, "gx_copy.vert", {}, &copy_vertex_shader_) ||
+        !create_module(copy_fragment_shader_source(), ShaderStage::Fragment, "gx_copy.frag",
+                       {samples_ == VK_SAMPLE_COUNT_1_BIT ? "SINGLE_SAMPLE" : "MSAA"}, &copy_fragment_shader_) ||
+        (samples_ != VK_SAMPLE_COUNT_1_BIT &&
+         !create_module(copy_fragment_shader_source(), ShaderStage::Fragment, "gx_copy_sample.frag",
+                        {"MSAA", "PER_SAMPLE"}, &copy_sample_shader_)) ||
+        !create_module(fill_fragment_shader_source(), ShaderStage::Fragment, "gx_fill.frag", {}, &fill_shader_)) {
+        return false;
     }
     if (!create_pipeline_layout(error)) return false;
     // Nearest, clamped, single level: the sampler of the dummy texture and the fallback
@@ -539,8 +618,8 @@ bool VkRenderer::init(std::string* error) {
     default_sampler.addressModeU = default_sampler.addressModeV = default_sampler.addressModeW =
         VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     if (!check(vkCreateSampler(device_, &default_sampler, nullptr, &default_sampler_), "vkCreateSampler", error) ||
-        !create_copy_pipeline(error) || !create_framebuffer(display_, error) ||
-        !create_framebuffer(efb_scratch_, error)) {
+        !create_copy_pipeline(error) || !create_framebuffer(display_, error) || !create_efb(efb_, error) ||
+        !create_efb(replay_efb_, error)) {
         return false;
     }
 
@@ -594,7 +673,7 @@ bool VkRenderer::init(std::string* error) {
     vkBeginCommandBuffer(cmd, &begin);
     const VkImageSubresourceRange color_range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     const VkImageSubresourceRange depth_range{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
-    for (Image* image : {&efb_color_, &display_, &dummy_}) {
+    for (Image* image : {&efb_.color, &replay_efb_.color, &display_, &dummy_}) {
         transition(cmd, image->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -602,21 +681,23 @@ bool VkRenderer::init(std::string* error) {
                                        image == &dummy_ ? 1.0f : 0.0f, 1.0f}};
         vkCmdClearColorImage(cmd, image->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &color_range);
     }
-    transition(cmd, efb_depth_.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-               VK_PIPELINE_STAGE_TRANSFER_BIT);
     const VkClearDepthStencilValue far_depth{1.0f, 0};
-    vkCmdClearDepthStencilImage(cmd, efb_depth_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &far_depth, 1,
-                                &depth_range);
     const VkAccessFlags written = VK_ACCESS_TRANSFER_WRITE_BIT;
-    transition(cmd, efb_color_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, written,
-               VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-    transition(cmd, efb_depth_.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-               VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, written,
-               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+    for (Efb* efb : {&efb_, &replay_efb_}) {
+        transition(cmd, efb->depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        vkCmdClearDepthStencilImage(cmd, efb->depth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &far_depth, 1,
+                                    &depth_range);
+        transition(cmd, efb->color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, written,
+                   VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+        transition(cmd, efb->depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, written,
+                   VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
+    }
     transition(cmd, display_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, written, VK_ACCESS_TRANSFER_READ_BIT,
                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -665,6 +746,12 @@ void VkRenderer::begin_frame() {
     last_uniform_offset_ = VK_WHOLE_SIZE;
 }
 
+void VkRenderer::wait_for_submission(uint64_t serial) {
+    for (Frame& f : frames_) {
+        if (f.pending && f.serial <= serial) vkWaitForFences(device_, 1, &f.fence, VK_TRUE, UINT64_MAX);
+    }
+}
+
 void VkRenderer::flush() {
     if (!initialized_) return;
     end_render_pass();
@@ -681,6 +768,13 @@ void VkRenderer::flush() {
     } else {
         f.pending = true;
     }
+    f.serial = ++submissions_;
+    recordings_[recording_].read_serial = f.serial;
+    if (replaying_) recordings_[(recording_ + kRecordingSlots - 1) % kRecordingSlots].read_serial = f.serial;
+    if (replaying_) {
+        replay_slot_ = frame_index_;
+        replay_serial_ = f.serial;
+    }
     ++stats_.submits;
     frame_index_ = (frame_index_ + 1) % frames_.size();
     begin_frame();
@@ -688,7 +782,8 @@ void VkRenderer::flush() {
     if (replaying_) return;
     ++frame_counter_;
 
-    // Release textures and EFB copies nobody sampled for a while.
+    // Release textures and EFB copies nobody sampled for a while, and replay copy targets
+    // no replay used.
     if (frame_counter_ % 64 == 0) {
         auto evict = [this](auto& cache) {
             for (auto it = cache.begin(); it != cache.end();) {
@@ -702,6 +797,7 @@ void VkRenderer::flush() {
         };
         evict(textures_);
         evict(efb_copies_);
+        evict(replay_copies_);
     }
 }
 
@@ -710,18 +806,23 @@ void VkRenderer::ensure_render_pass() {
     Frame& f = frames_[frame_index_];
     VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     begin.renderPass = render_pass_;
-    begin.framebuffer = framebuffer_;
+    begin.framebuffer = target_->framebuffer;
     begin.renderArea = {{0, 0}, {efb_width(), efb_height()}};
     vkCmdBeginRenderPass(f.draw, &begin, VK_SUBPASS_CONTENTS_INLINE);
     // Clip space maps the whole (scaled) EFB, so GX coordinates scale with it.
     const VkViewport viewport{0, 0, static_cast<float>(efb_width()), static_cast<float>(efb_height()), 0.0f, 1.0f};
     vkCmdSetViewport(f.draw, 0, 1, &viewport);
     in_render_pass_ = true;
+    // EFB copies between render pass instances bind their own pipeline, set and scissor.
     bound_pipeline_ = VK_NULL_HANDLE;
     bound_textures_ = VK_NULL_HANDLE;
+    bound_vertices_ = VK_NULL_HANDLE;
+    uniforms_bound_ = false;
+    bound_scissor_ = {{-1, -1}, {0, 0}};  // no scissor a draw can have
 }
 
 void VkRenderer::end_render_pass() {
+    submit_draw();
     if (!in_render_pass_) return;
     vkCmdEndRenderPass(frames_[frame_index_].draw);
     in_render_pass_ = false;
@@ -736,7 +837,7 @@ VkPipeline VkRenderer::pipeline(const PipelineState& state) {
     stages[0].module = vertex_shader_;
     stages[0].pName = "main";
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    stages[1].module = fragment_shaders_[state.ztex ? 1 : 0];
+    stages[1].module = fragment_shaders_[state.ztex][state.alpha_test];
     stages[1].pName = "main";
 
     VkVertexInputBindingDescription binding{0, sizeof(OutputVertex), VK_VERTEX_INPUT_RATE_VERTEX};
@@ -765,7 +866,7 @@ VkPipeline VkRenderer::pipeline(const PipelineState& state) {
     raster.frontFace = kFrontFace;
     raster.lineWidth = 1.0f;
     VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-    multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    multisample.rasterizationSamples = samples_;
     VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     depth.depthTestEnable = state.depth_test;
     depth.depthWriteEnable = state.depth_write;
@@ -860,6 +961,10 @@ VkSampler VkRenderer::sampler(uint32_t mode0, uint32_t mode1, uint32_t levels) {
     info.maxLod = std::min(static_cast<float>(bits(mode1, 8, 8)) / 16.0f, static_cast<float>(levels - 1));
     if ((min_filter & 3) == 0) info.maxLod = 0.0f;  // no mipmapping
     info.maxLod = std::max(info.maxLod, info.minLod);
+    if (anisotropy_ > 1.0f && info.minFilter == VK_FILTER_LINEAR && info.maxLod > 0.0f) {
+        info.anisotropyEnable = VK_TRUE;
+        info.maxAnisotropy = anisotropy_;
+    }
     VkSampler created = VK_NULL_HANDLE;
     if (vkCreateSampler(device_, &info, nullptr, &created) != VK_SUCCESS || created == VK_NULL_HANDLE) {
         return default_sampler_;
@@ -959,8 +1064,8 @@ VkRenderer::Binding VkRenderer::bind_texture(const Registers& regs, int map) {
             mem_.read32(address + 4) == ~copy.marker) {
             ++stats_.efb_copy_samples;
             copy.used_frame = frame_counter_;
-            if (!replaying_) mark_copy_sampled(address);
-            return {copy.image.view, sampler(mode0, mode1, 1), copy.convert, width, height};
+            const int32_t index = replaying_ ? -1 : mark_copy_sampled(address);
+            return {copy.image.view, sampler(mode0, mode1, 1), copy.convert, width, height, index};
         }
         // The guest has overwritten the copy's destination: it can never be sampled again.
         // Earlier draws of this frame may still use the image.
@@ -1137,21 +1242,30 @@ DrawMotion VkRenderer::draw_motion(const Registers& regs, const DrawCall& call, 
     return m;
 }
 
-bool VkRenderer::push_uniforms(const DrawUniforms& uniforms, const MotionBlock* motion, uint32_t offsets[2]) {
+bool VkRenderer::push_uniforms(const DrawUniforms& uniforms, uint32_t* offset) {
     Frame& f = frames_[frame_index_];
-    const VkDeviceSize uniform_bytes = (sizeof(DrawUniforms) + uniform_alignment_ - 1) & ~(uniform_alignment_ - 1);
-    if (f.uniform_used + uniform_bytes + (motion ? motion_bytes_ : 0) > f.uniforms.size) return false;
     if (last_uniform_offset_ == VK_WHOLE_SIZE || std::memcmp(&uniforms, &last_uniforms_, sizeof uniforms) != 0) {
+        const VkDeviceSize bytes = (sizeof(DrawUniforms) + uniform_alignment_ - 1) & ~(uniform_alignment_ - 1);
+        if (f.uniform_used + bytes > f.uniforms.size) return false;
         last_uniform_offset_ = f.uniform_used;
         std::memcpy(f.uniforms.mapped + f.uniform_used, &uniforms, sizeof uniforms);
-        f.uniform_used += uniform_bytes;
+        f.uniform_used += bytes;
         last_uniforms_ = uniforms;
     }
-    offsets[0] = static_cast<uint32_t>(last_uniform_offset_);
-    offsets[1] = 0;  // the disabled block
-    if (motion) {
-        offsets[1] = static_cast<uint32_t>(f.uniform_used);
-        std::memcpy(f.uniforms.mapped + f.uniform_used, motion, sizeof *motion);
+    *offset = static_cast<uint32_t>(last_uniform_offset_);
+    return true;
+}
+
+bool VkRenderer::push_motion(VkDeviceSize* offset) {
+    Frame& f = frames_[frame_index_];
+    const size_t blocks = plan_.corrections.size() / kMotionSlots;
+    if (f.uniform_used + blocks * motion_bytes_ > f.uniforms.size) return false;
+    *offset = f.uniform_used;
+    for (size_t b = 0; b < blocks; ++b) {
+        MotionBlock& block = *reinterpret_cast<MotionBlock*>(f.uniforms.mapped + f.uniform_used);
+        block.enabled[0] = 1;
+        block.enabled[1] = block.enabled[2] = block.enabled[3] = 0;
+        std::memcpy(block.slots, plan_.corrections.data() + b * kMotionSlots, sizeof block.slots);
         f.uniform_used += motion_bytes_;
     }
     return true;
@@ -1159,27 +1273,56 @@ bool VkRenderer::push_uniforms(const DrawUniforms& uniforms, const MotionBlock* 
 
 void VkRenderer::record_draw(VkPipeline pipeline, VkDescriptorSet textures, const uint32_t offsets[2],
                              VkBuffer buffer, VkDeviceSize offset, uint32_t vertex_count, const VkRect2D& scissor) {
+    // Vertex buffers hold whole OutputVertex records, so offsets become first vertices.
+    const uint32_t first_vertex = static_cast<uint32_t>(offset / sizeof(OutputVertex));
+    PendingDraw& p = pending_;
+    if (has_pending_ && p.pipeline == pipeline && p.textures == textures && p.offsets[0] == offsets[0] &&
+        p.offsets[1] == offsets[1] && p.buffer == buffer && p.first_vertex + p.vertex_count == first_vertex &&
+        std::memcmp(&p.scissor, &scissor, sizeof scissor) == 0) {
+        p.vertex_count += vertex_count;
+        return;
+    }
+    submit_draw();
+    p = {pipeline, textures, {offsets[0], offsets[1]}, buffer, first_vertex, vertex_count, scissor};
+    has_pending_ = true;
+}
+
+void VkRenderer::submit_draw() {
+    if (!has_pending_) return;
+    has_pending_ = false;
     ensure_render_pass();
+    const PendingDraw& p = pending_;
     Frame& f = frames_[frame_index_];
-    if (pipeline != bound_pipeline_) {
-        vkCmdBindPipeline(f.draw, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-        bound_pipeline_ = pipeline;
+    if (p.pipeline != bound_pipeline_) {
+        vkCmdBindPipeline(f.draw, VK_PIPELINE_BIND_POINT_GRAPHICS, p.pipeline);
+        bound_pipeline_ = p.pipeline;
     }
-    vkCmdBindDescriptorSets(f.draw, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 0, 1, &f.uniform_set, 2,
-                            offsets);
-    if (textures != bound_textures_) {
-        vkCmdBindDescriptorSets(f.draw, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 1, 1, &textures, 0,
+    if (!uniforms_bound_ || p.offsets[0] != bound_offsets_[0] || p.offsets[1] != bound_offsets_[1]) {
+        vkCmdBindDescriptorSets(f.draw, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 0, 1, &f.uniform_set, 2,
+                                p.offsets);
+        bound_offsets_[0] = p.offsets[0];
+        bound_offsets_[1] = p.offsets[1];
+        uniforms_bound_ = true;
+    }
+    if (p.textures != bound_textures_) {
+        vkCmdBindDescriptorSets(f.draw, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 1, 1, &p.textures, 0,
                                 nullptr);
-        bound_textures_ = textures;
+        bound_textures_ = p.textures;
     }
-    vkCmdBindVertexBuffers(f.draw, 0, 1, &buffer, &offset);
-    vkCmdSetScissor(f.draw, 0, 1, &scissor);
-    vkCmdDraw(f.draw, vertex_count, 1, 0, 0);
+    if (p.buffer != bound_vertices_) {
+        const VkDeviceSize zero = 0;
+        vkCmdBindVertexBuffers(f.draw, 0, 1, &p.buffer, &zero);
+        bound_vertices_ = p.buffer;
+    }
+    if (std::memcmp(&p.scissor, &bound_scissor_, sizeof p.scissor) != 0) {
+        vkCmdSetScissor(f.draw, 0, 1, &p.scissor);
+        bound_scissor_ = p.scissor;
+    }
+    vkCmdDraw(f.draw, p.vertex_count, 1, p.first_vertex, 0);
 }
 
 void VkRenderer::draw(const Registers& regs, const DrawCall& call) {
     if (!initialized_) return;
-    recordings_[recording_].started = true;
     sync_pixel_format(regs);
     transform_vertices(regs, call, transformed_);
     triangles_.clear();
@@ -1257,8 +1400,8 @@ void VkRenderer::draw(const Registers& regs, const DrawCall& call) {
         ++stats_.skipped_draws;
         return;
     }
-    uint32_t offsets[2];
-    push_uniforms(uniforms, nullptr, offsets);  // room was made above
+    uint32_t offsets[2] = {0, 0};  // no motion: the disabled block
+    push_uniforms(uniforms, &offsets[0]);  // room was made above
     const VkRect2D rect = scaled(scissor.x0, scissor.y0, static_cast<uint32_t>(scissor.x1 - scissor.x0),
                                  static_cast<uint32_t>(scissor.y1 - scissor.y0));
     const uint32_t count = static_cast<uint32_t>(triangles_.size());
@@ -1287,10 +1430,11 @@ void VkRenderer::run_copy(Image& target, uint32_t out_w, uint32_t out_h, const C
     constexpr VkAccessFlags kDepthAccess =
         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
     // The EFB becomes readable, the target writable (after earlier draws sampled it).
-    transition(cmd, efb_color_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    const Efb& efb = *target_;
+    transition(cmd, efb.color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-    transition(cmd, efb_depth_.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+    transition(cmd, efb.depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                VK_ACCESS_SHADER_READ_BIT, kDepthStages, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
     transition(cmd, target.image, VK_IMAGE_ASPECT_COLOR_BIT, from, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0,
@@ -1298,12 +1442,13 @@ void VkRenderer::run_copy(Image& target, uint32_t out_w, uint32_t out_h, const C
                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
 
     VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-    begin.renderPass = copy_pass_;
+    const bool per_sample = target.samples != VK_SAMPLE_COUNT_1_BIT;
+    begin.renderPass = per_sample ? copy_sample_pass_ : copy_pass_;
     begin.framebuffer = target.framebuffer;
     begin.renderArea = {{0, 0}, {out_w, out_h}};
     vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, copy_pipeline_);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, copy_layout_, 0, 1, &copy_set_, 0, nullptr);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, per_sample ? copy_sample_pipeline_ : copy_pipeline_);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, copy_layout_, 0, 1, &efb.copy_set, 0, nullptr);
     vkCmdPushConstants(cmd, copy_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof params, &params);
     const VkViewport viewport{0, 0, static_cast<float>(out_w), static_cast<float>(out_h), 0.0f, 1.0f};
     vkCmdSetViewport(cmd, 0, 1, &viewport);
@@ -1312,21 +1457,25 @@ void VkRenderer::run_copy(Image& target, uint32_t out_w, uint32_t out_h, const C
     vkCmdEndRenderPass(cmd);
 
     const bool sampled = to == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    const bool attachment = to == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     transition(cmd, target.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, to,
-               VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, sampled ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_TRANSFER_READ_BIT,
+               VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+               attachment ? kColorAccess : VkAccessFlags{sampled ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_TRANSFER_READ_BIT},
                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-               sampled ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT);
-    transition(cmd, efb_color_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+               attachment ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+               : sampled  ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                          : VK_PIPELINE_STAGE_TRANSFER_BIT);
+    transition(cmd, efb.color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, kColorAccess, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-    transition(cmd, efb_depth_.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+    transition(cmd, efb.depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0, kDepthAccess, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                kDepthStages);
 }
 
 void VkRenderer::sync_pixel_format(const Registers& regs) {
     const uint32_t format = bits(regs.bp[bp::kPeControl], 0, 3);
-    if (format > 2 || format == efb_format_) return;  // Z24 copies and YUV formats leave colors alone
+    if (format > 2 || format == target_->format) return;  // Z24 copies and YUV formats leave colors alone
     Recording& r = recordings_[recording_];
     if (interpolation_ && r.valid) {
         r.commands.push_back({Recording::Kind::Format, static_cast<uint32_t>(r.formats.size())});
@@ -1336,10 +1485,10 @@ void VkRenderer::sync_pixel_format(const Registers& regs) {
 }
 
 void VkRenderer::apply_pixel_format(uint32_t format) {
-    if (format > 2 || format == efb_format_) return;
-    const bool reinterpret = efb_format_ <= 1 && format <= 1;
-    const uint32_t previous = efb_format_;
-    efb_format_ = format;
+    if (format > 2 || format == target_->format) return;
+    const bool reinterpret = target_->format <= 1 && format <= 1;
+    const uint32_t previous = target_->format;
+    target_->format = format;
     if (!reinterpret) return;
 
     end_render_pass();
@@ -1347,27 +1496,17 @@ void VkRenderer::apply_pixel_format(uint32_t format) {
     params.rect[2] = static_cast<int32_t>(efb_width()), params.rect[3] = static_cast<int32_t>(efb_height());
     params.mode[0] = previous == 0 ? 3 : 4;
     params.scale[0] = static_cast<int32_t>(scale_);
-    rewrite_efb(params, {{0, 0}, {efb_width(), efb_height()}});
+    rewrite_efb(params);
     if (!replaying_) ++stats_.format_changes;
 }
 
-void VkRenderer::rewrite_efb(const CopyParams& params, const VkRect2D& region) {
-    run_copy(efb_scratch_, efb_width(), efb_height(), params, VK_IMAGE_LAYOUT_UNDEFINED,
-             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    VkCommandBuffer cmd = frames_[frame_index_].draw;
-    transition(cmd, efb_color_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-    VkImageCopy copy{};
-    copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    copy.srcOffset = copy.dstOffset = {region.offset.x, region.offset.y, 0};
-    copy.extent = {region.extent.width, region.extent.height, 1};
-    vkCmdCopyImage(cmd, efb_scratch_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, efb_color_.image,
-                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-    transition(cmd, efb_color_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
-               VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+void VkRenderer::rewrite_efb(const CopyParams& params) {
+    Efb& efb = *target_;
+    run_copy(efb.spare, efb_width(), efb_height(), params, VK_IMAGE_LAYOUT_UNDEFINED,
+             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    std::swap(efb.color, efb.spare);
+    std::swap(efb.framebuffer, efb.spare_framebuffer);
+    std::swap(efb.copy_set, efb.spare_copy_set);
 }
 
 VkRenderer::CopyCommand VkRenderer::decode_copy(const Registers& regs, uint32_t execute) const {
@@ -1436,7 +1575,6 @@ VkRenderer::CopyCommand VkRenderer::decode_copy(const Registers& regs, uint32_t 
 void VkRenderer::copy(const Registers& regs, uint32_t execute) {
     if (!initialized_) return;
     Recording& r = recordings_[recording_];
-    r.started = true;
     sync_pixel_format(regs);
     CopyCommand command = decode_copy(regs, execute);
     if (interpolation_ && r.valid) {
@@ -1461,6 +1599,15 @@ void VkRenderer::execute_copy(const CopyCommand& c, bool replay) {
     for (int32_t& v : params.rect) v *= s;
     params.filter1[3] *= s;
     params.scale[0] = s;
+    if (c.display && scale_ > 1 && !options_.copy_filter) {
+        // Above 1x the deflicker blur for interlaced TVs only softens the picture: its
+        // taps all go to the line itself, so the brightness (their sum) stays the same.
+        const int32_t sum = params.filter0[0] + params.filter0[1] + params.filter0[2] + params.filter0[3] +
+                            params.filter1[0] + params.filter1[1] + params.filter1[2];
+        params.filter0[0] = params.filter0[1] = params.filter0[2] = 0;
+        params.filter0[3] = sum;
+        params.filter1[0] = params.filter1[1] = params.filter1[2] = 0;
+    }
 
     end_render_pass();
     if (c.display) {
@@ -1470,14 +1617,15 @@ void VkRenderer::execute_copy(const CopyCommand& c, bool replay) {
         display_height_ = c.lines * scale_;
         if (!replay) ++stats_.display_copies;
     } else if (replay) {
-        // Replays refresh the copies the recorded frame made and then sampled; they never
-        // create one. A copy only later frames sample (a frame's feedback, a portrait
-        // rendered once) keeps the frame as the game drew it, not an in-between pose.
-        auto it = efb_copies_.find(c.dest);
-        if (c.refresh_on_replay && it != efb_copies_.end() && it->second.sampled_layout &&
-            it->second.image.width == c.out_w * scale_ && it->second.image.height == c.out_h * scale_) {
-            run_copy(it->second.image, c.out_w * scale_, c.out_h * scale_, params,
-                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        // Replays redo the copies the recorded frame made and then sampled, into copy
+        // targets of their own. A copy only later frames sample (a frame's feedback, a
+        // portrait rendered once) keeps the frame as the game drew it, not an in-between pose.
+        EfbCopy* target = c.refresh_on_replay ? replay_copy(c) : nullptr;
+        if (target) {
+            run_copy(target->image, c.out_w * scale_, c.out_h * scale_, params,
+                     target->sampled_layout ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            target->sampled_layout = true;
         }
     } else {
         const uint32_t out_w = c.out_w * scale_, out_h = c.out_h * scale_;
@@ -1517,12 +1665,16 @@ void VkRenderer::execute_copy(const CopyCommand& c, bool replay) {
 
     const VkRect2D rect = scaled(c.x, c.y, c.w, c.h);
     if (c.clear_color != c.clear_alpha) {
-        CopyParams masked{};
-        masked.mode[0] = 5;
-        masked.mode[1] = c.clear_color ? 1 : 2;
-        for (int i = 0; i < 4; ++i) masked.filter0[i] = c.clear_rgba[i];
-        masked.scale[0] = s;
-        rewrite_efb(masked, rect);
+        ensure_render_pass();
+        VkCommandBuffer cmd = frames_[frame_index_].draw;
+        CopyParams fill{};
+        for (int i = 0; i < 4; ++i) fill.filter0[i] = c.clear_rgba[i];
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fill_pipelines_[c.clear_color ? 0 : 1]);
+        vkCmdPushConstants(cmd, copy_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof fill, &fill);
+        vkCmdSetScissor(cmd, 0, 1, &rect);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        bound_pipeline_ = VK_NULL_HANDLE;
+        bound_scissor_ = {{-1, -1}, {0, 0}};
     }
     VkClearAttachment attachments[2];
     uint32_t count = 0;
@@ -1546,11 +1698,29 @@ void VkRenderer::execute_copy(const CopyCommand& c, bool replay) {
     if (c.display) flush();
 }
 
-void VkRenderer::mark_copy_sampled(uint32_t address) {
-    Recording& r = recordings_[recording_];
-    if (const auto it = r.latest_copy.find(address); it != r.latest_copy.end()) {
-        r.copies[it->second].refresh_on_replay = true;
+VkRenderer::EfbCopy* VkRenderer::replay_copy(const CopyCommand& c) {
+    const uint32_t width = c.out_w * scale_, height = c.out_h * scale_;
+    const uint64_t key = uint64_t{c.dest} | uint64_t{c.out_w} << 32 | uint64_t{c.out_h} << 48;
+    EfbCopy& copy = replay_copies_[key];
+    copy.used_frame = frame_counter_;
+    if (copy.image.image) return &copy;
+    if (!create_image(width, height, 1, kColorFormat, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                      VK_IMAGE_ASPECT_COLOR_BIT, copy.image, nullptr) ||
+        !create_framebuffer(copy.image, nullptr)) {
+        destroy(copy.image);
+        replay_copies_.erase(key);
+        return nullptr;
     }
+    copy.convert = c.convert;
+    return &copy;
+}
+
+int32_t VkRenderer::mark_copy_sampled(uint32_t address) {
+    Recording& r = recordings_[recording_];
+    const auto it = r.latest_copy.find(address);
+    if (it == r.latest_copy.end()) return -1;
+    r.copies[it->second].refresh_on_replay = true;
+    return static_cast<int32_t>(it->second);
 }
 
 void VkRenderer::finish_recording() {
@@ -1558,6 +1728,7 @@ void VkRenderer::finish_recording() {
     recording_ = (recording_ + 1) % kRecordingSlots;
     // The oldest slot: its frame is neither replayed nor paired any more.
     Recording& next = recordings_[recording_];
+    wait_for_submission(next.read_serial);
     for (const Image& image : next.keepalive) frames_[frame_index_].retired_images.push_back(image);
     next.keepalive.clear();
     next.commands.clear();
@@ -1569,18 +1740,11 @@ void VkRenderer::finish_recording() {
     next.formats.clear();
     next.chunk = 0;
     next.chunk_used = 0;
-    next.initial_format = efb_format_;
-    next.started = false;
+    next.initial_format = efb_.format;
     next.ends_cleared = false;
     next.valid = true;
 
-    const Recording& newest = recordings_[(recording_ + kRecordingSlots - 1) % kRecordingSlots];
-    const Recording& previous = recordings_[(recording_ + kRecordingSlots - 2) % kRecordingSlots];
-    if (newest.valid && previous.valid) {
-        matches_ = match_draws(previous.motion, newest.motion);
-    } else {
-        matches_.clear();
-    }
+    replay_ready_ = false;
     shown_alpha_ = 1.0f;  // the display copy just made shows the newest frame
 }
 
@@ -1591,89 +1755,163 @@ void VkRenderer::set_interpolation(bool enabled) {
         r.keepalive.clear();
         r.valid = false;
     }
-    matches_.clear();
+    for (auto& [key, copy] : replay_copies_) frames_[frame_index_].retired_images.push_back(copy.image);
+    replay_copies_.clear();
+    replay_ready_ = false;
     interpolation_ = enabled;
 }
 
-VkRenderer::Interpolated VkRenderer::render_interpolated(float alpha) {
-    if (!initialized_ || !interpolation_) return Interpolated::None;
+void VkRenderer::prepare_replay() {
     const Recording& newest = recordings_[(recording_ + kRecordingSlots - 1) % kRecordingSlots];
     const Recording& previous = recordings_[(recording_ + kRecordingSlots - 2) % kRecordingSlots];
-    // Replaying needs the EFB as the newest frame left it: cleared where it is shown,
-    // and not yet drawn over by the next frame.
-    if (!newest.valid || !newest.ends_cleared || newest.commands.empty() || recordings_[recording_].started) {
-        return Interpolated::None;
+    if (previous.valid) {
+        matches_ = match_draws(previous.motion, newest.motion);
+    } else {
+        matches_.clear();  // nothing moves
     }
-    alpha = std::clamp(alpha, 0.0f, 1.0f);
-    const std::span<const int32_t> matches = previous.valid ? std::span<const int32_t>(matches_) : std::span<const int32_t>();
-    plan_motion(previous.motion, newest.motion, matches, alpha, plan_);
-    if (plan_.interpolated == 0 && shown_alpha_ >= 1.0f) return Interpolated::Unchanged;
+    prepare_motion(previous.motion, newest.motion, matches_, plan_);
 
-    replaying_ = true;
-    if (newest.initial_format != UINT32_MAX) efb_format_ = newest.initial_format;
-    // Games often draw a triangle or two per GXBegin. Consecutive draws with the same
-    // state and motion whose vertices follow each other in the recording go out as one.
-    const DrawRecord* batch = nullptr;
-    uint32_t batch_vertices = 0;
-    int32_t batch_motion = -1;
-    MotionBlock block{};
-    block.enabled[0] = 1;
-    const VkDeviceSize uniform_bytes = (sizeof(DrawUniforms) + uniform_alignment_ - 1) & ~(uniform_alignment_ - 1);
-    auto emit = [&] {
-        if (!batch) return;
-        if (frames_[frame_index_].uniform_used + uniform_bytes + motion_bytes_ > frames_[frame_index_].uniforms.size) {
-            flush();
-        }
-        const VkDescriptorSet textures = texture_set(batch->bindings);
-        if (textures != VK_NULL_HANDLE) {
-            if (batch_motion >= 0) {
-                for (uint32_t slot = 0; slot < kMotionSlots; ++slot) {
-                    std::memcpy(block.slots[slot], plan_.corrections[batch_motion + slot].data(), sizeof block.slots[slot]);
-                }
-            }
-            uint32_t offsets[2];
-            push_uniforms(newest.uniforms[batch->uniforms], batch_motion >= 0 ? &block : nullptr, offsets);
-            record_draw(batch->pipeline, textures, offsets, batch->vertex_buffer, batch->vertex_offset, batch_vertices,
-                        batch->scissor);
-        }
-        batch = nullptr;
-    };
+    replay_steps_.clear();
+    replay_bindings_.clear();
     auto same_textures = [](const DrawRecord& a, const DrawRecord& b) {
         for (size_t i = 0; i < a.bindings.size(); ++i) {
             if (a.bindings[i].view != b.bindings[i].view || a.bindings[i].sampler != b.bindings[i].sampler) return false;
         }
         return true;
     };
+    std::unordered_map<uint64_t, uint32_t> binding_ids;
     for (const Recording::Command& command : newest.commands) {
         if (command.kind != Recording::Kind::Draw) {
-            emit();
-            if (command.kind == Recording::Kind::Copy) {
-                execute_copy(newest.copies[command.index], true);
-            } else {
-                apply_pixel_format(newest.formats[command.index]);
-            }
+            replay_steps_.push_back({command.kind, command.index, 0, 0, -1});
             continue;
         }
         const DrawRecord& d = newest.draws[command.index];
-        const int32_t motion = plan_.first[command.index];
-        if (batch && motion == batch_motion && d.pipeline == batch->pipeline && d.uniforms == batch->uniforms &&
-            d.vertex_buffer == batch->vertex_buffer &&
-            d.vertex_offset == batch->vertex_offset + VkDeviceSize{batch_vertices} * sizeof(OutputVertex) &&
-            std::memcmp(&d.scissor, &batch->scissor, sizeof d.scissor) == 0 && same_textures(d, *batch)) {
-            batch_vertices += d.vertex_count;
+        const int32_t first = plan_.first[command.index];
+        const int32_t motion = first < 0 ? -1 : first / static_cast<int32_t>(kMotionSlots);
+        // Games often draw a triangle or two per GXBegin: consecutive draws alike go out as one.
+        if (!replay_steps_.empty() && replay_steps_.back().kind == Recording::Kind::Draw) {
+            ReplayStep& run = replay_steps_.back();
+            const DrawRecord& r = newest.draws[run.index];
+            if (motion == run.motion && d.pipeline == r.pipeline && d.uniforms == r.uniforms &&
+                d.vertex_buffer == r.vertex_buffer &&
+                d.vertex_offset == r.vertex_offset + VkDeviceSize{run.vertex_count} * sizeof(OutputVertex) &&
+                std::memcmp(&d.scissor, &r.scissor, sizeof d.scissor) == 0 && same_textures(d, r)) {
+                run.vertex_count += d.vertex_count;
+                continue;
+            }
+        }
+        // Texture copies the replay redoes are sampled from its own copy targets.
+        std::array<Binding, 8> bindings = d.bindings;
+        for (Binding& b : bindings) {
+            if (b.copy < 0 || !newest.copies[b.copy].refresh_on_replay) continue;
+            if (const EfbCopy* copy = replay_copy(newest.copies[b.copy])) b.view = copy->image.view;
+        }
+        uint64_t key = 0;
+        for (const Binding& b : bindings) {
+            key = (key ^ reinterpret_cast<uint64_t>(b.view)) * 0x100000001B3ull;
+            key = (key ^ reinterpret_cast<uint64_t>(b.sampler)) * 0x100000001B3ull;
+        }
+        auto same = [&](const std::array<Binding, 8>& other) {
+            for (size_t i = 0; i < bindings.size(); ++i) {
+                if (bindings[i].view != other[i].view || bindings[i].sampler != other[i].sampler) return false;
+            }
+            return true;
+        };
+        auto [it, added] = binding_ids.try_emplace(key, static_cast<uint32_t>(replay_bindings_.size()));
+        if (added) {
+            replay_bindings_.push_back(bindings);
+        } else if (!same(replay_bindings_[it->second])) {
+            it->second = static_cast<uint32_t>(replay_bindings_.size());  // a hash collision: keep both
+            replay_bindings_.push_back(bindings);
+        }
+        replay_steps_.push_back({Recording::Kind::Draw, command.index, d.vertex_count, it->second, motion});
+    }
+    replay_ready_ = true;
+}
+
+VkRenderer::Interpolated VkRenderer::render_interpolated(float alpha) {
+    if (!initialized_ || !interpolation_) return Interpolated::None;
+    const Recording& newest = recordings_[(recording_ + kRecordingSlots - 1) % kRecordingSlots];
+    // A replay starts from an EFB cleared as the newest frame's display copy clears it.
+    if (!newest.valid || !newest.ends_cleared || newest.commands.empty()) return Interpolated::None;
+    if (!replay_ready_) prepare_replay();
+    alpha = std::clamp(alpha, 0.0f, 1.0f);
+    // Motion blocks beyond what a uniform buffer holds are not moved (never seen in practice).
+    bool moving = alpha < 1.0f && plan_.interpolated > 0 &&
+                  plan_.motions.size() / kMotionSlots * motion_bytes_ <= kUniformBytes / 2;
+    if (!moving && shown_alpha_ >= 1.0f) return Interpolated::Unchanged;
+    if (moving) evaluate_motion(plan_, alpha);
+
+    // The replay EFB starts as the guest's started the frame. Draws of the next frame
+    // recorded so far go out first.
+    end_render_pass();
+    replaying_ = true;
+    target_ = &replay_efb_;
+    replay_efb_.format = newest.initial_format;
+    {
+        const CopyCommand& display = newest.copies.back();
+        VkClearAttachment clears[2] = {};
+        clears[0].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        clears[0].clearValue.color = {{display.clear_rgba[0] / 255.0f, display.clear_rgba[1] / 255.0f,
+                                       display.clear_rgba[2] / 255.0f,
+                                       display.no_alpha ? 1.0f : display.clear_rgba[3] / 255.0f}};
+        clears[1].aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        clears[1].clearValue.depthStencil = {display.clear_z, 0};
+        ensure_render_pass();
+        const VkClearRect rect{{{0, 0}, {efb_width(), efb_height()}}, 0, 1};
+        vkCmdClearAttachments(frames_[frame_index_].draw, 2, clears, 1, &rect);
+    }
+    // Uniforms, texture sets and motion blocks go into the frame's own buffers once per
+    // replay, and again into the next frame's when a full uniform buffer flushes midway.
+    VkDeviceSize motion_offset = 0;
+    auto start_frame = [&] {
+        replay_uniforms_.assign(newest.uniforms.size(), UINT32_MAX);
+        replay_sets_.assign(replay_bindings_.size(), VK_NULL_HANDLE);
+        last_uniform_offset_ = VK_WHOLE_SIZE;
+        if (moving && !push_motion(&motion_offset)) {
+            flush();
+            push_motion(&motion_offset);  // an empty buffer holds them (checked above)
+        }
+    };
+    start_frame();
+    for (const ReplayStep& step : replay_steps_) {
+        if (step.kind == Recording::Kind::Copy) {
+            execute_copy(newest.copies[step.index], true);
             continue;
         }
-        emit();
-        batch = &d;
-        batch_vertices = d.vertex_count;
-        batch_motion = motion;
+        if (step.kind == Recording::Kind::Format) {
+            apply_pixel_format(newest.formats[step.index]);
+            continue;
+        }
+        const DrawRecord& d = newest.draws[step.index];
+        if (replay_uniforms_[d.uniforms] == UINT32_MAX &&
+            !push_uniforms(newest.uniforms[d.uniforms], &replay_uniforms_[d.uniforms])) {
+            flush();
+            start_frame();
+            push_uniforms(newest.uniforms[d.uniforms], &replay_uniforms_[d.uniforms]);
+        }
+        VkDescriptorSet& textures = replay_sets_[step.bindings];
+        if (textures == VK_NULL_HANDLE) textures = texture_set(replay_bindings_[step.bindings]);
+        if (textures == VK_NULL_HANDLE) continue;
+        const uint32_t offsets[2] = {
+            replay_uniforms_[d.uniforms],
+            moving && step.motion >= 0 ? static_cast<uint32_t>(motion_offset + step.motion * motion_bytes_) : 0u};
+        record_draw(d.pipeline, textures, offsets, d.vertex_buffer, d.vertex_offset, step.vertex_count, d.scissor);
     }
-    emit();
-    replaying_ = false;  // the display copy that ends every recording has submitted the replay
-    shown_alpha_ = plan_.interpolated > 0 ? alpha : 1.0f;
+    // The display copy that ends every recording has submitted the replay.
+    replaying_ = false;
+    target_ = &efb_;
+    shown_alpha_ = moving ? alpha : 1.0f;
     ++stats_.interpolated_frames;
-    stats_.interpolated_draws += plan_.interpolated;
+    if (moving) stats_.interpolated_draws += plan_.interpolated;
     return Interpolated::Rendered;
+}
+
+bool VkRenderer::replay_finished() const {
+    const Frame& f = frames_[replay_slot_];
+    // A slot submitted again since was waited for before it was reused.
+    if (f.serial != replay_serial_ || !f.pending) return true;
+    return vkGetFenceStatus(device_, f.fence) == VK_SUCCESS;
 }
 
 void VkRenderer::invalidate_textures() {
@@ -1756,8 +1994,29 @@ bool VkRenderer::read_efb(std::vector<uint8_t>& rgba, std::string* error) {
         if (error) *error = "the renderer is not initialized";
         return false;
     }
-    return read_image(efb_color_.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, efb_width(), efb_height(), rgba,
-                      error);
+    if (samples_ == VK_SAMPLE_COUNT_1_BIT) {
+        return read_image(efb_.color.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, efb_width(), efb_height(), rgba,
+                          error);
+    }
+    // A multisampled EFB is read resolved, through a plain (unfiltered) copy.
+    Image resolved;
+    bool ok = create_image(efb_width(), efb_height(), 1, kColorFormat,
+                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                           VK_IMAGE_ASPECT_COLOR_BIT, resolved, error) &&
+              create_framebuffer(resolved, error);
+    if (ok) {
+        CopyParams params{};
+        params.rect[2] = static_cast<int32_t>(efb_width()), params.rect[3] = static_cast<int32_t>(efb_height());
+        params.filter0[3] = 64;
+        params.filter1[3] = params.rect[3];
+        params.scale[0] = static_cast<int32_t>(scale_);
+        end_render_pass();
+        run_copy(resolved, efb_width(), efb_height(), params, VK_IMAGE_LAYOUT_UNDEFINED,
+                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        ok = read_image(resolved.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, efb_width(), efb_height(), rgba, error);
+    }
+    destroy(resolved);
+    return ok;
 }
 
 bool VkRenderer::present(float aspect, std::string* error, bool* skipped) {

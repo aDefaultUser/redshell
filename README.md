@@ -39,7 +39,8 @@ the title screen and the main menu correctly, both offscreen and in a paced
 1280x720 window. Stage 4 so far adds character and vehicle select, races with
 depth of field, bloom and fog, and a software AX mixer that plays the game's
 music and sound effects at 32 kHz. `redshell_play` renders at 3x the native
-resolution in 60 Hz widescreen mode and presents as many frames as the GPU allows by
+resolution in 60 Hz widescreen mode with 2x MSAA, 16x anisotropic filtering and a
+sharp (unblurred) display copy, and presents as many frames as the GPU allows by
 interpolating 3D motion between the game's frames. The window title shows the presented
 frame rate, the game's own rate and speed, and the scale, for example
 `RedShell | MarioKartWii | 240.0 FPS (60.0 Hz, 100%) | 3x`.
@@ -119,6 +120,21 @@ Both `redshell_play` and `redshell_boot` accept:
 
 * `--scale 1-4` sets the internal resolution as a multiple of the 640x528 EFB
   (default 3, so 1920x1584).
+* `--msaa 1|2|4` sets the EFB's samples per pixel (default 2 here, 1 in
+  `redshell_boot`). EFB copies, the
+  displayed frame and interpolated frames are all resolved from the multisampled EFB.
+  A device without that sample count gets the nearest lower one. 4 smooths edges
+  further but costs almost half the frame rate at 3x, and at 4x MKW's pixel format
+  switches (every one rewrites the whole EFB) can hold up a loading frame long enough
+  to drop audio.
+* `--af 1-16` sets anisotropic filtering of mipmapped textures (default 16 here, 1 in
+  `redshell_boot`; clamped to the device's limit, and 1 turns it off).
+* `--copy-filter` keeps the display copy's vertical filter above 1x. MKW programs the
+  deflicker blur meant for interlaced TVs (taps 7 7 12 12 12 7 7), which only softens
+  a scaled picture, so by default its taps are folded into the center line. The
+  filter's overall brightness and the copy's gamma are kept, and 1x stays exact.
+  `redshell_boot` is the other way round: it keeps the filter unless given
+  `--no-copy-filter`.
 * `--fps uncapped|native|N` sets the presented frame rate. `uncapped` (the default)
   presents as fast as the GPU allows, `N` presents N frames per second on an even
   schedule (also below the game's own rate), and `native` shows only the game's own
@@ -140,7 +156,10 @@ Both `redshell_play` and `redshell_boot` accept:
 
 `redshell_boot` also takes `--frames N`, `--render`, `--watchdog SECONDS`,
 `--trace` and `--dump-wav PATH.wav`, which writes the mixed audio as a 32 kHz
-stereo WAV file. Its summary reports voices running, started and ended, and peak and RMS levels.
+stereo WAV file. Its frames match the console's by default (`--msaa 1`, `--af 1`
+and the copy filter kept); `--af 1-16`, `--msaa 1|2|4` and `--no-copy-filter` turn
+on `redshell_play`'s enhancements. Its
+summary reports voices running, started and ended, and peak and RMS levels.
 It renders at 1x in PAL 50 Hz 4:3 mode unless given `--scale 1-4`, `--60hz` or
 `--widescreen`, and `--interpolated-shot FRAME:PATH.png` saves an interpolated
 frame halfway between the last two game frames shown at FRAME.
@@ -204,8 +223,16 @@ keys/                your Wii common key goes here (gitignored)
 * **Frame interpolation.** Each game frame's draws are recorded. Between two game
   frames, draws are paired by their state and geometry, their model-view matrices
   are blended (rotation by slerp, scale and translation linearly) and the vertex
-  shader moves the newer frame's vertices to the blended pose. Orthographic draws stay
-  as recorded, and camera cuts or teleports snap to the newest frame.
+  shader moves the newer frame's vertices to the blended pose. Repeated objects that
+  share a model (a row of item boxes) pair with the copy nearest to where they were,
+  after the camera's own motion, so a box culled or drawn in another order does not
+  blend into its neighbor; when a group stays the same size and no copy stands where
+  another was, runs that move alike in draw order (the wheels of each kart) pair in
+  that order. Groups of more than 64 copies pair in draw order only. Orthographic draws stay as recorded, and camera cuts or
+  teleports snap to the newest frame. Replays draw into an EFB of their own, so they
+  can be presented between the guest's GX commands while it emulates the next frame,
+  within the time the emulation leaves of each retrace (not with `--vsync`, whose
+  presents wait for the display).
 * **Audio.** The game's own AX library builds its voice list every 3 ms. The
   runtime plays the DSP's part: it decodes ADPCM, PCM16 and PCM8 voices, resamples
   them, applies envelopes, filters and the aux effect buses, and sends 96 stereo
@@ -228,10 +255,13 @@ keys/                your Wii common key goes here (gitignored)
   as the game asks for them.
 * **Interpolation moves positions only.** Lighting, texture coordinate matrices and
   effects built from EFB copies come from the newest frame. Draws using more than 10
-  position matrices are drawn as recorded, and a game frame that starts before the
-  next display refresh is not interpolated.
-* **Race scenes are GPU-bound.** A race issues about 12,000 small draws per frame,
-  which limits the interpolated rate to roughly 60 to 150 FPS at 3x on an RX 9070 XT.
+  position matrices are drawn as recorded.
+* **Race starts are CPU-bound.** A race issues about 13,000 small draws per frame, and
+  emulating and drawing one takes 13 to 27 ms of the 20 ms a 50 Hz frame has, so the
+  countdown and the first seconds interpolate little. Over a Luigi Circuit race start on
+  an RX 9070 XT, `redshell_play` presents about 205 FPS at 3x and 125 FPS at 4x with the
+  default settings (up from 76 and 57 before presenting during emulation and cheaper
+  EFB rewrites), at full game speed and without dropped audio.
 * **Linux only.** The memory model relies on `mmap` and `memfd_create`.
 
 ## Legal and clean-room notice

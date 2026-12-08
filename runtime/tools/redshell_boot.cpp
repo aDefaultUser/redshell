@@ -3,11 +3,13 @@
 // what happened. With --render the GX command stream is executed by the Vulkan
 // renderer offscreen, and --screenshot saves the displayed frame at a retrace.
 // --interpolated-shot saves the frame halfway between the last two the game rendered,
-// as redshell_play's frame interpolation shows it.
+// as redshell_play's frame interpolation shows it. --af, --msaa and --no-copy-filter
+// turn on redshell_play's picture enhancements (off here, so frames match the console).
 //
 //   redshell_boot --extracted build/extracted --generated build/generated
 //                 [--mod-dir DIR] [--nand-dir build/nand] [--frames N] [--trace]
-//                 [--render] [--scale 1-4] [--60hz] [--widescreen]
+//                 [--render] [--scale 1-4] [--af 1-16] [--msaa 1|2|4] [--no-copy-filter]
+//                 [--60hz] [--widescreen]
 //                 [--screenshot FRAME:PATH.png]... [--interpolated-shot FRAME:PATH.png]...
 //                 [--press FIRST-LAST:BUTTON]... [--controller gc|wiimote|both] [--dump-wav PATH.wav]
 
@@ -39,6 +41,7 @@ struct Arguments {
     unsigned watchdog = 30;
     bool render = false;
     uint32_t scale = 1;
+    gx::RenderOptions enhancements;
     std::vector<tools::Screenshot> screenshots;
     std::vector<tools::Screenshot> interpolated_shots;  // at alpha 0.5
     std::vector<ScriptedPress> presses;
@@ -49,6 +52,7 @@ struct Arguments {
     std::fprintf(stderr,
                  "%s\nusage: redshell_boot --extracted DIR --generated DIR [--mod-dir DIR] [--nand-dir DIR]\n"
                  "                     [--frames N] [--watchdog SECONDS] [--trace] [--render] [--scale 1-4]\n"
+                 "                     [--af 1-16] [--msaa 1|2|4] [--no-copy-filter]\n"
                  "                     [--60hz] [--widescreen] [--screenshot FRAME:PATH.png]...\n"
                  "                     [--interpolated-shot FRAME:PATH.png]... [--press FIRST-LAST:BUTTON[+BUTTON]]...\n"
                  "                     [--controller gc|wiimote|both] [--dump-wav PATH.wav]\n",
@@ -96,6 +100,16 @@ Arguments parse(int argc, char** argv) {
         } else if (flag == "--scale") {
             args.scale = parse_count(flag, value(), 1);
             if (args.scale > 4) usage("--scale must be 1 to 4");
+        } else if (flag == "--af") {
+            args.enhancements.anisotropy = parse_count(flag, value(), 1);
+            if (args.enhancements.anisotropy > 16) usage("--af must be 1 to 16");
+        } else if (flag == "--msaa") {
+            args.enhancements.msaa = parse_count(flag, value(), 1);
+            if (args.enhancements.msaa != 1 && args.enhancements.msaa != 2 && args.enhancements.msaa != 4) {
+                usage("--msaa must be 1, 2 or 4");
+            }
+        } else if (flag == "--no-copy-filter") {
+            args.enhancements.copy_filter = false;
         } else if (flag == "--60hz") {
             args.options.pal60 = true;
         } else if (flag == "--widescreen") {
@@ -143,15 +157,16 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "error: Vulkan: %s\n", error.c_str());
             return 2;
         }
-        renderer = std::make_unique<gx::VkRenderer>(host, session.memory(), args.scale);
+        renderer = std::make_unique<gx::VkRenderer>(host, session.memory(), args.scale, args.enhancements);
         if (!renderer->init(&error)) {
             std::fprintf(stderr, "error: GX renderer: %s\n", error.c_str());
             return 2;
         }
         renderer->set_interpolation(!args.interpolated_shots.empty());
         session.attach_gpu(renderer.get());
-        std::printf("[boot] rendering offscreen with Vulkan on %s at %ux (%ux%u EFB)\n", host.device_name().c_str(),
-                    renderer->scale(), renderer->efb_width(), renderer->efb_height());
+        std::printf("[boot] rendering offscreen with Vulkan on %s at %ux (%ux%u EFB), %ux MSAA, %ux AF\n",
+                    host.device_name().c_str(), renderer->scale(), renderer->efb_width(), renderer->efb_height(),
+                    renderer->msaa(), renderer->anisotropy());
     }
 
     System& system = session.system();

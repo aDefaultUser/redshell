@@ -120,6 +120,24 @@ size_t PipelineStateHash::operator()(const PipelineState& s) const {
     return hash;
 }
 
+namespace {
+
+// Whether the alpha compare passes whatever the alpha: both comparisons constant
+// (never or always) and their combination true.
+bool alpha_compare_always_passes(uint32_t compare) {
+    const uint32_t func0 = bits(compare, 16, 3), func1 = bits(compare, 19, 3);
+    auto constant = [](uint32_t func) { return func == 0 || func == 7; };
+    const bool pass0 = func0 == 7, pass1 = func1 == 7;
+    switch (bits(compare, 22, 2)) {
+        case 0: return pass0 && pass1;
+        case 1: return pass0 || pass1;
+        case 2: return constant(func0) && constant(func1) && pass0 != pass1;
+        default: return constant(func0) && constant(func1) && pass0 == pass1;
+    }
+}
+
+}  // namespace
+
 PipelineState pipeline_state(const Registers& r, bool lines_or_points, bool* skip) {
     PipelineState state;
     *skip = false;
@@ -142,6 +160,7 @@ PipelineState pipeline_state(const Registers& r, bool lines_or_points, bool* ski
     }
     state.constant_alpha = static_cast<uint8_t>(bits(r.bp[bp::kConstantAlpha], 8, 1));
     state.ztex = bits(r.bp[bp::kZTexMode], 2, 2) != 0;
+    state.alpha_test = !alpha_compare_always_passes(r.bp[bp::kAlphaCompare]);
 
     state.depth_test = static_cast<uint8_t>(bits(zmode, 0, 1));
     state.depth_write = static_cast<uint8_t>(state.depth_test && bits(zmode, 4, 1));

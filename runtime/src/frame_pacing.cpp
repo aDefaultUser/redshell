@@ -26,9 +26,9 @@ PresentRate resolve_present_rate(PresentRate rate, bool no_interpolate, bool unl
     return rate;
 }
 
-void FrameTimeline::add_frame(double time, double max_gap) {
+void FrameTimeline::add_frame(double time, double span, double max_gap) {
     const double gap = newest_ ? time - *newest_ : 0.0;
-    span_ = gap > 0 && gap <= max_gap ? gap : 0.0;
+    span_ = newest_ && gap <= max_gap ? std::max(span, 0.0) : 0.0;
     newest_ = time;
 }
 

@@ -38,8 +38,9 @@ void main() {
 // scale, add/subtract, clamping and the comparison modes, with indirect texturing in
 // front of every stage and the z texture, alpha test and fog behind the last one.
 // Every value is in 0..255 units like the hardware. Variants: DUAL_SOURCE (the blend
-// factors read the TEV alpha from a second output, so the stored alpha can differ)
-// and ZTEX (z textures rewrite the depth).
+// factors read the TEV alpha from a second output, so the stored alpha can differ),
+// ZTEX (z textures rewrite the depth) and ALPHA_TEST (fragments failing the alpha
+// compare are discarded).
 const char* fragment_shader_source() {
     return R"(#version 450
 layout(location = 0) in vec4 v_color0;
@@ -339,6 +340,7 @@ void main() {
 
     ivec4 result = clamp(ivec4(regs[color_dest].rgb, regs[alpha_dest].a), 0, 255);
 
+#ifdef ALPHA_TEST
     int ac = u.config.y;
     bool pass0 = alpha_compare(result.a, (ac >> 16) & 7, ac & 255);
     bool pass1 = alpha_compare(result.a, (ac >> 19) & 7, (ac >> 8) & 255);
@@ -350,6 +352,7 @@ void main() {
         default: pass = pass0 == pass1; break;
     }
     if (!pass) discard;
+#endif
 
     // Depth in 24-bit units; a z texture (the last texel, unswapped) adds to or replaces it.
     float depth = gl_FragCoord.z;
@@ -413,27 +416,75 @@ void main() {
 // display copies), the display gamma, and encodes depth as (high, middle, low) bytes.
 // Modes 3 and 4 instead reinterpret the EFB's 24 bits per pixel after a pixel format
 // change, RGB8 -> RGBA6 and RGBA6 -> RGB8, pixel for pixel.
+// Clears through a color write mask: the clear color is the copy push constants' filter0.
+const char* fill_fragment_shader_source() {
+    return R"(#version 450
+layout(push_constant) uniform Fill {
+    layout(offset = 32) ivec4 color;
+} pc;
+layout(location = 0) out vec4 o_color;
+
+void main() { o_color = vec4(pc.color) / 255.0; }
+)";
+}
+
 const char* copy_fragment_shader_source() {
     return R"(#version 450
+#ifdef MSAA
+layout(set = 0, binding = 0) uniform sampler2DMS efb_color;
+layout(set = 0, binding = 1) uniform sampler2DMS efb_depth;
+#else
 layout(set = 0, binding = 0) uniform sampler2D efb_color;
 layout(set = 0, binding = 1) uniform sampler2D efb_depth;
+#endif
 layout(push_constant) uniform Copy {
     ivec4 rect;     // source x, y, width, height
-    ivec4 mode;     // x: 0 color, 1 depth, 2 color without alpha, 3/4 reinterpret, 5 masked clear;
-                    // y: half (5: 1 clears color, 2 alpha); z: gamma; w: clamp
-    ivec4 filter0;  // vertical filter coefficients 0-3 (sum 64); 5: the clear color
+    ivec4 mode;     // x: 0 color, 1 depth, 2 color without alpha, 3/4 reinterpret;
+                    // y: half; z: gamma; w: clamp
+    ivec4 filter0;  // vertical filter coefficients 0-3 (sum 64)
     ivec4 filter1;  // coefficients 4-6, w: output lines
     ivec4 scale;    // x: target pixels per GX pixel (the internal resolution scale)
 } pc;
 layout(location = 0) out vec4 o_color;
 
+// An EFB texel. A multisampled EFB is resolved as it is read: the mean color and the
+// first sample's depth, or (rewriting it in place) the sample being shaded.
+vec4 efb_texel(ivec2 at) {
+#if defined(PER_SAMPLE)
+    return texelFetch(efb_color, at, gl_SampleID);
+#elif defined(MSAA)
+    vec4 sum = vec4(0.0);
+    int samples = textureSamples(efb_color);
+    for (int i = 0; i < samples; ++i) sum += texelFetch(efb_color, at, i);
+    return sum / float(samples);
+#else
+    return texelFetch(efb_color, at, 0);
+#endif
+}
+
+float efb_depth_at(ivec2 at) {
+#if defined(PER_SAMPLE)
+    return texelFetch(efb_depth, at, gl_SampleID).r;
+#else
+    return texelFetch(efb_depth, at, 0).r;
+#endif
+}
+
+ivec2 efb_size() {
+#ifdef MSAA
+    return textureSize(efb_color);
+#else
+    return textureSize(efb_color, 0);
+#endif
+}
+
 vec4 load(int x, int y) {
     // Lines outside the source clamp to its edges when the clamp bits ask for it.
     if ((pc.mode.w & 1) != 0) y = max(y, pc.rect.y);
     if ((pc.mode.w & 2) != 0) y = min(y, pc.rect.y + pc.rect.w - 1);
-    ivec2 at = clamp(ivec2(x, y), ivec2(0), textureSize(efb_color, 0) - 1);
-    if (pc.mode.x == 1) return vec4(texelFetch(efb_depth, at, 0).r);
-    vec4 c = texelFetch(efb_color, at, 0);
+    ivec2 at = clamp(ivec2(x, y), ivec2(0), efb_size() - 1);
+    if (pc.mode.x == 1) return vec4(efb_depth_at(at));
+    vec4 c = efb_texel(at);
     if (pc.mode.x == 2) c.a = 1.0;
     return c;
 }
@@ -441,7 +492,7 @@ vec4 load(int x, int y) {
 uint expand6(uint v) { return (v << 2) | (v >> 4); }
 
 vec4 reinterpret(ivec2 at) {
-    uvec4 v = uvec4(round(texelFetch(efb_color, at, 0) * 255.0));
+    uvec4 v = uvec4(round(efb_texel(at) * 255.0));
     if (pc.mode.x == 3) {  // RGB8 bits read as RGBA6
         uint bits = v.r << 16 | v.g << 8 | v.b;
         uvec4 c6 = uvec4(bits >> 18, bits >> 12, bits >> 6, bits) & 63u;
@@ -454,11 +505,6 @@ vec4 reinterpret(ivec2 at) {
 
 void main() {
     ivec2 o = ivec2(gl_FragCoord.xy);
-    if (pc.mode.x == 5) {
-        vec4 c = texelFetch(efb_color, o, 0), fill = vec4(pc.filter0) / 255.0;
-        o_color = pc.mode.y == 1 ? vec4(fill.rgb, c.a) : vec4(c.rgb, fill.a);
-        return;
-    }
     if (pc.mode.x >= 3) {
         o_color = reinterpret(o);
         return;
@@ -475,9 +521,14 @@ void main() {
         } else {
             float above = float(pc.filter0.x + pc.filter0.y), here = float(pc.filter0.z + pc.filter0.w + pc.filter1.x);
             float below = float(pc.filter1.y + pc.filter1.z);
-            // The taps are GX lines apart, so the filter keeps its reach at any scale.
+            // The taps are GX lines apart, so the filter keeps its reach at any scale. Taps
+            // with no weight (the blur bypassed) are not loaded: with MSAA each load reads
+            // every sample.
             int line = pc.scale.x;
-            c = (load(x, y - line) * above + load(x, y) * here + load(x, y + line) * below) / 64.0;
+            c = load(x, y) * here;
+            if (above != 0.0) c = load(x, y - line) * above + c;
+            if (below != 0.0) c += load(x, y + line) * below;
+            c /= 64.0;
         }
     }
     if (pc.mode.x == 1) {

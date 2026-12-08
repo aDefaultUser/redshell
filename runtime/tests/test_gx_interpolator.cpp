@@ -4,6 +4,7 @@
 
 #include <bit>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 #include "gx/fifo.h"
@@ -89,6 +90,15 @@ void expect_moved_to(const MotionPlan& plan, size_t draw, const DrawMotion& curr
         const auto want = transform(expected, p.data(), slot);
         for (int i = 0; i < 4; ++i) EXPECT_NEAR(moved[i], want[i], 1e-3f * std::fabs(want[3])) << "slot " << slot << " " << i;
     }
+}
+
+// A camera (the track, a key of its own) at `camera_x` and identical boxes in a row at
+// `boxes` along x, all moving with the camera.
+std::vector<DrawMotion> boxes_scene(float camera_x, std::initializer_list<float> boxes) {
+    std::vector<DrawMotion> draws{perspective_draw(0, camera_x, 0, -20)};
+    draws.back().key = 1;
+    for (float x : boxes) draws.push_back(perspective_draw(0, camera_x + x, 0, -20));
+    return draws;
 }
 
 }  // namespace
@@ -191,6 +201,7 @@ TEST(GxInterpolator, TeleportsAndCutsSnapToTheNewestFrame) {
     for (int i = 0; i < 4; ++i) {
         prev.push_back(perspective_draw(0, 0, 0, -10));
         curr.push_back(perspective_draw(0, i < 3 ? 300.0f : 0.5f, 0, -10));
+        prev.back().key = curr.back().key = 100 + i;  // four different objects
     }
     plan_motion(prev, curr, match_draws(prev, curr), 0.5f, plan);
     EXPECT_TRUE(plan.cut);
@@ -365,4 +376,124 @@ TEST(GxInterpolator, ProjectionShiftsAndDepthChangesAreCuts) {
     EXPECT_FALSE(planned(3, -0.5f));
     EXPECT_FALSE(planned(4, prev.projection[4] * 2));  // depth range
     EXPECT_FALSE(planned(5, prev.projection[5] * 0.5f));
+}
+
+// Identical objects drawn several times (item boxes: one model, one key) pair with the
+// copy nearest to where they were, after the camera's own motion, never by draw order.
+TEST(GxInterpolator, RepeatedObjectsPairByPositionNotByDrawOrder) {
+    // The track (a key of its own) gives the camera motion; boxes stand 6 units apart.
+    const auto scene = boxes_scene;
+    const std::vector<DrawMotion> prev = scene(0, {-6, 0, 6});
+
+    // Drawn in another order.
+    EXPECT_EQ(match_draws(prev, scene(0, {6, -6, 0})), (std::vector<int32_t>{0, 3, 1, 2}));
+    // The camera moves 4 units: the box first in line was culled, and the next one must
+    // not take its place although it is now nearer where that one was drawn.
+    EXPECT_EQ(match_draws(prev, scene(4, {0, 6})), (std::vector<int32_t>{0, 2, 3}));
+    // A box coming into view has no counterpart.
+    EXPECT_EQ(match_draws(scene(0, {0, 6}), scene(0, {-6, 0, 6})), (std::vector<int32_t>{0, -1, 1, 2}));
+
+    // Parts that move together (the wheels of a kart, close to each other) keep their order.
+    std::vector<DrawMotion> wheels_prev, wheels_curr;
+    for (const float x : {-1.0f, 1.0f, -1.0f, 1.0f}) {
+        wheels_prev.push_back(perspective_draw(0, x, 0, -20));
+        wheels_curr.push_back(perspective_draw(30, x + 1.5f, 0, -20));
+    }
+    EXPECT_EQ(match_draws(wheels_prev, wheels_curr), (std::vector<int32_t>{0, 1, 2, 3}));
+}
+
+// A row of boxes as often in both frames, the first culled and a new one entering at the
+// end: every box moving by the spacing is the same row in draw order, but the boxes stand
+// where they were, so the new one is unpaired and none blends into its neighbor.
+TEST(GxInterpolator, ShiftedRowsOfStillObjectsPairInPlace) {
+    const std::vector<DrawMotion> prev = boxes_scene(0, {-6, 0, 6});
+    EXPECT_EQ(match_draws(prev, boxes_scene(0, {0, 6, 12})), (std::vector<int32_t>{0, 2, 3, -1}));
+    EXPECT_EQ(match_draws(prev, boxes_scene(4, {0, 6, 12})), (std::vector<int32_t>{0, 2, 3, -1}));  // camera moved
+}
+
+// Several karts of one model: their wheels share a key, and each kart moves at its own
+// speed, some further in a frame than half the spacing of their wheels (where a wheel ends
+// up nearer another's old place than its own).
+TEST(GxInterpolator, WheelsOfKartsAtDifferentSpeedsAllPair) {
+    // Wheels 3 apart along the kart's way (x) and 2 across (z); kart speeds per frame.
+    const float speeds[] = {1.5f, 2.5f, 0.4f};
+    std::vector<DrawMotion> prev{perspective_draw(0, 0, 0, -30)}, curr{prev[0]};
+    prev[0].key = curr[0].key = 1;  // the track: the camera stands still
+    for (size_t kart = 0; kart < std::size(speeds); ++kart) {
+        const float x = -12.0f + 10.0f * kart;
+        for (const float wx : {1.5f, -1.5f}) {
+            for (const float wz : {-1.0f, 1.0f}) {
+                prev.push_back(perspective_draw(0, x + wx, 0, -30 + wz));
+                curr.push_back(perspective_draw(30, x + wx + speeds[kart], 0, -30 + wz));  // turning
+            }
+        }
+    }
+    std::vector<int32_t> in_order(curr.size());
+    for (size_t i = 0; i < in_order.size(); ++i) in_order[i] = static_cast<int32_t>(i);
+    const std::vector<int32_t> matches = match_draws(prev, curr);
+    EXPECT_EQ(matches, in_order);
+
+    MotionPlan plan;
+    plan_motion(prev, curr, matches, 0.5f, plan);
+    EXPECT_EQ(plan.interpolated, curr.size());
+    for (size_t i = 1; i < curr.size(); ++i) {
+        DrawMotion halfway = curr[i];
+        interpolate_matrix(prev[i].matrices[0], curr[i].matrices[0], 0.5f, halfway.matrices[0]);
+        expect_moved_to(plan, i, curr[i], halfway);
+    }
+}
+
+// NaN and infinite matrix entries (a std::max would drop a NaN) pair with nothing that
+// moves, give no camera motion and never make a correction.
+TEST(GxInterpolator, NonFiniteMatricesNeitherPairNorMove) {
+    const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
+    std::vector<DrawMotion> prev = boxes_scene(0, {-6, 0, 6}), curr = boxes_scene(0, {-6, 0, 6});
+    prev[0].matrices[0][1] = nan;  // the camera
+    curr[2].matrices[0][3] = nan;
+    curr[3].matrices[0][0] = inf;
+    const std::vector<int32_t> matches = match_draws(prev, curr);
+    EXPECT_EQ(matches, (std::vector<int32_t>{0, 1, -1, -1}));
+
+    MotionPlan plan;
+    plan_motion(prev, curr, matches, 0.5f, plan);
+    EXPECT_EQ(plan.first[0], -1);  // its older matrix is not finite
+    EXPECT_GE(plan.first[1], 0);
+    EXPECT_EQ(plan.first[2], -1);
+    EXPECT_EQ(plan.first[3], -1);
+    for (const Mat4& correction : plan.corrections) {
+        for (const float v : correction) EXPECT_TRUE(std::isfinite(v));
+    }
+}
+
+// A plan prepared once and evaluated at several alphas, in any order, gives exactly
+// the corrections of a plan made for each alpha on its own.
+TEST(GxInterpolator, PreparedPlansEvaluateLikeSingleShotPlans) {
+    std::vector<DrawMotion> prev, curr;
+    for (int i = 0; i < 4; ++i) {
+        prev.push_back(perspective_draw(10.0f * i, i, 0, -10));
+        curr.push_back(perspective_draw(10.0f * i + 25, i + 0.5f, 0.25f * i, -11));
+        prev.back().key = curr.back().key = 200 + i;
+    }
+    scale_axes(curr[2], 1.5f, 1.0f, 0.75f);
+    const std::vector<int32_t> matches = match_draws(prev, curr);
+    MotionPlan prepared;
+    prepare_motion(prev, curr, matches, prepared);
+    ASSERT_GT(prepared.interpolated, 0u);
+    for (const float alpha : {0.9f, 0.25f, 0.0f, 0.5f, 0.75f}) {
+        evaluate_motion(prepared, alpha);
+        for (size_t i = 0; i < curr.size(); ++i) {
+            DrawMotion pose = curr[i];
+            interpolate_matrix(prev[i].matrices[0], curr[i].matrices[0], alpha, pose.matrices[0]);
+            expect_moved_to(prepared, i, curr[i], pose);
+        }
+        MotionPlan single;
+        plan_motion(prev, curr, matches, alpha, single);
+        EXPECT_EQ(prepared.first, single.first);
+        ASSERT_EQ(prepared.corrections.size(), single.corrections.size());
+        for (size_t k = 0; k < single.corrections.size(); ++k) {
+            for (int e = 0; e < 16; ++e) {
+                EXPECT_EQ(prepared.corrections[k][e], single.corrections[k][e]) << "alpha " << alpha;
+            }
+        }
+    }
 }

@@ -3,6 +3,8 @@
 // headlessly and the EFB is read back. Skipped without a usable Vulkan driver.
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <memory>
@@ -108,6 +110,19 @@ void texture_stage(Stream& s, uint32_t address, uint32_t width, uint32_t height)
     s.bp(bp::kTexImage3, address >> 5);
 }
 
+// A full-width band from y0 down to y1 (1 is the top, -1 the bottom).
+void band(Stream& s, float y0, float y1, uint32_t rgba) {
+    s.cp(cp::kVcdLo, 1u << 9 | 1u << 13);
+    s.cp(cp::kVatA, 1u | 4u << 1 | 1u << 13 | 5u << 14);
+    s.u8(0x80);
+    s.u16(4);
+    const float corners[4][2] = {{-1, y0}, {1, y0}, {1, y1}, {-1, y1}};
+    for (const auto& c : corners) {
+        for (float v : {c[0], c[1], 0.0f}) s.u32(std::bit_cast<uint32_t>(v));
+        s.u32(rgba);
+    }
+}
+
 // Fills a 4x4 RGBA8 texture tile with one texel: AR pairs, then GB pairs.
 void solid_rgba8_tile(Memory& mem, uint32_t address, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     for (uint32_t i = 0; i < 16; ++i) {
@@ -178,10 +193,10 @@ protected:
         rebuild(1);
     }
     // A fresh renderer at internal resolution `scale`.
-    void rebuild(uint32_t scale) {
+    void rebuild(uint32_t scale, const RenderOptions& options = {}) {
         processor.reset();
         if (renderer) renderer->flush();
-        renderer = std::make_unique<VkRenderer>(host, mem, scale);
+        renderer = std::make_unique<VkRenderer>(host, mem, scale, options);
         std::string error;
         ASSERT_TRUE(renderer->init(&error)) << error;
         processor = std::make_unique<CommandProcessor>(mem, renderer.get());
@@ -678,7 +693,9 @@ TEST_F(GxGpu, DrawsTooBigToRecordAreDrawnButNeverRecorded) {
     EXPECT_EQ(renderer->render_interpolated(0.5f), VkRenderer::Interpolated::None);
 }
 
-TEST_F(GxGpu, ReplaysWaitWhileTheNextFrameIsBeingDrawn) {
+// Replays draw into an EFB of their own: one in the middle of the next frame shows the
+// interpolated pose and leaves what that frame has drawn so far alone.
+TEST_F(GxGpu, ReplaysLeaveTheFrameBeingDrawnAlone) {
     renderer->set_interpolation(true);
     for (const float x : {0.0f, -2.0f, 2.0f}) {
         Stream s;
@@ -687,15 +704,192 @@ TEST_F(GxGpu, ReplaysWaitWhileTheNextFrameIsBeingDrawn) {
         display_copy(s);
         run(s);
     }
-    // The next frame starts with a draw too big to record: nothing in the recording shows
-    // it, but a replay now would clear what it drew.
     Stream s;
     setup(s);
-    zigzag(s, 65535, 0x00FF00FF);
+    quad(s, -1.0f, -0.5f, 0x00FF00FF);  // the next frame: GX columns 0-159
     run(s);
-    EXPECT_EQ(pixel(10, 10), 0x00FF00FFu);
-    EXPECT_EQ(renderer->render_interpolated(0.5f), VkRenderer::Interpolated::None);
-    EXPECT_EQ(pixel(10, 10), 0x00FF00FFu);
+    ASSERT_EQ(renderer->render_interpolated(0.5f), VkRenderer::Interpolated::Rendered);
+    EXPECT_EQ(display_pixel(320, 264), 0xFF0000FFu);  // the quad, halfway
+    EXPECT_EQ(display_pixel(40, 264), 0x000000FFu);   // not the next frame
+    EXPECT_EQ(pixel(40, 264), 0x00FF00FFu);           // which is still in the EFB
+    EXPECT_EQ(pixel(320, 264), 0x00000000u);  // cleared by the last display copy
+
+    Stream rest;
+    setup(rest);
+    perspective_quad(rest, 4.0f, 0xFF0000FF);
+    display_copy(rest);
+    run(rest);
+    EXPECT_EQ(display_pixel(40, 264), 0x00FF00FFu);
+    EXPECT_EQ(display_pixel(448, 264), 0xFF0000FFu);  // the next frame's quad, centered at 448
+    EXPECT_EQ(display_pixel(320, 264), 0x000000FFu);
+}
+
+TEST_F(GxGpu, AnisotropicFilteringIsClampedToTheDevice) {
+    EXPECT_EQ(renderer->anisotropy(), 1u);  // off unless asked for
+    VkPhysicalDeviceProperties properties;
+    vkGetPhysicalDeviceProperties(host.physical_device(), &properties);
+    const uint32_t limit =
+        host.sampler_anisotropy() ? static_cast<uint32_t>(properties.limits.maxSamplerAnisotropy) : 1u;
+    for (const uint32_t requested : {0u, 4u, 64u}) {
+        rebuild(1, {.anisotropy = requested});
+        EXPECT_EQ(renderer->anisotropy(), std::clamp(requested, 1u, limit));
+    }
+
+    // A trilinear 8x8 texture with its 4x4 mip (both solid) samples the same with it.
+    for (uint32_t tile = 0; tile < 5; ++tile) solid_rgba8_tile(mem, 0x00100000 + 64 * tile, 0x20, 0x40, 0x80, 0xFF);
+    Stream s;
+    setup(s);
+    texture_stage(s, 0x00100000, 8, 8);
+    s.bp(bp::kTexMode0, 6u << 5 | 1u << 4);  // linear, mipmaps blended
+    s.bp(bp::kTexMode1, 16u << 8);           // LOD 0 to 1
+    s.bp(0xC0, 0x8FFF8);
+    s.bp(0xC1, 0x8FFC0);
+    quad(s, -1.0f, 1.0f, 0xFFFFFFFF);
+    run(s);
+    EXPECT_EQ(pixel(100, 100), 0x204080FFu);
+    EXPECT_EQ(pixel(500, 400), 0x204080FFu);
+}
+
+// The copy filter MKW programs for interlaced TVs (7 taps, 7 7 12 12 12 7 7) blurs a
+// horizontal edge at 1x, and above 1x too unless the renderer drops that blur.
+TEST_F(GxGpu, ScaledDisplayCopiesDropTheDeflickerBlurUnlessKept) {
+    struct Case {
+        uint32_t scale;
+        bool copy_filter;
+        uint32_t last_white, first_black;  // the display lines at the edge
+    };
+    // Line 263 (GX) mixes 50/64 white with 14/64 black: 199.
+    for (const Case c : {Case{1, false, 199, 56}, Case{2, true, 199, 56}, Case{2, false, 255, 0}}) {
+        rebuild(c.scale, {.copy_filter = c.copy_filter});
+        Stream s;
+        setup(s);
+        band(s, 1.0f, 0.0f, 0xFFFFFFFF);  // GX lines 0-263 white, the rest black
+        s.bp(bp::kCopyFilter0, 7u | 7u << 6 | 12u << 12 | 12u << 18);
+        s.bp(bp::kCopyFilter1, 12u | 7u << 6 | 7u << 12);
+        display_copy(s);
+        run(s);
+        const uint32_t k = c.scale;
+        EXPECT_EQ(display_pixel(100, 100 * k) >> 24, 255u) << "scale " << k << " filter " << c.copy_filter;
+        EXPECT_EQ(display_pixel(100, 264 * k - 1) >> 24, c.last_white) << "scale " << k;
+        EXPECT_EQ(display_pixel(100, 264 * k) >> 24, c.first_black) << "scale " << k;
+    }
+
+    // A filter that darkens (taps summing to 40 of 64) keeps doing so without its blur.
+    rebuild(2, {.copy_filter = false});
+    Stream s;
+    setup(s);
+    band(s, 1.0f, -1.0f, 0xFFFFFFFF);
+    s.bp(bp::kCopyFilter0, 4u | 4u << 6 | 8u << 12 | 8u << 18);
+    s.bp(bp::kCopyFilter1, 8u | 4u << 6 | 4u << 12);
+    display_copy(s);
+    run(s);
+    EXPECT_EQ(display_pixel(100, 300) >> 24, 159u);  // 255 * 40 / 64
+}
+
+// With 4x MSAA a diagonal edge is smoothed, while draws, pixel format changes, color and
+// depth EFB copies sampled back, display copies and interpolated replays all still work
+// (and cleanly under the validation layer).
+TEST_F(GxGpu, MultisampledEfbsResolveIntoCopiesAndReplays) {
+    rebuild(2, {.msaa = 4});
+    if (renderer->msaa() == 1) GTEST_SKIP() << "the device has no 4x or 2x MSAA for the EFB";
+    constexpr uint32_t k = 2;
+
+    // A triangle over the top-left half: pixels along its diagonal are partly covered.
+    Stream s;
+    setup(s);
+    s.cp(cp::kVcdLo, 1u << 9 | 1u << 13);
+    s.cp(cp::kVatA, 1u | 4u << 1 | 1u << 13 | 5u << 14);
+    s.u8(0x90);  // triangles
+    s.u16(3);
+    for (const auto& c : {std::array<float, 2>{-1, 1}, std::array<float, 2>{1, 1}, std::array<float, 2>{-1, -1}}) {
+        for (float v : {c[0], c[1], 0.0f}) s.u32(std::bit_cast<uint32_t>(v));
+        s.u32(0xFF0000FF);
+    }
+    run(s);
+    std::vector<uint8_t> efb;
+    std::string error;
+    ASSERT_TRUE(renderer->read_efb(efb, &error)) << error;
+    uint32_t partial = 0;
+    for (uint32_t x = 0; x < renderer->efb_width(); ++x) {
+        const uint32_t red = efb_pixel(efb, x, 264 * k, renderer->efb_width()) >> 24;
+        if (red != 0 && red != 255) ++partial;
+    }
+    EXPECT_GT(partial, 0u);
+    EXPECT_EQ(efb_pixel(efb, 10, 10, renderer->efb_width()), 0xFF0000FFu);
+
+    // Pixel format changes reinterpret every sample.
+    Stream formats;
+    setup(formats);
+    formats.bp(bp::kPeControl, 0);           // RGB8_Z24
+    quad(formats, -1.0f, 1.0f, 0x000100FF);  // bits 0x000100
+    formats.bp(bp::kPeControl, 1);           // RGBA6_Z24 reads them as r 0, g 0, b 4, a 0
+    formats.bp(bp::kCopyExecute, 6u << 4);
+    run(formats);
+    EXPECT_EQ(pixel(10, 10), 0x00001000u);
+    EXPECT_EQ(renderer->stats().format_changes, 2u);  // there and back
+
+    // A copy clearing only the alpha keeps the color of every sample.
+    Stream masked;
+    setup(masked);
+    masked.bp(bp::kClearAR, 0x20u << 8);
+    quad(masked, -1.0f, 1.0f, 0xFF8000FF);
+    masked.bp(bp::kBlendMode, 0x10);  // alpha updates only
+    copy_and_clear(masked);           // GX pixels 0-63
+    run(masked);
+    EXPECT_EQ(pixel(10, 10), 0xFF800020u);
+    EXPECT_EQ(pixel(64 * k - 1, 64 * k - 1), 0xFF800020u);
+    EXPECT_EQ(pixel(64 * k, 10), 0xFF8000FFu);
+
+    // An EFB copy sampled back, and a display copy.
+    Stream copy;
+    setup(copy);
+    quad(copy, -1.0f, 1.0f, 0xFF8000FF);
+    copy_and_clear(copy);
+    setup(copy);
+    texture_stage(copy, 0x00100000, 64, 64);
+    copy.bp(0xC0, 0x8FFF8);
+    copy.bp(0xC1, 0x8FFC0);
+    quad(copy, -1.0f, 1.0f, 0xFFFFFFFF);
+    display_copy(copy);
+    run(copy);
+    EXPECT_EQ(renderer->stats().efb_copy_samples, 1u);
+    EXPECT_EQ(display_pixel(10 * k, 10 * k), 0xFF8000FFu);
+
+    // A depth copy reads the multisampled depth buffer.
+    Stream depth;
+    setup(depth);
+    depth.bp(bp::kClearZ, 0x123456);
+    depth.bp(bp::kZMode, 1u << 4);
+    copy_and_clear(depth);
+    depth.bp(bp::kPeControl, 3);  // Z24: copies read the depth buffer
+    depth.bp(bp::kCopySource, 0);
+    depth.bp(bp::kCopySize, 63 | 63u << 10);
+    depth.bp(bp::kCopyDest, 0x00200000 >> 5);
+    depth.bp(bp::kCopyExecute, 6u << 4);  // Z24X8
+    depth.bp(bp::kPeControl, 1);
+    depth.bp(bp::kZMode, 0);
+    texture_stage(depth, 0x00200000, 64, 64);
+    depth.bp(0xC0, 0x8FFF8);
+    depth.bp(0xC1, 0x8FFC0);
+    quad(depth, -1.0f, 1.0f, 0xFFFFFFFF);
+    run(depth);
+    EXPECT_EQ(renderer->stats().efb_copy_samples, 2u);
+    EXPECT_EQ(pixel(10, 10), 0x123456FFu);
+    EXPECT_EQ(pixel(64 * k - 1, 64 * k - 1), 0x123456FFu);
+
+    // Interpolated replays, as at 1x.
+    renderer->set_interpolation(true);
+    for (const float x : {0.0f, -2.0f, 2.0f}) {
+        Stream frame;
+        setup(frame);
+        perspective_quad(frame, x, 0xFF0000FF);
+        display_copy(frame);
+        run(frame);
+    }
+    ASSERT_EQ(renderer->render_interpolated(0.5f), VkRenderer::Interpolated::Rendered);
+    EXPECT_EQ(display_pixel(320 * k, 264 * k), 0xFF0000FFu);
+    EXPECT_EQ(display_pixel(284 * k, 264 * k), 0x000000FFu);
+    EXPECT_EQ(display_pixel(356 * k, 264 * k), 0x000000FFu);
 }
 
 // Draws, an EFB-to-texture copy with clear, a display copy and both readbacks under

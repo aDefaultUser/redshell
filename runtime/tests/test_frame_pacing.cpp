@@ -94,7 +94,8 @@ TEST(FramePacing, InterpolatedMotionNeverStepsBack) {
     FrameTimeline timeline;
     double shown = -1;
     for (size_t n = 0; n < arrivals.size(); ++n) {
-        timeline.add_frame(arrivals[n], 4 * kRetrace);
+        const double gap = n ? arrivals[n] - arrivals[n - 1] : kRetrace;  // whole retraces here
+        timeline.add_frame(arrivals[n], gap, 4 * kRetrace);
         const double end = n + 1 < arrivals.size() ? arrivals[n + 1] : arrivals[n] + kRetrace;
         if (timeline.interpolating()) {
             EXPECT_DOUBLE_EQ(timeline.alpha(arrivals[n]), 0.0) << n;  // where the last frame ended up
@@ -109,6 +110,32 @@ TEST(FramePacing, InterpolatedMotionNeverStepsBack) {
         }
     }
     EXPECT_NEAR(shown, arrivals.size() - 1.0, 1e-9);  // caught up with the newest frame
+}
+
+TEST(FramePacing, JitteredFramesMoveAtASteadySpeed) {
+    // One game frame per retrace, each finished anywhere from 2 to 12 ms into its retrace
+    // interval (13 to 27 ms apart): every frame still moves at one frame per retrace.
+    const double offsets[] = {0.012, 0.002, 0.010, 0.003, 0.012, 0.002, 0.007};
+    FrameTimeline timeline;
+    double shown = -1;
+    for (size_t n = 0; n < std::size(offsets); ++n) {
+        const double arrival = n * kRetrace + offsets[n];
+        timeline.add_frame(arrival, kRetrace, 4 * kRetrace);
+        if (n == 0) {
+            EXPECT_FALSE(timeline.interpolating());
+            continue;
+        }
+        EXPECT_NEAR(timeline.alpha(arrival + kRetrace / 2), 0.5, 1e-9) << n;
+        const double end = n + 1 < std::size(offsets) ? (n + 1) * kRetrace + offsets[n + 1] : arrival + kRetrace;
+        for (int i = 0; i <= 40; ++i) {
+            const double pose = n - 1.0 + timeline.alpha(arrival + (end - arrival) * i / 40);
+            EXPECT_GE(pose, shown) << "frame " << n;
+            shown = pose;
+        }
+    }
+    // A stall is still not interpolated, whatever span it is given.
+    timeline.add_frame(std::size(offsets) * kRetrace + 0.5, kRetrace, 4 * kRetrace);
+    EXPECT_FALSE(timeline.interpolating());
 }
 
 TEST(FramePacing, CappedRatesKeepAnEvenCadenceAcrossRetraces) {

@@ -200,15 +200,20 @@ bool VkHost::create_device(std::string* error) {
     info.enabledExtensionCount = surface_ ? 1 : 0;
     info.ppEnabledExtensionNames = surface_ ? &swapchain_extension : nullptr;
     // GX blending stores a different alpha than it blends with (dual-source blending)
-    // and has logic operations.
+    // and has logic operations. Anisotropic filtering and per-sample shading (MSAA EFB
+    // rewrites) are optional enhancements.
     VkPhysicalDeviceFeatures available{};
     vkGetPhysicalDeviceFeatures(physical_device_, &available);
     VkPhysicalDeviceFeatures features{};
     features.dualSrcBlend = available.dualSrcBlend;
     features.logicOp = available.logicOp;
+    features.samplerAnisotropy = available.samplerAnisotropy;
+    features.sampleRateShading = available.sampleRateShading;
     info.pEnabledFeatures = &features;
     dual_source_blend_ = available.dualSrcBlend;
     logic_op_ = available.logicOp;
+    sampler_anisotropy_ = available.samplerAnisotropy;
+    sample_rate_shading_ = available.sampleRateShading;
     if (!check(vkCreateDevice(physical_device_, &info, nullptr, &device_), "vkCreateDevice", error)) return false;
     vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
 

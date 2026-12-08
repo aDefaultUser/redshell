@@ -5,17 +5,24 @@
 //
 // Between two retraces the window shows as many frames as the display takes (or
 // --fps N), each interpolating the 3D scene between the game's last two frames, while
-// the game itself keeps running at its normal speed. Interpolated frames lag the game
-// by one frame, so the motion they show always moves forward.
+// the game itself keeps running at its normal speed: they are presented after each
+// retrace and also between the guest's GX commands, within the time its emulation
+// leaves (not with --vsync, whose presents wait for the display). Interpolated frames lag the game by one frame, so the motion they show always
+// moves forward.
+//
+// The picture is enhanced by default with 16x anisotropic filtering, 2x MSAA and, above
+// 1x, no deflicker blur in the display copy (--af, --msaa and --copy-filter change that).
 //
 //   redshell_play --extracted build/extracted --generated build/generated
 //                 [--nand-dir build/nand] [--mod-dir DIR] [--controller gc|wiimote|both]
-//                 [--scale 1-4] [--fps uncapped|native|N] [--no-interpolate]
+//                 [--scale 1-4] [--af 1-16] [--msaa 1|2|4] [--copy-filter]
+//                 [--fps uncapped|native|N] [--no-interpolate]
 //                 [--60hz | --50hz] [--widescreen | --4:3]
 //                 [--vsync | --tear-free | --allow-tearing | --unlocked]
 //                 [--size WxH] [--aspect auto|4:3|16:9] [--frames N]
 //                 [--press FIRST-LAST:BUTTON]... [--screenshot FRAME:PATH.png]... [--mute]
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -23,6 +30,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <fstream>
 #include <string>
@@ -52,6 +60,7 @@ struct Arguments {
     bool allow_tearing = false;
     bool unlocked = false;
     uint32_t scale = 3;
+    gx::RenderOptions enhancements{.anisotropy = 16, .msaa = 2, .copy_filter = false};
     PresentRate rate;  // --fps, then --no-interpolate and --unlocked applied
     bool no_interpolate = false;
     uint32_t width = 1280, height = 720;
@@ -66,6 +75,11 @@ constexpr uint32_t kMaxAudioLatencyMs = 120;
 // How often the window title's frame rate is refreshed, and how often it is also logged.
 constexpr double kTitleInterval = 0.25;
 constexpr double kLogInterval = 10.0;
+// Seconds of each retrace interval that presenting during emulation leaves the guest
+// beyond what its last frame took, for frames that take a little longer.
+constexpr double kGuestMargin = 0.002;
+// How fast the guest's averaged time per retrace follows the latest one.
+constexpr double kGuestSmoothing = 0.125;
 
 // The game title from the disc header (sys/boot.bin), or empty.
 std::string game_title(const std::filesystem::path& extracted) {
@@ -80,7 +94,8 @@ std::string game_title(const std::filesystem::path& extracted) {
 [[noreturn]] void usage(const std::string& message) {
     std::fprintf(stderr,
                  "%s\nusage: redshell_play --extracted DIR --generated DIR [--nand-dir DIR] [--mod-dir DIR]\n"
-                 "                     [--controller gc|wiimote|both] [--scale 1-4] [--fps uncapped|native|N]\n"
+                 "                     [--controller gc|wiimote|both] [--scale 1-4] [--af 1-16] [--msaa 1|2|4]\n"
+                 "                     [--copy-filter] [--fps uncapped|native|N]\n"
                  "                     [--no-interpolate] [--60hz | --50hz] [--widescreen | --4:3]\n"
                  "                     [--vsync | --tear-free | --allow-tearing | --unlocked] [--size WxH]\n"
                  "                     [--aspect auto|4:3|16:9] [--frames N] [--press FIRST-LAST:BUTTON]...\n"
@@ -132,6 +147,16 @@ Arguments parse(int argc, char** argv) {
         } else if (flag == "--scale") {
             args.scale = parse_count(flag, value(), 1);
             if (args.scale > 4) usage("--scale must be 1 to 4");
+        } else if (flag == "--af") {
+            args.enhancements.anisotropy = parse_count(flag, value(), 1);
+            if (args.enhancements.anisotropy > 16) usage("--af must be 1 to 16");
+        } else if (flag == "--msaa") {
+            args.enhancements.msaa = parse_count(flag, value(), 1);
+            if (args.enhancements.msaa != 1 && args.enhancements.msaa != 2 && args.enhancements.msaa != 4) {
+                usage("--msaa must be 1, 2 or 4");
+            }
+        } else if (flag == "--copy-filter") {
+            args.enhancements.copy_filter = true;
         } else if (flag == "--fps") {
             const std::string fps = value();
             const auto rate = parse_fps(fps);
@@ -186,6 +211,28 @@ Arguments parse(int argc, char** argv) {
     return args;
 }
 
+// Forwards the guest's GX commands to the renderer, calling `between` before each draw
+// and after each copy: frames can then be presented while the guest emulates the next one.
+class PresentingBackend final : public gx::Backend {
+public:
+    PresentingBackend(gx::VkRenderer& renderer, std::function<void()> between)
+        : renderer_(renderer), between_(std::move(between)) {}
+
+    void draw(const gx::Registers& regs, const gx::DrawCall& call) override {
+        between_();
+        renderer_.draw(regs, call);
+    }
+    void copy(const gx::Registers& regs, uint32_t execute) override {
+        renderer_.copy(regs, execute);
+        between_();
+    }
+    void invalidate_textures() override { renderer_.invalidate_textures(); }
+
+private:
+    gx::VkRenderer& renderer_;
+    std::function<void()> between_;
+};
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -208,13 +255,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "error: cannot open the Vulkan window: %s\n", error.c_str());
         return 2;
     }
-    gx::VkRenderer renderer(host, session.memory(), args.scale);
+    gx::VkRenderer renderer(host, session.memory(), args.scale, args.enhancements);
     if (!renderer.init(&error)) {
         std::fprintf(stderr, "error: GX renderer: %s\n", error.c_str());
         return 2;
     }
     renderer.set_interpolation(args.rate.interpolate);
-    session.attach_gpu(&renderer);
     SdlInput input;
     input.init();
     std::string frames_shown = "native frames";
@@ -222,12 +268,13 @@ int main(int argc, char** argv) {
         frames_shown =
             args.rate.fps ? "interpolated to " + std::to_string(args.rate.fps) + " FPS" : "interpolated, uncapped";
     }
-    std::printf("[play] %s, %ux%u window, %ux internal resolution (%ux%u EFB), %s, %s present mode, %s; "
-                "%s %s; close the window to quit\n",
+    std::printf("[play] %s, %ux%u window, %ux internal resolution (%ux%u EFB), %ux MSAA, %ux AF, copy filter %s, "
+                "%s, %s present mode, %s; %s %s; close the window to quit\n",
                 host.device_name().c_str(), args.width, args.height, renderer.scale(), renderer.efb_width(),
-                renderer.efb_height(), args.unlocked ? "unlocked" : "paced", present_mode_name(host.present_mode()),
-                frames_shown.c_str(), args.options.pal60 ? "60 Hz" : "50 Hz",
-                args.options.widescreen ? "16:9" : "4:3");
+                renderer.efb_height(), renderer.msaa(), renderer.anisotropy(),
+                args.enhancements.copy_filter || renderer.scale() == 1 ? "on" : "off",
+                args.unlocked ? "unlocked" : "paced", present_mode_name(host.present_mode()), frames_shown.c_str(),
+                args.options.pal60 ? "60 Hz" : "50 Hz", args.options.widescreen ? "16:9" : "4:3");
 
     System& system = session.system();
     Kernel& kernel = session.kernel();
@@ -258,10 +305,26 @@ int main(int argc, char** argv) {
     // The newest game frame was presented as drawn: interpolated frames would step back
     // until the next one arrives.
     bool showing_newest = false;
-    bool hidden = false;     // the last present had no window to go to (minimized)
+    bool hidden = false;  // the last present had no window to go to (minimized)
+    // A present between GX commands failed this retrace interval: none until the next retrace.
+    bool between_failed = false;
+    // The newest frame has nothing left to interpolate (it reached alpha 1, or nothing in it
+    // moves): no tries between GX commands until the next frame.
+    bool between_idle = false;
+    // Presents that wait for the display's vblank would stall the guest between its GX
+    // commands: with them, frames are only presented after each retrace.
+    const bool present_blocks = host.present_mode() == VK_PRESENT_MODE_FIFO_KHR ||
+                                host.present_mode() == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
     // Seconds the last interpolated frame took to render and present. It fades every
     // retrace, so one slow frame (compiling a pipeline, say) does not stop interpolating.
     double replay_cost = 0;
+    // Seconds of the current retrace interval spent presenting while the guest runs, and
+    // how long the guest itself takes per interval (averaged: it varies a lot from one
+    // to the next). Presenting during emulation only uses what the guest leaves of the
+    // interval, and nothing while the guest is behind its retraces, so the game keeps its speed.
+    double interval_seconds = 0, guest_presenting = 0, guest_seconds = 0;
+    bool behind = false;
+    Clock::time_point guest_start = Clock::now();
 
     // Shows the display image; false when nothing reached the window (minimized, or an error).
     auto present = [&] {
@@ -277,8 +340,63 @@ int main(int argc, char** argv) {
         ++total_presents;
         return true;
     };
+    // A new game frame is shown from the moment the guest finished drawing it, its motion
+    // spread over the retraces since the previous one (not the time between the two: when
+    // the guest finishes a frame varies, and the motion's speed would vary with it). After
+    // a stall (loading) the newest is shown as is.
+    uint64_t retraces = 0, newest_retrace = 0;
+    auto note_new_frame = [&] {
+        const uint64_t frames = renderer.stats().display_copies;
+        if (frames == newest_frame) return;
+        const uint64_t elapsed = std::max<uint64_t>(retraces - newest_retrace, 1);
+        timeline.add_frame(seconds(Clock::now()), static_cast<double>(elapsed) * interval_seconds,
+                           4 * interval_seconds);
+        newest_frame = frames;
+        newest_retrace = retraces;
+        showing_newest = false;
+        between_idle = false;
+    };
+    enum class Shown { Presented, NotRendered, PresentFailed };
+    // Renders the frame interpolated for `start` and presents it.
+    auto present_interpolated = [&](double start) {
+        using Interpolated = gx::VkRenderer::Interpolated;
+        if (renderer.render_interpolated(static_cast<float>(timeline.alpha(start))) != Interpolated::Rendered) {
+            return Shown::NotRendered;
+        }
+        if (!present()) return Shown::PresentFailed;
+        presented_frame = newest_frame;
+        schedule.presented();
+        replay_cost = seconds(Clock::now()) - start;
+        return Shown::Presented;
+    };
+
+    // Called before each GX draw and after each copy: thousands of times per frame, so the
+    // cheap checks come first and the GPU fence (a system call) last.
+    PresentingBackend backend(renderer, [&] {
+        if (!args.rate.interpolate) return;
+        note_new_frame();
+        if (present_blocks || showing_newest || hidden || between_failed || between_idle || !timeline.interpolating()) {
+            return;
+        }
+        if (behind || guest_presenting + replay_cost > interval_seconds - guest_seconds - kGuestMargin) return;
+        const double now = seconds(Clock::now());
+        if (schedule.due(now) > now) return;
+        // Never wait for the GPU here: the guest would stall with it.
+        if (!renderer.replay_finished()) return;
+        const Shown shown = present_interpolated(now);
+        between_failed = shown == Shown::PresentFailed;
+        between_idle = shown == Shown::NotRendered;
+        guest_presenting += seconds(Clock::now()) - now;
+    });
+    session.attach_gpu(&backend);
 
     system.vi().host_retrace = [&](uint32_t retrace) {
+        const Clock::time_point retrace_start = Clock::now();
+        const double guest = std::chrono::duration<double>(retrace_start - guest_start).count() - guest_presenting;
+        guest_seconds += (guest - guest_seconds) * kGuestSmoothing;
+        guest_presenting = 0;
+        between_failed = false;
+        ++retraces;
         if (!host.poll_events([&](const SDL_Event& event) { input.handle_event(event); })) {
             kernel.stop("window closed", false);
             return;  // no frame to show or pace
@@ -290,18 +408,10 @@ int main(int argc, char** argv) {
         for (const tools::Screenshot& shot : args.screenshots) {
             if (shot.frame == retrace) tools::save_screenshot(renderer, shot.path, retrace);
         }
-        const double interval_seconds =
-            static_cast<double>(system.vi().interval) / static_cast<double>(kTicksPerSecond);
+        interval_seconds = static_cast<double>(system.vi().interval) / static_cast<double>(kTicksPerSecond);
         const auto interval =
             std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(interval_seconds));
-        const uint64_t frames = renderer.stats().display_copies;
-        if (frames != newest_frame) {
-            // Frames arrive at a retrace's scheduled time; after a stall (loading) the
-            // newest is shown as is.
-            timeline.add_frame(seconds(deadline), 4 * interval_seconds);
-            newest_frame = frames;
-            showing_newest = false;
-        }
+        note_new_frame();
 
         if (!args.rate.interpolate) {
             present();
@@ -309,7 +419,6 @@ int main(int argc, char** argv) {
             // Frames until the next retrace is due, each further along from the game's
             // previous frame to its newest. The newest as the game drew it is shown once
             // instead when there is nothing to interpolate or no time left to.
-            using Interpolated = gx::VkRenderer::Interpolated;
             const double next_retrace = seconds(deadline + interval);
             replay_cost *= 0.9;
             for (;;) {
@@ -321,21 +430,20 @@ int main(int argc, char** argv) {
                     !showing_newest && !hidden && timeline.interpolating() && due + replay_cost < next_retrace;
                 if (!interpolate && !unseen) break;  // nothing new to show in time
                 std::this_thread::sleep_until(time_point(due));
-                const double start = seconds(Clock::now());
-                const Interpolated result =
-                    interpolate ? renderer.render_interpolated(static_cast<float>(timeline.alpha(start)))
-                                : Interpolated::None;
-                if (result != Interpolated::Rendered) {
-                    if (!unseen) break;
-                    showing_newest = true;
+                if (interpolate) {
+                    const Shown shown = present_interpolated(seconds(Clock::now()));
+                    if (shown == Shown::Presented) continue;
+                    if (shown == Shown::PresentFailed) break;  // minimized or failed: try again at the next retrace
                 }
+                if (!unseen) break;
+                showing_newest = true;
                 if (!present()) break;  // minimized or failed: try again at the next retrace
                 presented_frame = newest_frame;
                 schedule.presented();
-                if (result == Interpolated::Rendered) replay_cost = seconds(Clock::now()) - start;
             }
         }
 
+        const uint64_t frames = renderer.stats().display_copies;
         const double now = seconds(Clock::now());
         game_rate.add(now, static_cast<uint32_t>(frames - shown_frames));
         present_rate.add(now, static_cast<uint32_t>(presents));
@@ -363,12 +471,14 @@ int main(int argc, char** argv) {
         if (!args.unlocked) {
             deadline += interval;
             const Clock::time_point current = Clock::now();
+            behind = current > deadline;
             if (current < deadline) {
                 std::this_thread::sleep_until(deadline);
             } else if (current - deadline > std::chrono::milliseconds(250)) {
                 deadline = current;
             }
         }
+        guest_start = Clock::now();
     };
 
     // No spin watchdog here: presenting can block for as long as the compositor wants

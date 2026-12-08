@@ -75,6 +75,8 @@ public:
     // Optional device features, enabled when the device has them.
     bool dual_source_blend() const { return dual_source_blend_; }
     bool logic_op() const { return logic_op_; }
+    bool sampler_anisotropy() const { return sampler_anisotropy_; }
+    bool sample_rate_shading() const { return sample_rate_shading_; }
     // The present mode of the current swapchain (FIFO before one exists).
     VkPresentModeKHR present_mode() const { return present_mode_; }
     // Sets the window title (no-op when headless).
@@ -107,6 +109,8 @@ private:
     std::string device_name_;
     bool dual_source_blend_ = false;
     bool logic_op_ = false;
+    bool sampler_anisotropy_ = false;
+    bool sample_rate_shading_ = false;
 
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
     VkExtent2D extent_{};

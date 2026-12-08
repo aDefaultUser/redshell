@@ -41,8 +41,11 @@ Mat4d multiply(const Mat4d& a, const Mat4d& b) {
 bool invert(Mat4d m, Mat4d& out) {
     out = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     double largest = 0;
-    for (double v : m) largest = std::max(largest, std::fabs(v));
-    if (!(largest > 0) || !std::isfinite(largest)) return false;
+    for (double v : m) {
+        if (!std::isfinite(v)) return false;  // std::max would drop a NaN
+        largest = std::max(largest, std::fabs(v));
+    }
+    if (!(largest > 0)) return false;
     for (int col = 0; col < 4; ++col) {
         int pivot = col;
         for (int r = col + 1; r < 4; ++r) {
@@ -93,12 +96,6 @@ Mat4d constant_depth(Mat4d clip) {
     clip[11] = 1;
     return clip;
 }
-
-struct Pose {
-    double rotation[4];  // quaternion x, y, z, w
-    double scale[3];
-    double translation[3];
-};
 
 // Splits a 3x4 matrix into rotation, per-axis scale and translation; false when the
 // upper 3x3 is singular or sheared (it would not survive the round trip).
@@ -228,25 +225,29 @@ bool projection_changed(const float a[6], const float b[6]) {
     return false;
 }
 
-// interpolate_matrix(); with `limit_rotation` a rotation faster than kMaxRotation is not
-// slerped (spinning wheels would alias): it takes the newer orientation as is.
-void blend(const float from[12], const float to[12], float alpha, bool limit_rotation, float out[12]) {
-    if (alpha <= 0.0f || alpha >= 1.0f) {
-        std::memcpy(out, alpha <= 0.0f ? from : to, 12 * sizeof(float));
+// How a slot blends from `from` to `to`; with `limit_rotation` a rotation faster than
+// kMaxRotation is not slerped (spinning wheels would alias): it keeps the newer one.
+SlotMotion::Blend classify(const float from[12], const float to[12], bool limit_rotation, Pose& a, Pose& b) {
+    if (!decompose(from, a) || !decompose(to, b)) return SlotMotion::Blend::Elements;
+    // Mirrored in one frame only: blending would flatten it on the way. A cut.
+    if ((a.scale[0] < 0) != (b.scale[0] < 0)) return SlotMotion::Blend::Newest;
+    if (limit_rotation && rotation_angle(a, b) > kMaxRotation) return SlotMotion::Blend::Slide;
+    return SlotMotion::Blend::Pose;
+}
+
+void blend(const SlotMotion& m, float alpha, float out[12]) {
+    if (alpha <= 0.0f || alpha >= 1.0f || m.blend == SlotMotion::Blend::Newest) {
+        std::memcpy(out, alpha <= 0.0f ? m.from : m.to, 12 * sizeof(float));
         return;
     }
-    Pose a, b;
-    if (!decompose(from, a) || !decompose(to, b)) {
-        for (int i = 0; i < 12; ++i) out[i] = lerp(from[i], to[i], alpha);
+    if (m.blend == SlotMotion::Blend::Elements) {
+        for (int i = 0; i < 12; ++i) out[i] = lerp(m.from[i], m.to[i], alpha);
         return;
     }
-    if ((a.scale[0] < 0) != (b.scale[0] < 0)) {
-        // Mirrored in one frame only: blending would flatten it on the way. A cut.
-        std::memcpy(out, to, 12 * sizeof(float));
-        return;
-    }
+    const Pose& a = m.from_pose;
+    const Pose& b = m.to_pose;
     Pose mixed = b;
-    if (!limit_rotation || rotation_angle(a, b) <= kMaxRotation) slerp(a, b, alpha, mixed.rotation);
+    if (m.blend == SlotMotion::Blend::Pose) slerp(a, b, alpha, mixed.rotation);
     for (int i = 0; i < 3; ++i) {
         mixed.scale[i] = a.scale[i] + (b.scale[i] - a.scale[i]) * alpha;
         mixed.translation[i] = a.translation[i] + (b.translation[i] - a.translation[i]) * alpha;
@@ -254,16 +255,15 @@ void blend(const float from[12], const float to[12], float alpha, bool limit_rot
     compose(mixed, out);
 }
 
-// The correction taking `curr`'s vertices of one slot to their pose at `alpha`.
-bool correction(const Source& source, const DrawMotion& curr, uint32_t slot, float alpha, Mat4& out) {
+// The correction taking the newer vertices of slot `m` to their pose at `alpha`; false
+// when it is not finite.
+bool correction(const SlotMotion& m, float alpha, Mat4& out) {
     float matrix[12], projection[6];
-    blend(source.matrix, curr.matrices[slot], alpha, true, matrix);
-    for (int i = 0; i < 6; ++i) projection[i] = lerp(source.projection[i], curr.projection[i], alpha);
+    blend(m, alpha, matrix);
+    for (int i = 0; i < 6; ++i) projection[i] = lerp(m.from_projection[i], m.to_projection[i], alpha);
     Mat4d inverse;
-    if (!invert(constant_depth(clip_transform(curr.matrices[slot], curr.projection, curr.viewport)), inverse)) {
-        return false;
-    }
-    const Mat4d k = multiply(clip_transform(matrix, projection, curr.viewport), inverse);
+    std::copy(m.inverse, m.inverse + 16, inverse.begin());
+    const Mat4d k = multiply(clip_transform(matrix, projection, m.viewport), inverse);
     for (int r = 0; r < 4; ++r) {
         for (int c = 0; c < 4; ++c) {
             const double v = k[r * 4 + c];
@@ -272,6 +272,23 @@ bool correction(const Source& source, const DrawMotion& curr, uint32_t slot, flo
         }
     }
     return true;
+}
+
+// Prepares slot `slot` of `curr` to move from `source`; false when its clip transform
+// cannot be inverted.
+bool prepare_slot(const Source& source, const DrawMotion& curr, uint32_t slot, SlotMotion& m) {
+    Mat4d inverse;
+    if (!invert(constant_depth(clip_transform(curr.matrices[slot], curr.projection, curr.viewport)), inverse)) {
+        return false;
+    }
+    std::copy(inverse.begin(), inverse.end(), m.inverse);
+    std::memcpy(m.from, source.matrix, sizeof m.from);
+    std::memcpy(m.to, curr.matrices[slot], sizeof m.to);
+    std::memcpy(m.from_projection, source.projection, sizeof m.from_projection);
+    std::memcpy(m.to_projection, curr.projection, sizeof m.to_projection);
+    std::memcpy(m.viewport, curr.viewport, sizeof m.viewport);
+    m.blend = classify(m.from, m.to, true, m.from_pose, m.to_pose);
+    return correction(m, 1.0f, m.newest);
 }
 
 uint64_t hash_floats(const float* values, size_t count, uint64_t hash) {
@@ -297,42 +314,215 @@ bool same_bounds(const float a[6], const float b[6]) {
     return true;
 }
 
+// Repeated draws of one key compared pairwise for matching at most (larger groups pair up
+// in order of occurrence).
+constexpr size_t kMaxSpatialGroup = 64;
+
+using Vec3 = std::array<double, 3>;
+
+Mat4d affine(const float m[12]) {
+    return {m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], 0, 0, 0, 1};
+}
+
+Vec3 transform_point(const Mat4d& m, const Vec3& p) {
+    Vec3 out;
+    for (int r = 0; r < 3; ++r) out[r] = m[r * 4] * p[0] + m[r * 4 + 1] * p[1] + m[r * 4 + 2] * p[2] + m[r * 4 + 3];
+    return out;
+}
+
+double distance(const Vec3& a, const Vec3& b) {
+    const double d[3] = {a[0] - b[0], a[1] - b[1], a[2] - b[2]};
+    return length3(d);
+}
+
+// The eye-space center of a draw's bounds (under its first matrix).
+Vec3 center(const DrawMotion& d) {
+    const Vec3 local{(double{d.bounds[0]} + d.bounds[3]) * 0.5, (double{d.bounds[1]} + d.bounds[4]) * 0.5,
+                     (double{d.bounds[2]} + d.bounds[5]) * 0.5};
+    return transform_point(affine(d.matrices[0]), local);
+}
+
+// For each point, the distance to the nearest other point that is not at the same place
+// (two passes over one object), or infinity.
+void nearest_gaps(const std::vector<Vec3>& points, std::vector<double>& gaps) {
+    gaps.assign(points.size(), INFINITY);
+    for (size_t a = 0; a < points.size(); ++a) {
+        const double reference = std::max(length3(points[a].data()), 1.0);
+        for (size_t b = 0; b < points.size(); ++b) {
+            const double d = distance(points[a], points[b]);
+            if (b != a && d > 1e-4 * reference) gaps[a] = std::min(gaps[a], d);
+        }
+    }
+}
+
+// A draw that moved less than this fraction of the gap to its nearest neighbor stood still.
+constexpr double kStationary = 0.05;
+
+// Pairs the closest points first. A pair farther apart than half the gap to either one's
+// nearest neighbor is ambiguous (a draw that left the view and another that entered it):
+// it stays unpaired. `pairing[k]` is the index in `from` of `to[k]`'s pair, or -1.
+void pair_nearest(const std::vector<Vec3>& from, const std::vector<Vec3>& to, const std::vector<double>& from_gaps,
+                  const std::vector<double>& to_gaps, std::vector<int32_t>& pairing) {
+    struct Candidate {
+        double distance;
+        uint32_t from, to;
+    };
+    std::vector<Candidate> candidates;
+    candidates.reserve(from.size() * to.size());
+    for (uint32_t a = 0; a < from.size(); ++a) {
+        for (uint32_t b = 0; b < to.size(); ++b) {
+            const double d = distance(from[a], to[b]);
+            if (std::isfinite(d) && d <= 0.5 * std::min(from_gaps[a], to_gaps[b])) candidates.push_back({d, a, b});
+        }
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const Candidate& x, const Candidate& y) {
+        return x.distance != y.distance ? x.distance < y.distance : x.to != y.to ? x.to < y.to : x.from < y.from;
+    });
+    std::vector<uint8_t> taken(from.size(), 0);
+    for (const Candidate& c : candidates) {
+        if (pairing[c.to] >= 0 || taken[c.from]) continue;
+        pairing[c.to] = static_cast<int32_t>(c.from);
+        taken[c.from] = 1;
+    }
+}
+
+// Whether a nearest pairing found some draws standing still where another draw of the
+// group was (a row of identical objects whose draw order shifted as one left the view
+// and another entered it): pairing that row in order would move each into its neighbor.
+bool shifted_in_place(const std::vector<Vec3>& from, const std::vector<Vec3>& to, const std::vector<double>& to_gaps,
+                      const std::vector<int32_t>& pairing) {
+    for (size_t k = 0; k < to.size(); ++k) {
+        const int32_t j = pairing[k];
+        if (j >= 0 && static_cast<size_t>(j) != k && distance(from[j], to[k]) <= kStationary * to_gaps[k]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Pairs runs of consecutive draws by order of occurrence where that moves the draws of a
+// run alike (the wheels of one kart): each run's displacements stay within half the gap
+// to a neighbor of its first one's. Several karts sharing a key move at their own speeds,
+// fast enough that a wheel can end up nearer another's old place than its own. Draws
+// outside such runs keep their nearest pairs, unless a run took their counterpart.
+// `from` and `to` have the same size.
+void pair_moving_runs(const std::vector<Vec3>& from, const std::vector<Vec3>& to, const std::vector<double>& to_gaps,
+                      std::vector<int32_t>& pairing) {
+    auto displacement = [&](size_t k) { return Vec3{to[k][0] - from[k][0], to[k][1] - from[k][1], to[k][2] - from[k][2]}; };
+    std::vector<uint8_t> in_run(to.size(), 0);
+    for (size_t start = 0; start < to.size();) {
+        const Vec3 first = displacement(start);
+        size_t end = start + 1;
+        while (end < to.size() && distance(displacement(end), first) < 0.5 * to_gaps[end]) ++end;
+        if (end - start >= 2) std::fill(in_run.begin() + start, in_run.begin() + end, 1);
+        start = end;
+    }
+    for (size_t k = 0; k < to.size(); ++k) {
+        if (in_run[k]) {
+            pairing[k] = static_cast<int32_t>(k);
+        } else if (pairing[k] >= 0 && in_run[pairing[k]]) {
+            pairing[k] = -1;
+        }
+    }
+}
+
 }  // namespace
 
 void interpolate_matrix(const float from[12], const float to[12], float alpha, float out[12]) {
-    blend(from, to, alpha, false, out);
+    SlotMotion m;
+    std::memcpy(m.from, from, sizeof m.from);
+    std::memcpy(m.to, to, sizeof m.to);
+    m.blend = classify(from, to, false, m.from_pose, m.to_pose);
+    blend(m, alpha, out);
 }
 
 std::vector<int32_t> match_draws(std::span<const DrawMotion> prev, std::span<const DrawMotion> curr) {
     auto movable = [](const DrawMotion& d) { return d.perspective && d.slots != 0 && d.slots <= kMotionSlots; };
-    std::unordered_map<uint64_t, std::vector<int32_t>> by_key;
+    auto compatible = [](const DrawMotion& a, const DrawMotion& b) {
+        return a.slots == b.slots && same_bounds(a.bounds, b.bounds);
+    };
+    struct Group {
+        std::vector<int32_t> prev, curr;
+    };
+    std::unordered_map<uint64_t, Group> groups;
     for (size_t i = 0; i < prev.size(); ++i) {
-        if (movable(prev[i])) by_key[prev[i].key].push_back(static_cast<int32_t>(i));
+        if (movable(prev[i])) groups[prev[i].key].prev.push_back(static_cast<int32_t>(i));
     }
-    std::unordered_map<uint64_t, size_t> occurrences;
-    std::vector<int32_t> matches(curr.size(), -1);
     for (size_t i = 0; i < curr.size(); ++i) {
-        const DrawMotion& draw = curr[i];
-        if (!movable(draw)) continue;
-        const size_t occurrence = occurrences[draw.key]++;
-        const auto it = by_key.find(draw.key);
-        if (it == by_key.end() || occurrence >= it->second.size()) continue;
-        const DrawMotion& candidate = prev[it->second[occurrence]];
-        if (candidate.slots == draw.slots && same_bounds(candidate.bounds, draw.bounds)) {
-            matches[i] = it->second[occurrence];
+        if (!movable(curr[i])) continue;
+        const auto it = groups.find(curr[i].key);
+        if (it != groups.end()) it->second.curr.push_back(static_cast<int32_t>(i));
+    }
+
+    // Keys drawn once in both frames pair up directly. The newer matrix most of them share
+    // (the camera of the static scene) gives the camera's motion between the frames.
+    std::vector<int32_t> matches(curr.size(), -1);
+    std::unordered_map<uint64_t, std::pair<uint32_t, int32_t>> cameras;  // matrix -> count, a draw of curr
+    for (const auto& [key, group] : groups) {
+        if (group.prev.size() != 1 || group.curr.size() != 1) continue;
+        const int32_t i = group.prev[0], j = group.curr[0];
+        if (!compatible(prev[i], curr[j])) continue;
+        matches[j] = i;
+        auto& camera = cameras[hash_floats(curr[j].matrices[0], 12, 0xCBF29CE484222325ull)];
+        ++camera.first;
+        camera.second = j;
+    }
+    Mat4d camera_motion{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    uint32_t best = 0;
+    for (const auto& [hash, camera] : cameras) {
+        if (camera.first <= best) continue;
+        Mat4d inverse;
+        if (!invert(affine(prev[matches[camera.second]].matrices[0]), inverse)) continue;
+        const Mat4d motion = multiply(affine(curr[camera.second].matrices[0]), inverse);
+        if (std::all_of(motion.begin(), motion.end(), [](double v) { return std::isfinite(v); })) {
+            camera_motion = motion;
+            best = camera.first;
+        }
+    }
+
+    // Repeated keys (item boxes, wheels, crowds) pair up by position: their draw order
+    // follows culling and depth sorting, which can shift or reorder it between frames.
+    std::vector<Vec3> from, to;
+    std::vector<double> from_gap, to_gap;
+    std::vector<int32_t> pairing;
+    for (const auto& [key, group] : groups) {
+        const size_t n = group.prev.size(), m = group.curr.size();
+        if (n == 0 || m == 0 || (n == 1 && m == 1)) continue;
+        if (n > kMaxSpatialGroup || m > kMaxSpatialGroup) {
+            // Too many to compare pairwise: by order of occurrence.
+            for (size_t k = 0; k < std::min(n, m); ++k) {
+                if (compatible(prev[group.prev[k]], curr[group.curr[k]])) matches[group.curr[k]] = group.prev[k];
+            }
+            continue;
+        }
+        // Positions in the newer frame's eye space; the older ones moved along with the camera.
+        from.resize(n);
+        to.resize(m);
+        for (size_t k = 0; k < n; ++k) from[k] = transform_point(camera_motion, center(prev[group.prev[k]]));
+        for (size_t k = 0; k < m; ++k) to[k] = center(curr[group.curr[k]]);
+        nearest_gaps(from, from_gap);
+        nearest_gaps(to, to_gap);
+        pairing.assign(m, -1);
+        pair_nearest(from, to, from_gap, to_gap, pairing);
+        if (n == m && !shifted_in_place(from, to, to_gap, pairing)) pair_moving_runs(from, to, to_gap, pairing);
+        for (size_t k = 0; k < m; ++k) {
+            if (pairing[k] < 0) continue;
+            const int32_t i = group.prev[pairing[k]], j = group.curr[k];
+            if (compatible(prev[i], curr[j])) matches[j] = i;
         }
     }
     return matches;
 }
 
-void plan_motion(std::span<const DrawMotion> prev, std::span<const DrawMotion> curr,
-                 std::span<const int32_t> matches, float alpha, MotionPlan& plan) {
+void prepare_motion(std::span<const DrawMotion> prev, std::span<const DrawMotion> curr,
+                    std::span<const int32_t> matches, MotionPlan& plan) {
     plan.first.assign(curr.size(), -1);
     plan.corrections.clear();
+    plan.motions.clear();
+    plan.slots.clear();
     plan.interpolated = 0;
     plan.cut = false;
-    if (matches.size() != curr.size() || alpha >= 1.0f) return;
-    alpha = std::max(alpha, 0.0f);
+    if (matches.size() != curr.size()) return;
 
     // Pairs that moved plausibly, and the older matrix of every newer matrix among them.
     struct Pairing {
@@ -401,18 +591,43 @@ void plan_motion(std::span<const DrawMotion> prev, std::span<const DrawMotion> c
             ++plan.interpolated;
             continue;
         }
-        const size_t first = plan.corrections.size();
-        plan.corrections.resize(first + kMotionSlots);
-        for (uint32_t s = 0; ok && s < b.slots; ++s) ok = correction(slot_sources[s], b, s, alpha, plan.corrections[first + s]);
+        const size_t first = plan.motions.size();
+        plan.motions.resize(first + kMotionSlots);
+        for (uint32_t s = 0; ok && s < b.slots; ++s) ok = prepare_slot(slot_sources[s], b, s, plan.motions[first + s]);
         if (!ok) {
-            plan.corrections.resize(first);
+            plan.motions.resize(first);
             continue;
         }
-        for (uint32_t s = b.slots; s < kMotionSlots; ++s) plan.corrections[first + s] = plan.corrections[first];
+        for (uint32_t s = b.slots; s < kMotionSlots; ++s) plan.motions[first + s] = plan.motions[first];
+        plan.slots.push_back(b.slots);
         plan.first[i] = static_cast<int32_t>(first);
         blocks.emplace(key, plan.first[i]);
         ++plan.interpolated;
     }
+}
+
+void evaluate_motion(MotionPlan& plan, float alpha) {
+    alpha = std::clamp(alpha, 0.0f, 1.0f);
+    plan.corrections.resize(plan.motions.size());
+    for (size_t block = 0; block < plan.slots.size(); ++block) {
+        const size_t first = block * kMotionSlots;
+        for (size_t k = first; k < first + plan.slots[block]; ++k) {
+            const SlotMotion& m = plan.motions[k];
+            if (!correction(m, alpha, plan.corrections[k])) plan.corrections[k] = m.newest;
+        }
+        std::fill(plan.corrections.begin() + static_cast<std::ptrdiff_t>(first + plan.slots[block]),
+                  plan.corrections.begin() + static_cast<std::ptrdiff_t>(first + kMotionSlots), plan.corrections[first]);
+    }
+}
+
+void plan_motion(std::span<const DrawMotion> prev, std::span<const DrawMotion> curr,
+                 std::span<const int32_t> matches, float alpha, MotionPlan& plan) {
+    if (alpha >= 1.0f) {
+        prepare_motion(prev, curr, {}, plan);  // nothing moves
+        return;
+    }
+    prepare_motion(prev, curr, matches, plan);
+    evaluate_motion(plan, alpha);
 }
 
 }  // namespace redshell::gx

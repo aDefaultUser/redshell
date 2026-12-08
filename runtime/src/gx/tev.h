@@ -78,6 +78,7 @@ struct PipelineState {
     uint8_t logic_enable = 0;
     uint8_t logic_op = 3;    // GX logic operation (same order as VkLogicOp)
     uint8_t ztex = 0;        // the fragment shader replaces or offsets depth (z textures)
+    uint8_t alpha_test = 0;  // the alpha compare can fail (discarding keeps depth tests late)
 
     bool operator==(const PipelineState&) const = default;
 };
