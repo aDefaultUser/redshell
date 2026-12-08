@@ -136,7 +136,25 @@ TEST_F(AxMixer, LoopsBackAndStopsAtTheEnd) {
     EXPECT_EQ(out[2 * 10], 0);
     EXPECT_EQ(result.ended_voices, 1u);
     EXPECT_EQ(mem.read16(looping + axpb::kState), 0);
-    EXPECT_EQ(mem.read32(looping + axpb::kCurrentAddress), kData / 2 + 10);
+    EXPECT_EQ(mem.read32(looping + axpb::kCurrentAddress), kData / 2 + 5);  // back at the loop address
+}
+
+TEST_F(AxMixer, AOneShotVoiceStopsAtItsLoopAddress) {
+    // NW4R points a one-shot voice's loop address at a silent buffer and reports the sound
+    // finished once the voice's position lies inside it (MKW's final lap fanfare waits on this).
+    constexpr uint32_t kSilence = kData + 0x1000;
+    for (uint32_t f = 0; f < 2; ++f) {
+        mem.write8(kData + 8 * f, 0x00);
+        for (uint32_t b = 1; b < 8; ++b) mem.write8(kData + 8 * f + b, 0x11);
+    }
+    const uint32_t pb = voice(0, axpb::kFormatAdpcm, kData * 2 + 2, kData * 2 + 16 + 15);
+    mem.write32(pb + axpb::kLoopAddress, kSilence * 2 + 2);
+    const AxFrameResult result = mix();
+    EXPECT_EQ(out[2 * 27], 1);  // the last of two frames' 28 samples
+    EXPECT_EQ(out[2 * 28], 0);
+    EXPECT_EQ(result.ended_voices, 1u);
+    EXPECT_EQ(mem.read16(pb + axpb::kState), 0);
+    EXPECT_EQ(mem.read32(pb + axpb::kCurrentAddress), kSilence * 2 + 2);
 }
 
 TEST_F(AxMixer, TheResamplingRatioSetsThePitch) {

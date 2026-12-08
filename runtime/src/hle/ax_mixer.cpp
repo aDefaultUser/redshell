@@ -44,8 +44,12 @@ public:
         }
         current_ = address + 1;
         if (address >= end_) {
+            // The DSP's sample reader returns to the loop address at the end address whether
+            // or not the voice loops, so a one-shot voice comes to rest there when it stops.
+            // The sound library points one-shots' loop address at a silent buffer and treats
+            // a voice whose position is inside it as finished.
+            current_ = loop_;
             if (looping_) {
-                current_ = loop_;
                 pred_scale_ = static_cast<uint8_t>(mem_.read16(pb_ + kLoopPredScale));
                 // A stream's data runs on across the loop, so its history does too.
                 if (!stream_) {
