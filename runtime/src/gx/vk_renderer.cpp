@@ -1065,6 +1065,9 @@ VkRenderer::Binding VkRenderer::bind_texture(const Registers& regs, int map) {
             ++stats_.efb_copy_samples;
             copy.used_frame = frame_counter_;
             const int32_t index = replaying_ ? -1 : mark_copy_sampled(address);
+            if (interpolation_ && !replaying_ && index < 0 && recordings_[recording_].valid) {
+                copy.pinned_serial = recording_serial_;
+            }
             return {copy.image.view, sampler(mode0, mode1, 1), copy.convert, width, height, index};
         }
         // The guest has overwritten the copy's destination: it can never be sampled again.
@@ -1578,19 +1581,12 @@ void VkRenderer::copy(const Registers& regs, uint32_t execute) {
     sync_pixel_format(regs);
     CopyCommand command = decode_copy(regs, execute);
     if (interpolation_ && r.valid) {
-        if (!command.display) {
-            // Once a replay redoes a copy to this destination it must redo the later ones
-            // too, or the destination would end the replay holding the earlier content.
-            const auto [it, first] = r.latest_copy.try_emplace(command.dest, 0);
-            if (!first && r.copies[it->second].refresh_on_replay) command.refresh_on_replay = true;
-            it->second = static_cast<uint32_t>(r.copies.size());
-        }
+        if (!command.display) r.latest_copy[command.dest] = static_cast<uint32_t>(r.copies.size());
         r.commands.push_back({Recording::Kind::Copy, static_cast<uint32_t>(r.copies.size())});
         r.copies.push_back(command);
-        r.ends_cleared = command.display && command.clear_color && command.clear_alpha && command.clear_depth;
     }
     execute_copy(command, false);
-    if (command.display && interpolation_) finish_recording();
+    if (command.display && interpolation_) finish_recording(command);
 }
 
 void VkRenderer::execute_copy(const CopyCommand& c, bool replay) {
@@ -1631,7 +1627,10 @@ void VkRenderer::execute_copy(const CopyCommand& c, bool replay) {
         const uint32_t out_w = c.out_w * scale_, out_h = c.out_h * scale_;
         EfbCopy& target = efb_copies_[c.dest];
         bool ready = true;
-        if (target.image.width != out_w || target.image.height != out_h) {
+        // A replay of the current or newest recording samples the image as it is.
+        const bool pinned =
+            interpolation_ && target.pinned_serial != 0 && target.pinned_serial + 1 >= recording_serial_;
+        if (pinned || target.image.width != out_w || target.image.height != out_h) {
             if (target.image.image) retire(target.image);
             target = {};
             if (!create_image(out_w, out_h, 1, kColorFormat,
@@ -1723,9 +1722,10 @@ int32_t VkRenderer::mark_copy_sampled(uint32_t address) {
     return static_cast<int32_t>(it->second);
 }
 
-void VkRenderer::finish_recording() {
+void VkRenderer::finish_recording(const CopyCommand& display) {
     if (recordings_[recording_].valid) ++stats_.recorded_frames;
     recording_ = (recording_ + 1) % kRecordingSlots;
+    ++recording_serial_;
     // The oldest slot: its frame is neither replayed nor paired any more.
     Recording& next = recordings_[recording_];
     wait_for_submission(next.read_serial);
@@ -1741,7 +1741,7 @@ void VkRenderer::finish_recording() {
     next.chunk = 0;
     next.chunk_used = 0;
     next.initial_format = efb_.format;
-    next.ends_cleared = false;
+    next.start = display;
     next.valid = true;
 
     replay_ready_ = false;
@@ -1757,6 +1757,7 @@ void VkRenderer::set_interpolation(bool enabled) {
     }
     for (auto& [key, copy] : replay_copies_) frames_[frame_index_].retired_images.push_back(copy.image);
     replay_copies_.clear();
+    for (auto& [address, copy] : efb_copies_) copy.pinned_serial = 0;
     replay_ready_ = false;
     interpolation_ = enabled;
 }
@@ -1832,10 +1833,39 @@ void VkRenderer::prepare_replay() {
 VkRenderer::Interpolated VkRenderer::render_interpolated(float alpha) {
     if (!initialized_ || !interpolation_) return Interpolated::None;
     const Recording& newest = recordings_[(recording_ + kRecordingSlots - 1) % kRecordingSlots];
-    // A replay starts from an EFB cleared as the newest frame's display copy clears it.
-    if (!newest.valid || !newest.ends_cleared || newest.commands.empty()) return Interpolated::None;
-    if (!replay_ready_) prepare_replay();
+    // A replay starts from an EFB cleared as the display copy before the newest frame
+    // cleared it, over everything the newest frame's replayed copies read.
+    if (!newest.valid || newest.commands.empty()) return Interpolated::None;
+    const CopyCommand& start = newest.start;
+    if (!start.clear_color || !start.clear_alpha || !start.clear_depth) return Interpolated::None;
+    for (const CopyCommand& c : newest.copies) {
+        if (!c.display && !c.refresh_on_replay) continue;
+        // The EFB lines and columns the copy shader loads (see load() in shaders.cpp).
+        int32_t x0 = c.x, x1 = c.x + static_cast<int32_t>(c.w);
+        int32_t y0 = c.y, y1 = c.y + static_cast<int32_t>(c.h);
+        if (c.params.mode[1] != 0) {
+            // Half size: the 2x2 boxes of the output, from the top left.
+            x1 = std::min<int32_t>(kEfbWidth, c.x + static_cast<int32_t>(c.out_w * 2));
+            y1 = c.y + static_cast<int32_t>(c.out_h * 2);
+            if ((c.params.mode[3] & 2) != 0) y1 = std::min(y1, c.y + static_cast<int32_t>(c.h));
+            y1 = std::min<int32_t>(kEfbHeight, y1);
+        } else if (!c.depth && !(c.display && scale_ > 1 && !options_.copy_filter)) {
+            // Vertical filter taps one line above and below, unless clamped to the source.
+            if (c.params.filter0[0] + c.params.filter0[1] != 0 && (c.params.mode[3] & 1) == 0) {
+                y0 = std::max(0, y0 - 1);
+            }
+            if (c.params.filter1[1] + c.params.filter1[2] != 0 && (c.params.mode[3] & 2) == 0) {
+                y1 = std::min<int32_t>(kEfbHeight, y1 + 1);
+            }
+        }
+        if (start.x > x0 || start.y > y0 || start.x + static_cast<int32_t>(start.w) < x1 ||
+            start.y + static_cast<int32_t>(start.h) < y1) {
+            return Interpolated::None;
+        }
+    }
     alpha = std::clamp(alpha, 0.0f, 1.0f);
+    if (alpha >= 1.0f && shown_alpha_ >= 1.0f) return Interpolated::Unchanged;
+    if (!replay_ready_) prepare_replay();
     // Motion blocks beyond what a uniform buffer holds are not moved (never seen in practice).
     bool moving = alpha < 1.0f && plan_.interpolated > 0 &&
                   plan_.motions.size() / kMotionSlots * motion_bytes_ <= kUniformBytes / 2;
@@ -1849,14 +1879,12 @@ VkRenderer::Interpolated VkRenderer::render_interpolated(float alpha) {
     target_ = &replay_efb_;
     replay_efb_.format = newest.initial_format;
     {
-        const CopyCommand& display = newest.copies.back();
         VkClearAttachment clears[2] = {};
         clears[0].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        clears[0].clearValue.color = {{display.clear_rgba[0] / 255.0f, display.clear_rgba[1] / 255.0f,
-                                       display.clear_rgba[2] / 255.0f,
-                                       display.no_alpha ? 1.0f : display.clear_rgba[3] / 255.0f}};
+        clears[0].clearValue.color = {{start.clear_rgba[0] / 255.0f, start.clear_rgba[1] / 255.0f,
+                                       start.clear_rgba[2] / 255.0f, start.no_alpha ? 1.0f : start.clear_rgba[3] / 255.0f}};
         clears[1].aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-        clears[1].clearValue.depthStencil = {display.clear_z, 0};
+        clears[1].clearValue.depthStencil = {start.clear_z, 0};
         ensure_render_pass();
         const VkClearRect rect{{{0, 0}, {efb_width(), efb_height()}}, 0, 1};
         vkCmdClearAttachments(frames_[frame_index_].draw, 2, clears, 1, &rect);
@@ -1908,10 +1936,24 @@ VkRenderer::Interpolated VkRenderer::render_interpolated(float alpha) {
 }
 
 bool VkRenderer::replay_finished() const {
-    const Frame& f = frames_[replay_slot_];
+    auto done = [this](const Frame& f) { return !f.pending || vkGetFenceStatus(device_, f.fence) == VK_SUCCESS; };
     // A slot submitted again since was waited for before it was reused.
-    if (f.serial != replay_serial_ || !f.pending) return true;
-    return vkGetFenceStatus(device_, f.fence) == VK_SUCCESS;
+    const Frame& replay = frames_[replay_slot_];
+    if (replay.serial == replay_serial_ && !done(replay)) return false;
+    // The next replay's closing flush() begins this slot, waiting for its fence.
+    if (!done(frames_[(frame_index_ + 1) % frames_.size()])) return false;
+    // A replay that fills the frame's uniform buffer flushes midway into a slot not checked
+    // above, so it must fit in what is left (an upper bound before prepare_replay()).
+    const Recording& newest = recordings_[(recording_ + kRecordingSlots - 1) % kRecordingSlots];
+    if (!newest.valid) return true;
+    const VkDeviceSize draw_bytes = (sizeof(DrawUniforms) + uniform_alignment_ - 1) & ~(uniform_alignment_ - 1);
+    VkDeviceSize motion_needed = std::min<VkDeviceSize>(newest.draws.size() * motion_bytes_, kUniformBytes / 2);
+    if (replay_ready_) {
+        motion_needed = plan_.motions.size() / kMotionSlots * motion_bytes_;
+        if (motion_needed > kUniformBytes / 2) motion_needed = 0;  // not moved (see render_interpolated())
+    }
+    const Frame& f = frames_[frame_index_];
+    return f.uniform_used + motion_needed + newest.uniforms.size() * draw_bytes <= f.uniforms.size;
 }
 
 void VkRenderer::invalidate_textures() {
@@ -2019,9 +2061,9 @@ bool VkRenderer::read_efb(std::vector<uint8_t>& rgba, std::string* error) {
     return ok;
 }
 
-bool VkRenderer::present(float aspect, std::string* error, bool* skipped) {
-    if (display_width_ == 0) return host_.present_clear(0, 0, 0, error, skipped);
-    return host_.present_image(display_.image, display_width_, display_height_, aspect, error, skipped);
+bool VkRenderer::present(float aspect, std::string* error, bool* skipped, bool wait) {
+    if (display_width_ == 0) return host_.present_clear(0, 0, 0, error, skipped, wait);
+    return host_.present_image(display_.image, display_width_, display_height_, aspect, error, skipped, wait);
 }
 
 }  // namespace redshell::gx

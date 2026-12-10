@@ -331,21 +331,30 @@ void VkHost::destroy_swapchain() {
     command_buffer_ = VK_NULL_HANDLE;
     swapchain_ = VK_NULL_HANDLE;
     images_.clear();
+    rebuild_swapchain_ = false;
 }
 
-bool VkHost::begin_frame(uint32_t* index, bool* skipped, std::string* error) {
+bool VkHost::present_ready() const {
+    return !rebuild_swapchain_ && swapchain_ != VK_NULL_HANDLE && frame_fence_ != VK_NULL_HANDLE &&
+           vkGetFenceStatus(device_, frame_fence_) == VK_SUCCESS;
+}
+
+bool VkHost::begin_frame(uint32_t* index, bool* skipped, std::string* error, bool wait) {
     *skipped = true;
     if (!window_) return fail("presenting requires a window", error);
-    if (!swapchain_) {
+    if (!wait && !present_ready()) return true;
+    if (!swapchain_ || rebuild_swapchain_) {
         destroy_swapchain();
         if (!create_swapchain(error)) return false;
         if (!swapchain_) return true;  // still minimized
     }
     vkWaitForFences(device_, 1, &frame_fence_, VK_TRUE, UINT64_MAX);
-    last_acquire_ = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, image_available_, VK_NULL_HANDLE, index);
+    last_acquire_ =
+        vkAcquireNextImageKHR(device_, swapchain_, wait ? UINT64_MAX : 0, image_available_, VK_NULL_HANDLE, index);
+    if (last_acquire_ == VK_TIMEOUT || last_acquire_ == VK_NOT_READY) return true;
     if (last_acquire_ == VK_ERROR_OUT_OF_DATE_KHR) {
-        destroy_swapchain();
-        return true;  // recreated on the next call
+        if (wait) destroy_swapchain();
+        return true;  // recreated on the next call that waits
     }
     if (last_acquire_ != VK_SUBOPTIMAL_KHR && !check(last_acquire_, "vkAcquireNextImageKHR", error)) return false;
     vkResetFences(device_, 1, &frame_fence_);
@@ -368,7 +377,7 @@ bool VkHost::begin_frame(uint32_t* index, bool* skipped, std::string* error) {
     return true;
 }
 
-bool VkHost::end_frame(uint32_t index, VkResult acquired, std::string* error) {
+bool VkHost::end_frame(uint32_t index, VkResult acquired, bool* skipped, std::string* error, bool wait) {
     VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.image = images_[index];
@@ -403,30 +412,38 @@ bool VkHost::end_frame(uint32_t index, VkResult acquired, std::string* error) {
     present.pImageIndices = &index;
     const VkResult presented = vkQueuePresentKHR(queue_, &present);
     if (acquired == VK_SUBOPTIMAL_KHR || presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR) {
-        // Present has already queued the frame; rebuild the swapchain before the next one.
-        destroy_swapchain();
+        // Rebuild the swapchain before the next frame. An out of date one did not take this one.
+        if (skipped) *skipped = presented == VK_ERROR_OUT_OF_DATE_KHR;
+        if (wait) {
+            destroy_swapchain();
+        } else {
+            rebuild_swapchain_ = true;
+        }
         return true;
     }
     return check(presented, "vkQueuePresentKHR", error);
 }
 
-bool VkHost::present_clear(float r, float g, float b, std::string* error, bool* skipped) {
+bool VkHost::present_clear(float r, float g, float b, std::string* error, bool* skipped, bool wait) {
     uint32_t index = 0;
     bool nothing = false;
-    const bool ok = begin_frame(&index, &nothing, error);
+    const bool ok = begin_frame(&index, &nothing, error, wait);
     if (skipped) *skipped = ok && nothing;
     if (!ok || nothing) return ok;
     const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     const VkClearColorValue color{{r, g, b, 1.0f}};
     vkCmdClearColorImage(command_buffer_, images_[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
-    return end_frame(index, last_acquire_, error);
+    bool end_skipped = false;
+    const bool presented = end_frame(index, last_acquire_, &end_skipped, error, wait);
+    if (skipped) *skipped = presented && end_skipped;
+    return presented;
 }
 
 bool VkHost::present_image(VkImage image, uint32_t width, uint32_t height, float aspect, std::string* error,
-                           bool* skipped) {
+                           bool* skipped, bool wait) {
     uint32_t index = 0;
     bool nothing = false;
-    const bool ok = begin_frame(&index, &nothing, error);
+    const bool ok = begin_frame(&index, &nothing, error, wait);
     if (skipped) *skipped = ok && nothing;
     if (!ok || nothing) return ok;
     const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -458,7 +475,10 @@ bool VkHost::present_image(VkImage image, uint32_t width, uint32_t height, float
         vkCmdBlitImage(command_buffer_, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, images_[index],
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
     }
-    return end_frame(index, last_acquire_, error);
+    bool end_skipped = false;
+    const bool presented = end_frame(index, last_acquire_, &end_skipped, error, wait);
+    if (skipped) *skipped = presented && end_skipped;
+    return presented;
 }
 
 void VkHost::set_title(const std::string& title) {

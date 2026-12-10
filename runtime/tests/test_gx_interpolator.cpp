@@ -394,12 +394,42 @@ TEST(GxInterpolator, RepeatedObjectsPairByPositionNotByDrawOrder) {
     EXPECT_EQ(match_draws(scene(0, {0, 6}), scene(0, {-6, 0, 6})), (std::vector<int32_t>{0, -1, 1, 2}));
 
     // Parts that move together (the wheels of a kart, close to each other) keep their order.
+    // The track (two pieces, so the camera is theirs) stands still; the kart's body moves
+    // with its wheels.
     std::vector<DrawMotion> wheels_prev, wheels_curr;
+    for (const uint64_t key : {1, 3}) {
+        wheels_prev.push_back(perspective_draw(0, 0, 0, -20));
+        wheels_prev.back().key = key;
+        wheels_curr.push_back(wheels_prev.back());
+    }
+    wheels_prev.push_back(perspective_draw(0, 0, 0, -20));
+    wheels_curr.push_back(perspective_draw(30, 1.5f, 0, -20));
+    wheels_prev.back().key = wheels_curr.back().key = 2;
     for (const float x : {-1.0f, 1.0f, -1.0f, 1.0f}) {
         wheels_prev.push_back(perspective_draw(0, x, 0, -20));
         wheels_curr.push_back(perspective_draw(30, x + 1.5f, 0, -20));
     }
-    EXPECT_EQ(match_draws(wheels_prev, wheels_curr), (std::vector<int32_t>{0, 1, 2, 3}));
+    EXPECT_EQ(match_draws(wheels_prev, wheels_curr), (std::vector<int32_t>{0, 1, 2, 3, 4, 5, 6}));
+}
+
+// One row of boxes culled and another revealed further on, as many and moving alike in
+// draw order, are different boxes: nothing else moved with them, so none pair up.
+TEST(GxInterpolator, DisjointRowsOfObjectsStayUnpaired) {
+    // Two objects of another key, far away, that moved just as far.
+    auto with_movers = [](std::vector<DrawMotion> draws, float camera_x, float moved) {
+        for (const float x : {40.0f, 60.0f}) {
+            draws.push_back(perspective_draw(0, camera_x + x + moved, 0, -20));
+            draws.back().key = 5;
+        }
+        return draws;
+    };
+    for (const float camera_x : {0.0f, 4.0f}) {
+        const std::vector<DrawMotion> prev = boxes_scene(0, {-3, 0}), curr = boxes_scene(camera_x, {3, 6});
+        EXPECT_EQ(match_draws(prev, curr), (std::vector<int32_t>{0, -1, -1})) << camera_x;
+        EXPECT_EQ(match_draws(with_movers(prev, 0, 0), with_movers(curr, camera_x, 6)),
+                  (std::vector<int32_t>{0, -1, -1, 3, 4}))
+            << camera_x;
+    }
 }
 
 // A row of boxes as often in both frames, the first culled and a new one entering at the
@@ -421,6 +451,10 @@ TEST(GxInterpolator, WheelsOfKartsAtDifferentSpeedsAllPair) {
     prev[0].key = curr[0].key = 1;  // the track: the camera stands still
     for (size_t kart = 0; kart < std::size(speeds); ++kart) {
         const float x = -12.0f + 10.0f * kart;
+        // The body, a key the karts share, moving with its wheels.
+        prev.push_back(perspective_draw(0, x, 0, -30));
+        curr.push_back(perspective_draw(30, x + speeds[kart], 0, -30));
+        prev.back().key = curr.back().key = 2;
         for (const float wx : {1.5f, -1.5f}) {
             for (const float wz : {-1.0f, 1.0f}) {
                 prev.push_back(perspective_draw(0, x + wx, 0, -30 + wz));

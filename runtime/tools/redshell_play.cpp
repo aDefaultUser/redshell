@@ -326,15 +326,16 @@ int main(int argc, char** argv) {
     bool behind = false;
     Clock::time_point guest_start = Clock::now();
 
-    // Shows the display image; false when nothing reached the window (minimized, or an error).
-    auto present = [&] {
+    // Shows the display image; false when nothing reached the window (minimized, or an
+    // error, or without `wait` the GPU or swapchain was busy).
+    auto present = [&](bool wait) {
         std::string present_error;
         bool skipped = false;
-        if (!renderer.present(*args.aspect, &present_error, &skipped)) {
+        if (!renderer.present(*args.aspect, &present_error, &skipped, wait)) {
             std::fprintf(stderr, "[play] present failed: %s\n", present_error.c_str());
             return false;
         }
-        hidden = skipped;
+        if (wait) hidden = skipped;  // a busy skip is not a minimized window
         if (skipped) return false;
         ++presents;
         ++total_presents;
@@ -358,12 +359,12 @@ int main(int argc, char** argv) {
     };
     enum class Shown { Presented, NotRendered, PresentFailed };
     // Renders the frame interpolated for `start` and presents it.
-    auto present_interpolated = [&](double start) {
+    auto present_interpolated = [&](double start, bool wait) {
         using Interpolated = gx::VkRenderer::Interpolated;
-        if (renderer.render_interpolated(static_cast<float>(timeline.alpha(start))) != Interpolated::Rendered) {
-            return Shown::NotRendered;
-        }
-        if (!present()) return Shown::PresentFailed;
+        const float alpha = static_cast<float>(timeline.alpha(start));
+        if (renderer.render_interpolated(alpha) != Interpolated::Rendered) return Shown::NotRendered;
+        if (!present(wait)) return Shown::PresentFailed;
+        if (alpha >= 1.0f) showing_newest = true;
         presented_frame = newest_frame;
         schedule.presented();
         replay_cost = seconds(Clock::now()) - start;
@@ -381,9 +382,9 @@ int main(int argc, char** argv) {
         if (behind || guest_presenting + replay_cost > interval_seconds - guest_seconds - kGuestMargin) return;
         const double now = seconds(Clock::now());
         if (schedule.due(now) > now) return;
-        // Never wait for the GPU here: the guest would stall with it.
-        if (!renderer.replay_finished()) return;
-        const Shown shown = present_interpolated(now);
+        // Never wait for the GPU or the swapchain here: the guest would stall with them.
+        if (!renderer.replay_finished() || !host.present_ready()) return;
+        const Shown shown = present_interpolated(now, false);
         between_failed = shown == Shown::PresentFailed;
         between_idle = shown == Shown::NotRendered;
         guest_presenting += seconds(Clock::now()) - now;
@@ -414,7 +415,7 @@ int main(int argc, char** argv) {
         note_new_frame();
 
         if (!args.rate.interpolate) {
-            present();
+            present(true);
         } else {
             // Frames until the next retrace is due, each further along from the game's
             // previous frame to its newest. The newest as the game drew it is shown once
@@ -425,19 +426,24 @@ int main(int argc, char** argv) {
                 const double now = seconds(Clock::now());
                 const double due = std::max(schedule.due(now), now);
                 if (due > now && due >= next_retrace) break;  // the next present falls in a later retrace
-                const bool unseen = presented_frame != newest_frame;
+                // The newest frame as drawn is owed unless a later pose of it can still be
+                // interpolated in time (so the window never stays on an intermediate pose).
+                const bool need_newest = !showing_newest && (presented_frame != newest_frame || hidden ||
+                                                             !timeline.interpolating() || timeline.alpha(due) >= 1.0);
                 const bool interpolate =
                     !showing_newest && !hidden && timeline.interpolating() && due + replay_cost < next_retrace;
-                if (!interpolate && !unseen) break;  // nothing new to show in time
+                if (!interpolate && !need_newest) break;  // nothing new to show in time
                 std::this_thread::sleep_until(time_point(due));
                 if (interpolate) {
-                    const Shown shown = present_interpolated(seconds(Clock::now()));
+                    const Shown shown = present_interpolated(seconds(Clock::now()), true);
                     if (shown == Shown::Presented) continue;
                     if (shown == Shown::PresentFailed) break;  // minimized or failed: try again at the next retrace
                 }
-                if (!unseen) break;
+                // Nothing (more) to interpolate, and a skipped present may have left an
+                // intermediate pose in the display image: show the newest frame as drawn.
+                renderer.render_interpolated(1.0f);
+                if (!present(true)) break;  // minimized or failed: try again at the next retrace
                 showing_newest = true;
-                if (!present()) break;  // minimized or failed: try again at the next retrace
                 presented_frame = newest_frame;
                 schedule.presented();
             }

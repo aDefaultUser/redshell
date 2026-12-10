@@ -55,14 +55,17 @@ public:
     // Pumps SDL events, passing each to `handler`; returns false once the window has been closed.
     bool poll_events(const std::function<void(const SDL_Event&)>& handler = {});
     // Clears the next swapchain image to the given color and presents it. `skipped`, if
-    // given, is set when there was nothing to present to (minimized, out of date).
-    bool present_clear(float r, float g, float b, std::string* error, bool* skipped = nullptr);
+    // given, is set when nothing reached the window (minimized, out of date), or, without
+    // `wait`, when no swapchain image is free right now.
+    bool present_clear(float r, float g, float b, std::string* error, bool* skipped = nullptr, bool wait = true);
     // Scales `image` (in TRANSFER_SRC_OPTIMAL, `width` x `height` used) into the window
     // at `aspect` (width / height), letterboxed or pillarboxed on black, and presents it.
     // Work that wrote the image must have been submitted to queue() before. `skipped` as
     // for present_clear().
     bool present_image(VkImage image, uint32_t width, uint32_t height, float aspect, std::string* error,
-                       bool* skipped = nullptr);
+                       bool* skipped = nullptr, bool wait = true);
+    // Whether the last present has finished on the GPU: the next one would not wait for it.
+    bool present_ready() const;
     SDL_Window* window() const { return window_; }
 
     VkInstance instance() const { return instance_; }
@@ -91,10 +94,15 @@ private:
     bool create_swapchain(std::string* error);
     bool create_swapchain_resources(std::string* error);
     void destroy_swapchain();
-    // Acquires a swapchain image and begins its command buffer; false (no error) when
-    // there is nothing to draw to right now (minimized, out of date).
-    bool begin_frame(uint32_t* index, bool* skipped, std::string* error);
-    bool end_frame(uint32_t index, VkResult acquired, std::string* error);
+    // Acquires a swapchain image and begins its command buffer; `skipped` (no error) when
+    // there is nothing to draw to right now (minimized, out of date). Without `wait` it
+    // also skips instead of waiting for the last present or a free image, and leaves
+    // rebuilding the swapchain to the next call that waits.
+    bool begin_frame(uint32_t* index, bool* skipped, std::string* error, bool wait = true);
+    // Submits and presents; `skipped` (no error) when the swapchain was out of date and the
+    // image was not presented. Without `wait`, a swapchain that needs rebuilding is only
+    // flagged, so the rebuild's vkDeviceWaitIdle happens in the next begin_frame that waits.
+    bool end_frame(uint32_t index, VkResult acquired, bool* skipped, std::string* error, bool wait = true);
 
     SDL_Window* window_ = nullptr;
     bool sdl_initialized_ = false;
@@ -121,6 +129,7 @@ private:
     std::vector<VkSemaphore> render_finished_;  // one per swapchain image
     VkFence frame_fence_ = VK_NULL_HANDLE;
     VkResult last_acquire_ = VK_SUCCESS;
+    bool rebuild_swapchain_ = false;
     PresentMode preferred_present_mode_ = PresentMode::Fifo;
     VkPresentModeKHR present_mode_ = VK_PRESENT_MODE_FIFO_KHR;
 };

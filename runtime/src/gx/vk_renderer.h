@@ -77,8 +77,8 @@ public:
     // The EFB color buffer, as RGBA8 rows (efb_width() x efb_height()).
     bool read_efb(std::vector<uint8_t>& rgba, std::string* error);
     // Shows the last display copy in the host window at `aspect` (width / height);
-    // `skipped` as for VkHost::present_image().
-    bool present(float aspect, std::string* error, bool* skipped = nullptr);
+    // `skipped` and `wait` as for VkHost::present_image().
+    bool present(float aspect, std::string* error, bool* skipped = nullptr, bool wait = true);
 
     // Records every frame from the next display copy on, for render_interpolated().
     void set_interpolation(bool enabled);
@@ -92,7 +92,9 @@ public:
     Interpolated render_interpolated(float alpha);
     // Recorded frames completed so far (each display copy completes one).
     uint64_t recorded_frames() const { return stats_.recorded_frames; }
-    // Whether the GPU has finished the last replay: another one would not queue up behind it.
+    // Whether another replay would run without waiting on the GPU: the last replay and the
+    // frame slot a replay's closing flush() reuses have both finished, and the replay fits
+    // in the current frame's uniform buffer (so it flushes only at its end).
     bool replay_finished() const;
 
     uint32_t scale() const { return scale_; }
@@ -156,6 +158,9 @@ private:
         uint32_t marker = 0;
         bool sampled_layout = false;  // SHADER_READ_ONLY (else not yet written)
         uint64_t used_frame = 0;
+        // The recording (recording_serial_) that last sampled it from an earlier frame: a
+        // replay of it samples this image, so copies made meanwhile go to a new one.
+        uint64_t pinned_serial = 0;
     };
     struct Binding {
         VkImageView view;
@@ -197,8 +202,8 @@ private:
         bool clear_color = false, clear_alpha = false, clear_depth = false, no_alpha = false;
         uint8_t clear_rgba[4] = {};
         float clear_z = 0;
-        // Recorded texture copies: replays redo it, because a later draw of the frame
-        // samples it or an earlier copy of the frame to the same destination was redone.
+        // Recorded texture copies: replays redo it (into a target of their own), because a
+        // later draw of the frame samples it.
         bool refresh_on_replay = false;
     };
     // The vertex shader's motion corrections (binding 1 of the uniform set).
@@ -236,11 +241,12 @@ private:
         size_t chunk = 0;
         VkDeviceSize chunk_used = 0;
         std::vector<Image> keepalive;  // images retired while the recording may use them
-        // Its display copy clears color, alpha and depth: a replay starts from an EFB
-        // cleared the same way, as the guest started the frame wherever it is shown.
-        // Overscan drawn outside the copied rectangle (608x456 of a 640x480 viewport, say)
-        // is drawn over again, but nothing shows it.
-        bool ends_cleared = false;
+        // The display copy that ended the frame before, whose clear started this one. When
+        // it cleared color, alpha and depth over the rectangle this frame's display copy
+        // shows, a replay starts from an EFB cleared the same way. Overscan drawn outside
+        // the copied rectangle (608x456 of a 640x480 viewport, say) is drawn over again,
+        // but nothing shows it.
+        CopyCommand start;
         bool valid = false;
         uint64_t read_serial = 0;  // the last submission that drew from its vertex chunks
     };
@@ -310,8 +316,8 @@ private:
     // A draw of the frame being recorded samples the texture copy at `address`; returns
     // the index of that copy in the recording, or -1 when the frame has not made it.
     int32_t mark_copy_sampled(uint32_t address);
-    // Ends the current recording (at a display copy) and starts the next one.
-    void finish_recording();
+    // Ends the current recording at `display`, its display copy, and starts the next one.
+    void finish_recording(const CopyCommand& display);
     VkRect2D scaled(int32_t x, int32_t y, uint32_t w, uint32_t h) const;
 
     void begin_frame();
@@ -411,6 +417,7 @@ private:
     bool replaying_ = false;
     std::array<Recording, kRecordingSlots> recordings_;
     size_t recording_ = 0;  // the slot being recorded; the newest is the one before it, then the previous
+    uint64_t recording_serial_ = 1;  // of the recording being made (one per display copy)
     // A step of a replay of the newest frame: a run of draws that go out as one (same
     // state and motion, vertices one after the other), an EFB copy or a format change.
     struct ReplayStep {

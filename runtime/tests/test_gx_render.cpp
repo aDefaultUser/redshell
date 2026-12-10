@@ -222,12 +222,13 @@ protected:
         EXPECT_TRUE(renderer->read_display(frame, &error)) << error;
         return frame.empty() ? 0 : efb_pixel(frame, x, y, renderer->display_width());
     }
-    // A display copy of the whole EFB that clears it to black and far depth, or
-    // (`clear_depth` false) leaves the depth alone, or (`clear` false) clears nothing.
-    static void display_copy(Stream& s, bool clear_depth = true, bool clear = true) {
-        s.bp(bp::kClearAR, 0);
-        s.bp(bp::kClearGB, 0);
-        s.bp(bp::kClearZ, 0xFFFFFF);
+    // A display copy of the whole EFB that clears it to `rgba` (black) and depth `z` (far),
+    // or (`clear_depth` false) leaves the depth alone, or (`clear` false) clears nothing.
+    static void display_copy(Stream& s, bool clear_depth = true, bool clear = true, uint32_t rgba = 0,
+                             uint32_t z = 0xFFFFFF) {
+        s.bp(bp::kClearAR, (rgba & 0xFF) << 8 | rgba >> 24);
+        s.bp(bp::kClearGB, (rgba >> 16 & 0xFF) << 8 | (rgba >> 8 & 0xFF));
+        s.bp(bp::kClearZ, z);
         s.bp(bp::kBlendMode, 0x18);
         s.bp(bp::kZMode, clear_depth ? 1u << 4 : 0);
         s.bp(bp::kCopySource, 0);
@@ -590,8 +591,8 @@ TEST_F(GxGpu, InterpolatedFramesLeaveCopiesForLaterFramesAsDrawn) {
 }
 
 // A frame copies the square to a texture, shows it, then copies a green square to the
-// same destination for the next frame. Replays redo the first copy, so they must redo
-// the second as well: the next frame has to find green there, not the in-between pose.
+// same destination for the next frame. Replays redo the first copy into a target of
+// their own, so the next frame still finds green there, not the in-between pose.
 TEST_F(GxGpu, InterpolatedFramesRedoLaterCopiesToARefreshedDestination) {
     renderer->set_interpolation(true);
     auto copy_square = [](Stream& s) {
@@ -631,8 +632,56 @@ TEST_F(GxGpu, InterpolatedFramesRedoLaterCopiesToARefreshedDestination) {
     EXPECT_EQ(display_pixel(40, 264) >> 8, 0x00FF00u);
 }
 
-// A replay starts from the EFB the newest frame left, which is only known when its
-// display copy cleared the color, alpha and depth it shows.
+// A frame samples a texture copy the frame before it made, and the next frame copies
+// green to the same place before a replay of the first: the replay still samples red.
+TEST_F(GxGpu, ReplaysSampleCopiesOfEarlierFramesAsTheyWere) {
+    renderer->set_interpolation(true);
+    auto copy_square = [](Stream& s) {
+        s.bp(bp::kCopySource, 304u | 248u << 10);
+        s.bp(bp::kCopySize, 31u | 31u << 10);
+        s.bp(bp::kCopyDest, 0x00100000 >> 5);
+        s.bp(bp::kCopyExecute, 6u << 4);  // RGBA8 texture copy, no clear
+    };
+    auto show_copy = [](Stream& s) {
+        setup(s);
+        texture_stage(s, 0x00100000, 32, 32);
+        s.bp(0xC0, 0x8FFF8);  // color: d = texture color
+        s.bp(0xC1, 0x8FFC0);  // alpha: d = texture alpha
+        quad(s, -1.0f, -0.5f, 0xFFFFFFFF);
+    };
+    Stream s;
+    display_copy(s);  // starts the recording
+    setup(s);
+    perspective_quad(s, -2.0f, 0x0000FFFF);
+    setup(s);
+    quad(s, -0.1f, 0.1f, 0xFF0000FF);  // GX columns 288-351, over the copied square
+    copy_square(s);
+    display_copy(s);
+    setup(s);
+    perspective_quad(s, 2.0f, 0x0000FFFF);
+    show_copy(s);
+    display_copy(s);
+    run(s);
+    EXPECT_EQ(display_pixel(40, 264) >> 8, 0xFF0000u);
+
+    Stream next;
+    setup(next);
+    quad(next, -0.1f, 0.1f, 0x00FF00FF);
+    copy_square(next);  // as big as the red one
+    run(next);
+    ASSERT_EQ(renderer->render_interpolated(0.5f), VkRenderer::Interpolated::Rendered);
+    EXPECT_EQ(display_pixel(320, 264) >> 8, 0x0000FFu);  // the quad, halfway
+    EXPECT_EQ(display_pixel(40, 264) >> 8, 0xFF0000u);
+
+    Stream rest;
+    show_copy(rest);
+    display_copy(rest);
+    run(rest);
+    EXPECT_EQ(display_pixel(40, 264) >> 8, 0x00FF00u);
+}
+
+// A replay starts from the EFB the newest frame started with, which is only known when
+// the display copy before it cleared the color, alpha and depth it shows.
 TEST_F(GxGpu, FramesNotClearedByTheirDisplayCopyAreNotReplayed) {
     struct Case {
         const char* name;
@@ -651,6 +700,100 @@ TEST_F(GxGpu, FramesNotClearedByTheirDisplayCopyAreNotReplayed) {
         EXPECT_EQ(renderer->recorded_frames(), 2u) << c.name;
         EXPECT_EQ(renderer->render_interpolated(0.5f), VkRenderer::Interpolated::None) << c.name;
     }
+}
+
+// A replay starts from the clear of the display copy before the newest frame, not from
+// the one that ends it.
+TEST_F(GxGpu, ReplaysStartFromTheClearThatStartedTheFrame) {
+    auto depth_tested_quad = [](Stream& s, float x) {
+        setup(s);
+        s.bp(bp::kZMode, 1u | 3u << 1 | 1u << 4);  // less or equal, with updates
+        perspective_quad(s, x, 0xFF0000FF);
+    };
+    // Frame 2 starts from blue at far depth and ends clearing to green at near depth.
+    renderer->set_interpolation(true);
+    Stream s;
+    display_copy(s);  // starts the recording
+    depth_tested_quad(s, -2.0f);
+    display_copy(s, true, true, 0x0000FFFF, 0xFFFFFF);
+    depth_tested_quad(s, 2.0f);
+    display_copy(s, true, true, 0x00FF00FF, 0);
+    run(s);
+    const uint32_t background = display_pixel(40, 264), quad = display_pixel(384, 264);
+    EXPECT_EQ(background >> 8, 0x0000FFu);
+    EXPECT_EQ(quad >> 8, 0xFF0000u);
+    ASSERT_EQ(renderer->render_interpolated(0.5f), VkRenderer::Interpolated::Rendered);
+    EXPECT_EQ(display_pixel(40, 264), background);
+    EXPECT_EQ(display_pixel(320, 264), quad);  // halfway
+    ASSERT_EQ(renderer->render_interpolated(1.0f), VkRenderer::Interpolated::Rendered);
+    EXPECT_EQ(display_pixel(40, 264), background);
+    EXPECT_EQ(display_pixel(384, 264), quad);
+
+    // Frame 2 starts from whatever frame 1 left: it is not replayed.
+    rebuild(1);
+    renderer->set_interpolation(true);
+    Stream unknown;
+    display_copy(unknown);
+    depth_tested_quad(unknown, -2.0f);
+    display_copy(unknown, true, false);
+    depth_tested_quad(unknown, 2.0f);
+    display_copy(unknown);
+    run(unknown);
+    EXPECT_EQ(renderer->recorded_frames(), 2u);
+    EXPECT_EQ(renderer->render_interpolated(0.5f), VkRenderer::Interpolated::None);
+}
+
+// The clear that starts a replay must cover every EFB line its copies read, not only the
+// lines the display copy shows: (a) a sampled texture copy from below the cleared top
+// half, and (b) a display copy whose deflicker filter reads the line above it.
+TEST_F(GxGpu, ReplaysNeedAClearOverEverythingTheirCopiesRead) {
+    // A display copy of GX lines `y` to `y + h - 1` that clears them to black at far depth.
+    auto display_lines = [](Stream& s, uint32_t y, uint32_t h) {
+        s.bp(bp::kClearAR, 0);
+        s.bp(bp::kClearGB, 0);
+        s.bp(bp::kClearZ, 0xFFFFFF);
+        s.bp(bp::kBlendMode, 0x18);
+        s.bp(bp::kZMode, 1u << 4);
+        s.bp(bp::kCopySource, y << 10);
+        s.bp(bp::kCopySize, (kEfbWidth - 1) | (h - 1) << 10);
+        s.bp(bp::kCopyYScale, 256);
+        s.bp(bp::kCopyExecute, 1u << 14 | 1u << 11);  // no clamping to the source lines
+        s.bp(bp::kZMode, 0);
+    };
+
+    renderer->set_interpolation(true);
+    for (const float x : {0.0f, -2.0f, 2.0f}) {
+        Stream s;
+        setup(s);
+        perspective_quad(s, x, 0xFF0000FF);
+        s.bp(bp::kCopySource, 300u << 10);
+        s.bp(bp::kCopySize, 31u | 31u << 10);
+        s.bp(bp::kCopyDest, 0x00100000 >> 5);
+        s.bp(bp::kCopyExecute, 6u << 4);  // RGBA8 texture copy of GX lines 300-331, no clear
+        setup(s);
+        texture_stage(s, 0x00100000, 32, 32);
+        s.bp(0xC0, 0x8FFF8);  // color: d = texture color
+        s.bp(0xC1, 0x8FFC0);  // alpha: d = texture alpha
+        quad(s, -1.0f, -0.5f, 0xFFFFFFFF);
+        display_lines(s, 0, 264);
+        run(s);
+    }
+    ASSERT_EQ(renderer->recorded_frames(), 2u);
+    EXPECT_EQ(renderer->render_interpolated(0.5f), VkRenderer::Interpolated::None);
+
+    rebuild(1);
+    renderer->set_interpolation(true);
+    for (const float x : {0.0f, -2.0f, 2.0f}) {
+        Stream s;
+        setup(s);
+        perspective_quad(s, x, 0xFF0000FF);
+        s.bp(bp::kCopyFilter0, 8u | 56u << 18);  // taps 0 (the line above) and 3 (the line)
+        s.bp(bp::kCopyFilter1, 0);
+        display_lines(s, 1, 263);
+        run(s);
+    }
+    ASSERT_EQ(renderer->recorded_frames(), 2u);
+    EXPECT_EQ(renderer->render_interpolated(0.5f), VkRenderer::Interpolated::None);
 }
 
 // A triangle strip of `count` vertices zigzagging over the whole EFB: at about 150

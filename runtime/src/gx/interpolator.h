@@ -45,7 +45,8 @@ void interpolate_matrix(const float from[12], const float to[12], float alpha, f
 // depth sorting shift the order of identical objects, and pairing neighbors would blend
 // between them. When it is drawn as often in both frames and no draw stands where
 // another one was, runs of draws that order pairs alike (the wheels of each kart, which
-// can travel further than their spacing) pair by order of occurrence instead.
+// can travel further than their spacing) pair by order of occurrence instead, provided a
+// paired draw of another key moves alike beside them (the kart's body).
 std::vector<int32_t> match_draws(std::span<const DrawMotion> prev, std::span<const DrawMotion> curr);
 
 // A 3x4 matrix split into rotation (quaternion x, y, z, w), per-axis scale and translation.

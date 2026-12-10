@@ -400,21 +400,53 @@ bool shifted_in_place(const std::vector<Vec3>& from, const std::vector<Vec3>& to
     return false;
 }
 
+// A paired draw of a key: where it stands in the newer frame's eye space and how far it
+// moved there, the camera's motion taken out.
+struct PairedMotion {
+    uint64_t key;
+    Vec3 position, displacement;
+};
+
 // Pairs runs of consecutive draws by order of occurrence where that moves the draws of a
 // run alike (the wheels of one kart): each run's displacements stay within half the gap
 // to a neighbor of its first one's. Several karts sharing a key move at their own speeds,
-// fast enough that a wheel can end up nearer another's old place than its own. Draws
+// fast enough that a wheel can end up nearer another's old place than its own. A run
+// needs a draw of another key in `paired` moving alike beside it (the kart's body):
+// otherwise it may be a row of objects leaving the view and another entering it. Draws
 // outside such runs keep their nearest pairs, unless a run took their counterpart.
 // `from` and `to` have the same size.
 void pair_moving_runs(const std::vector<Vec3>& from, const std::vector<Vec3>& to, const std::vector<double>& to_gaps,
-                      std::vector<int32_t>& pairing) {
+                      uint64_t key, const std::vector<PairedMotion>& paired, std::vector<int32_t>& pairing) {
     auto displacement = [&](size_t k) { return Vec3{to[k][0] - from[k][0], to[k][1] - from[k][1], to[k][2] - from[k][2]}; };
+    auto supported = [&](size_t start, size_t end, const Vec3& motion, double gap) {
+        Vec3 run_center{};
+        for (size_t k = start; k < end; ++k) {
+            for (int i = 0; i < 3; ++i) run_center[i] += to[k][i] / static_cast<double>(end - start);
+        }
+        double run_radius = 0;
+        for (size_t k = start; k < end; ++k) run_radius = std::max(run_radius, distance(to[k], run_center));
+        const double reach = std::max(2.0 * run_radius, 2.0 * gap);
+        return std::any_of(paired.begin(), paired.end(), [&](const PairedMotion& p) {
+            return p.key != key && distance(p.displacement, motion) < 0.5 * gap &&
+                   length3(p.displacement.data()) > kStationary * gap && distance(p.position, run_center) <= reach;
+        });
+    };
     std::vector<uint8_t> in_run(to.size(), 0);
     for (size_t start = 0; start < to.size();) {
         const Vec3 first = displacement(start);
         size_t end = start + 1;
         while (end < to.size() && distance(displacement(end), first) < 0.5 * to_gaps[end]) ++end;
-        if (end - start >= 2) std::fill(in_run.begin() + start, in_run.begin() + end, 1);
+        double gap = INFINITY;
+        bool finite_gaps = true;
+        for (size_t k = start; k < end; ++k) {
+            gap = std::min(gap, to_gaps[k]);
+            finite_gaps = finite_gaps && std::isfinite(to_gaps[k]);
+        }
+        const double moved = length3(first.data());
+        if (end - start >= 2 && finite_gaps && std::isfinite(moved) && moved > kStationary * gap &&
+            supported(start, end, first, gap)) {
+            std::fill(in_run.begin() + start, in_run.begin() + end, 1);
+        }
         start = end;
     }
     for (size_t k = 0; k < to.size(); ++k) {
@@ -480,11 +512,27 @@ std::vector<int32_t> match_draws(std::span<const DrawMotion> prev, std::span<con
         }
     }
 
+    // How every pair moved, the camera's motion taken out: evidence for pair_moving_runs().
+    std::vector<PairedMotion> paired;
+    auto record = [&](uint64_t key, const Vec3& from, const Vec3& to) {
+        const Vec3 moved{to[0] - from[0], to[1] - from[1], to[2] - from[2]};
+        if (std::isfinite(length3(moved.data()))) paired.push_back({key, to, moved});
+    };
+    for (size_t j = 0; j < curr.size(); ++j) {
+        if (matches[j] >= 0) record(curr[j].key, transform_point(camera_motion, center(prev[matches[j]])), center(curr[j]));
+    }
+
     // Repeated keys (item boxes, wheels, crowds) pair up by position: their draw order
     // follows culling and depth sorting, which can shift or reorder it between frames.
-    std::vector<Vec3> from, to;
-    std::vector<double> from_gap, to_gap;
-    std::vector<int32_t> pairing;
+    struct Spatial {
+        uint64_t key;
+        const Group* group;
+        std::vector<Vec3> from, to;
+        std::vector<double> to_gap;
+        std::vector<int32_t> pairing;
+    };
+    std::vector<Spatial> spatial;
+    std::vector<double> from_gap;
     for (const auto& [key, group] : groups) {
         const size_t n = group.prev.size(), m = group.curr.size();
         if (n == 0 || m == 0 || (n == 1 && m == 1)) continue;
@@ -496,18 +544,26 @@ std::vector<int32_t> match_draws(std::span<const DrawMotion> prev, std::span<con
             continue;
         }
         // Positions in the newer frame's eye space; the older ones moved along with the camera.
-        from.resize(n);
-        to.resize(m);
-        for (size_t k = 0; k < n; ++k) from[k] = transform_point(camera_motion, center(prev[group.prev[k]]));
-        for (size_t k = 0; k < m; ++k) to[k] = center(curr[group.curr[k]]);
-        nearest_gaps(from, from_gap);
-        nearest_gaps(to, to_gap);
-        pairing.assign(m, -1);
-        pair_nearest(from, to, from_gap, to_gap, pairing);
-        if (n == m && !shifted_in_place(from, to, to_gap, pairing)) pair_moving_runs(from, to, to_gap, pairing);
+        Spatial& s = spatial.emplace_back(Spatial{key, &group, std::vector<Vec3>(n), std::vector<Vec3>(m), {}, {}});
+        for (size_t k = 0; k < n; ++k) s.from[k] = transform_point(camera_motion, center(prev[group.prev[k]]));
+        for (size_t k = 0; k < m; ++k) s.to[k] = center(curr[group.curr[k]]);
+        nearest_gaps(s.from, from_gap);
+        nearest_gaps(s.to, s.to_gap);
+        s.pairing.assign(m, -1);
+        pair_nearest(s.from, s.to, from_gap, s.to_gap, s.pairing);
         for (size_t k = 0; k < m; ++k) {
-            if (pairing[k] < 0) continue;
-            const int32_t i = group.prev[pairing[k]], j = group.curr[k];
+            const int32_t a = s.pairing[k];
+            if (a >= 0 && compatible(prev[group.prev[a]], curr[group.curr[k]])) record(key, s.from[a], s.to[k]);
+        }
+    }
+    for (Spatial& s : spatial) {
+        const Group& group = *s.group;
+        if (group.prev.size() == group.curr.size() && !shifted_in_place(s.from, s.to, s.to_gap, s.pairing)) {
+            pair_moving_runs(s.from, s.to, s.to_gap, s.key, paired, s.pairing);
+        }
+        for (size_t k = 0; k < s.pairing.size(); ++k) {
+            if (s.pairing[k] < 0) continue;
+            const int32_t i = group.prev[s.pairing[k]], j = group.curr[k];
             if (compatible(prev[i], curr[j])) matches[j] = i;
         }
     }
