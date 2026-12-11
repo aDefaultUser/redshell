@@ -2,6 +2,8 @@
 // and reset requests, and the hardware leaves OSInit reaches (SRAM, memory protection,
 // audio system reset), which have nothing to do without the hardware.
 
+#include <openssl/evp.h>
+
 #include <cstring>
 #include <string>
 
@@ -10,6 +12,7 @@
 #include "hle/kernel.h"
 #include "hle/modules.h"
 #include "hle/system.h"
+#include "redshell/loader.h"
 
 namespace redshell::hle {
 namespace {
@@ -175,6 +178,134 @@ void os_unlink(PpcContext& ctx, Memory& mem) {
     return_bool(ctx, true);
 }
 
+// ---------------------------------------------------------------- Kamek
+
+// Replaces the `blr` at the end of EGG::BaseSystem::initMemory, where Pulsar's loader
+// takes over on a console: allocates the module's memory from the game heap like the
+// loader does (`heap->alloc(size, 32)`, which must return the address it was linked
+// for), places the Kamek module linked offline (its game patches are already part of
+// the lifted image), writes the low-memory patches, records the SHA-1 Pulsar checks and
+// runs the module's constructors. Returning acts as the `blr`.
+void kamek_init(PpcContext& ctx, Memory& mem) {
+    System& system = System::get();
+    const GuestKamek* kamek = system.layout().kamek;
+    if (kamek == nullptr || system.kamek_loaded()) return;
+    system.kamek_loaded() = true;
+    if (!valid_guest_ptr(kamek->sha1_address, sizeof(kamek->sha1)))
+        link_fault("Kamek", "the SHA-1 record is outside RAM", kamek->sha1_address);
+    if (kamek->ctor_end < kamek->ctor_start || (kamek->ctor_end != kamek->ctor_start &&
+                                                 !valid_guest_ptr(kamek->ctor_start, kamek->ctor_end - kamek->ctor_start)))
+        link_fault("Kamek", "the constructor table is outside RAM", kamek->ctor_start);
+    const uint32_t r3 = ctx.r[3], r4 = ctx.r[4], r5 = ctx.r[5], lr = ctx.lr;
+    if (kamek->heap != 0) {
+        constexpr uint32_t kHeapAlloc = 0x14;  // EGG::Heap::alloc(size, align) in the vtable
+        if (!valid_guest_ptr(kamek->heap, 4)) link_fault("Kamek", "the heap pointer is outside RAM", kamek->heap);
+        const uint32_t heap = mem.read32(kamek->heap);
+        const uint32_t vtable = valid_guest_ptr(heap, 4) ? mem.read32(heap) : 0;
+        if (!valid_guest_ptr(vtable, kHeapAlloc + 4))
+            link_fault("Kamek", "no heap to allocate the module from", kamek->heap);
+        const uint32_t block =
+            call_guest(ctx, mem, mem.read32(vtable + kHeapAlloc), {heap, kamek->code_size + kamek->bss_size, 32});
+        if (block != kamek->base) {
+            char message[192];
+            std::snprintf(message, sizeof(message),
+                          "Kamek: the heap allocated the module at %08X but it was lifted for %08X; re-lift with "
+                          "--kamek-base 0x%08X",
+                          block, kamek->base, block);
+            report_fault(message, block);
+            throw GuestFault(message, block);
+        }
+    }
+    const std::vector<uint8_t>& image = system.image().kamek_image;
+    if (!mem.copy_in(kamek->base, image) || !fill(mem, kamek->base + kamek->code_size, kamek->bss_size, 0)) {
+        link_fault("Kamek", "the module does not fit in RAM", kamek->base);
+    }
+    apply_boot_patches(mem, system.layout());
+    for (uint32_t i = 0; i < sizeof(kamek->sha1); ++i) mem.write8(kamek->sha1_address + i, kamek->sha1[i]);
+
+    uint32_t constructors = 0;
+    for (uint32_t at = kamek->ctor_start; at < kamek->ctor_end; at += 4) {
+        if (const uint32_t ctor = mem.read32(at)) {
+            call_guest(ctx, mem, ctor, {});
+            ++constructors;
+        }
+    }
+    // The caller of initMemory sees the registers a `blr` would leave.
+    ctx.r[3] = r3;
+    ctx.r[4] = r4;
+    ctx.r[5] = r5;
+    ctx.lr = lr;
+    char where[24];
+    std::snprintf(where, sizeof(where), " at %08X", kamek->base);
+    system.milestone("Kamek initialized (" + std::to_string(constructors) + " constructors" + where + ")");
+}
+
+// ---------------------------------------------------------------- WiiLink WFC
+
+namespace wwfc {
+constexpr char kMagic[] = "WWFC/Payload";
+constexpr uint32_t kTotalSize = 0x0C;
+constexpr uint32_t kSignature = 0x10;
+constexpr uint32_t kBody = 0x130;  // after the header (magic, size, signature) and the salt
+constexpr uint32_t kVersion = 0x144;
+constexpr uint32_t kInfoEnd = 0x1A4;
+
+std::string version(uint32_t v) {
+    return std::to_string(v >> 24) + "." + std::to_string((v >> 12) & 0xFFF) + "." + std::to_string(v & 0xFFF);
+}
+}  // namespace wwfc
+
+}  // namespace
+
+// Code.pul's HandleResponse checks the payload it downloaded (magic, size, salt and its
+// RSA-2048 signature) and calls buffer + entry_point with r3 = buffer, which relocates the
+// payload there and patches the game. The lifted payload only runs at the base it was
+// relocated for, with its patches already in the image, so this checks that the server
+// sent exactly the lifted payload and then enters it through StaticEntry at that base.
+bool wwfc_handoff(PpcContext& ctx, Memory& mem, uint32_t target) {
+    if (!System::active() || System::get().layout().wwfc == nullptr) return false;
+    System& system = System::get();
+    const GuestWwfc& lifted = *system.layout().wwfc;
+    const uint32_t buffer = ctx.r[3];
+    if (target != buffer + lifted.entry_offset || !Memory::is_mapped(buffer, wwfc::kInfoEnd)) return false;
+    for (uint32_t i = 0; i < sizeof(wwfc::kMagic) - 1; ++i) {
+        if (mem.read8(buffer + i) != static_cast<uint8_t>(wwfc::kMagic[i])) return false;
+    }
+    const uint32_t size = mem.read32(buffer + wwfc::kTotalSize);
+    const uint32_t version = mem.read32(buffer + wwfc::kVersion);
+    bool same = size == lifted.size && Memory::is_mapped(buffer, size);
+    if (same) {
+        uint8_t digest[EVP_MAX_MD_SIZE];
+        unsigned int length = 0;
+        same = EVP_Digest(mem.host(buffer + wwfc::kBody), size - wwfc::kBody, digest, &length, EVP_sha256(),
+                          nullptr) == 1 &&
+               length == sizeof(lifted.body_sha256) && std::memcmp(digest, lifted.body_sha256, length) == 0;
+    }
+    if (!same) {
+        system.log("Retro WFC: the server sent payload v%s (%u bytes) but v%s (%u bytes) was lifted; they differ",
+                   wwfc::version(version).c_str(), size, wwfc::version(lifted.version).c_str(), lifted.size);
+        constexpr char kMessage[] =
+            "Retro WFC payload from server does not match the lifted payload; re-download rwfc-payload and re-lift";
+        report_fault(kMessage, target);
+        throw GuestFault(kMessage, target);
+    }
+    // Readers of the header see the server's signature and this request's salt. The magic
+    // is the same, and the size word stays the relocated end pointer the payload expects.
+    for (uint32_t at = wwfc::kSignature; at < wwfc::kBody; at += 4) {
+        mem.write32(lifted.base + at, mem.read32(buffer + at));
+    }
+    system.milestone("Retro WFC payload verified and activated (v" + wwfc::version(version) + ")");
+    ctx.r[3] = lifted.base;
+    dispatch(ctx, mem, lifted.base + lifted.static_entry_offset);
+    return true;
+}
+
+namespace {
+
+constexpr HandlerEntry kKamekHandlers[] = {
+    {"__RedShellKamekInit", &kamek_init},
+};
+
 // ---------------------------------------------------------------- milestones
 
 // Observers: record a milestone, then run the lifted function.
@@ -234,5 +365,7 @@ constexpr HandlerEntry kHandlers[] = {
 }  // namespace
 
 std::span<const HandlerEntry> os_system_handlers() { return kHandlers; }
+
+std::span<const HandlerEntry> kamek_handlers() { return kKamekHandlers; }
 
 }  // namespace redshell::hle

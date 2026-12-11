@@ -12,6 +12,7 @@ set(REDSHELL_GENERATED_DIR "" CACHE PATH "Output directory of `redshell lift` to
 find_package(SDL3 CONFIG REQUIRED)
 find_package(Vulkan REQUIRED)
 find_package(ZLIB REQUIRED)
+find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SHADERC REQUIRED IMPORTED_TARGET shaderc)
 
@@ -26,11 +27,13 @@ add_library(redshell_runtime STATIC
     runtime/src/loader.cpp
     runtime/src/memory.cpp
     runtime/src/ops.cpp
+    runtime/src/riivolution.cpp
     runtime/src/vfs.cpp
     runtime/src/wav.cpp
     runtime/src/hle/registry.cpp
 )
 target_include_directories(redshell_runtime PUBLIC runtime/include)
+target_link_libraries(redshell_runtime PRIVATE OpenSSL::Crypto)
 target_compile_options(redshell_runtime PRIVATE -Wall -Wextra)
 
 # GX command processor, transform unit, texture decoders and TEV state (runtime/src/gx), no GPU API.
@@ -51,8 +54,10 @@ add_library(redshell_hle STATIC
     runtime/src/hle/abi.cpp
     runtime/src/hle/audio.cpp
     runtime/src/hle/ax_mixer.cpp
+    runtime/src/hle/console.cpp
     runtime/src/hle/diagnostics.cpp
     runtime/src/hle/dvd.cpp
+    runtime/src/hle/es.cpp
     runtime/src/hle/fiber.cpp
     runtime/src/hle/format.cpp
     runtime/src/hle/gx.cpp
@@ -60,6 +65,7 @@ add_library(redshell_hle STATIC
     runtime/src/hle/ios.cpp
     runtime/src/hle/kernel.cpp
     runtime/src/hle/nand.cpp
+    runtime/src/hle/net.cpp
     runtime/src/hle/os_system.cpp
     runtime/src/hle/os_thread.cpp
     runtime/src/hle/system.cpp
@@ -67,7 +73,7 @@ add_library(redshell_hle STATIC
     runtime/src/hle/wc24.cpp
 )
 target_include_directories(redshell_hle PUBLIC runtime/src)
-target_link_libraries(redshell_hle PUBLIC redshell_runtime redshell_gx ${CMAKE_DL_LIBS})
+target_link_libraries(redshell_hle PUBLIC redshell_runtime redshell_gx ${CMAKE_DL_LIBS} PRIVATE OpenSSL::Crypto)
 target_compile_options(redshell_hle PRIVATE -Wall -Wextra)
 
 # Native Vulkan + SDL3 host: window, swapchain, input and the Vulkan GX renderer.
@@ -100,13 +106,16 @@ if(REDSHELL_BUILD_TESTS)
         runtime/tests/test_gx_render.cpp
         runtime/tests/test_gx_state.cpp
         runtime/tests/test_gx_texture.cpp
+        runtime/tests/test_es.cpp
         runtime/tests/test_hle_devices.cpp
         runtime/tests/test_input.cpp
         runtime/tests/test_hle_kernel.cpp
         runtime/tests/test_lifted.cpp
         runtime/tests/test_loader.cpp
         runtime/tests/test_memory.cpp
+        runtime/tests/test_net.cpp
         runtime/tests/test_ops.cpp
+        runtime/tests/test_riivolution.cpp
         runtime/tests/test_vfs.cpp
         runtime/tests/test_vk_host.cpp
         runtime/tests/fixtures/sample_guest/dispatch_table.cpp
@@ -116,7 +125,7 @@ if(REDSHELL_BUILD_TESTS)
     target_include_directories(redshell_tests PRIVATE runtime/tests)
     target_compile_definitions(redshell_tests PRIVATE
         REDSHELL_HLE_IMPORTS="${CMAKE_CURRENT_SOURCE_DIR}/runtime/hle/imports.txt")
-    target_link_libraries(redshell_tests PRIVATE redshell_hle redshell_host GTest::gtest_main)
+    target_link_libraries(redshell_tests PRIVATE redshell_hle redshell_host OpenSSL::Crypto GTest::gtest_main)
     include(GoogleTest)
     gtest_discover_tests(redshell_tests)
 endif()

@@ -6,6 +6,9 @@
 #include <cstdlib>
 #include <ctime>
 #include <exception>
+#include <fstream>
+#include <optional>
+#include <system_error>
 #include <unordered_set>
 
 #include "functions.h"
@@ -16,6 +19,7 @@
 #include "hle/modules.h"
 #include "redshell/hle.h"
 #include "redshell/loader.h"
+#include "redshell/riivolution.h"
 
 namespace redshell::tools {
 namespace {
@@ -26,6 +30,15 @@ using namespace redshell::hle;
 Ticks wall_clock_ticks() {
     constexpr std::time_t kWiiEpoch = 946684800;
     return static_cast<Ticks>(std::time(nullptr) - kWiiEpoch) * kTicksPerSecond;
+}
+
+// keys.bin for /dev/es: --keys-bin, else $REDSHELL_KEYS_BIN, else keys/keys.bin if it exists.
+std::optional<std::filesystem::path> find_keys_bin(const std::optional<std::filesystem::path>& requested) {
+    if (requested) return requested;
+    if (const char* path = std::getenv("REDSHELL_KEYS_BIN"); path != nullptr && *path != '\0') return path;
+    std::error_code error;
+    if (std::filesystem::is_regular_file("keys/keys.bin", error)) return "keys/keys.bin";
+    return std::nullopt;
 }
 
 const char* state_name(ThreadState state) {
@@ -87,15 +100,34 @@ Session::Session() : mem_(std::make_unique<Memory>()) { mem_->map_hardware_scrat
 
 Session::~Session() = default;
 
-bool Session::load(const System::Options& options) {
+bool Session::load(const System::Options& requested) {
     const GuestLayout& layout = guest::guest_layout();
     guest::register_functions();
 
+    System::Options options = requested;
+    options.keys_bin = find_keys_bin(options.keys_bin);
     LoadedImage image;
     BootEnvironment env;
     try {
+        if (options.riivolution) {
+            const std::filesystem::path sys = options.extracted / "sys";
+            std::ifstream file(sys / "fst.bin", std::ios::binary);
+            if (!file) throw std::runtime_error("cannot open " + (sys / "fst.bin").string());
+            const std::vector<uint8_t> fst{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+            const std::filesystem::path root =
+                options.riivolution_root.value_or(default_riivolution_root(*options.riivolution));
+            RiivolutionDisc disc = apply_riivolution(*options.riivolution, root, options.riivolution_choices, fst);
+            std::printf("[boot] Riivolution %s: %zu files replaced, %zu added (FST %zu -> %zu bytes)\n",
+                        options.riivolution->c_str(), disc.replaced, disc.added, fst.size(), disc.fst.size());
+            for (const std::string& note : disc.notes) std::printf("[boot] Riivolution: %s (skipped)\n", note.c_str());
+            options.fst = std::move(disc.fst);
+            options.disc_files = std::move(disc.files);
+        }
         image = load_guest_image(*mem_, layout, options.extracted / "sys" / "main.dol", options.generated);
-        env = setup_boot_environment(*mem_, options.extracted / "sys");
+        // The guest's FST and the DVD model's are the same bytes.
+        env = setup_boot_environment(*mem_, options.extracted / "sys", options.fst, layout.kamek, layout.wwfc);
+        // With a Kamek module, its loader writes low memory at the constructor hook.
+        if (layout.kamek == nullptr) apply_boot_patches(*mem_, layout);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "error: %s\n", error.what());
         return false;
@@ -107,6 +139,19 @@ bool Session::load(const System::Options& options) {
     for (auto handlers : {os_thread_handlers(), os_system_handlers(), dvd_handlers(), nand_handlers(), ios_handlers(),
                           vi_handlers(), gx_handlers(), audio_handlers(), input_handlers()}) {
         hle::register_handlers(handlers);
+    }
+    if (const GuestKamek* kamek = layout.kamek) {
+        hle::register_handlers(kamek_handlers());
+        std::printf("[boot] Kamek module %s: %08X..%08X + BSS %X, %u constructors, loader at %08X%s\n",
+                    kamek->image_file, kamek->base, kamek->base + kamek->code_size, kamek->bss_size,
+                    (kamek->ctor_end - kamek->ctor_start) / 4, kamek->ctor_hook,
+                    kamek->heap != 0 ? " (allocated from the system heap)" : "");
+    }
+    if (const GuestWwfc* wwfc = layout.wwfc) {
+        std::printf("[boot] Retro WFC payload %s: %08X..%08X, v%u.%u.%u, StaticEntry %08X (verified against the "
+                    "server's download at handoff)\n",
+                    wwfc->image_file, wwfc->base, wwfc->base + wwfc->size, wwfc->version >> 24,
+                    (wwfc->version >> 12) & 0xFFF, wwfc->version & 0xFFF, wwfc->base + wwfc->static_entry_offset);
     }
     const hle::BindReport bound = hle::bind(layout.hle_imports);
     std::printf("[boot] HLE: %zu of %zu imports bound\n", bound.bound, layout.hle_imports.size());
@@ -126,6 +171,12 @@ bool Session::load(const System::Options& options) {
         std::fprintf(stderr, "error: %s\n", error.what());
         return false;
     }
+    const ConsoleIdentity& identity = system_->identity();
+    std::printf("[boot] console %s%s (%s), Wii number %016llu, %s\n", identity.code.c_str(), identity.serial.c_str(),
+                identity.from_setting_txt ? "setting.txt" : "redshell_identity.txt",
+                static_cast<unsigned long long>(system_->wii_number()),
+                system_->es().has_keys() ? ("keys.bin " + options.keys_bin->string()).c_str()
+                                         : "no keys.bin (online sign-in unavailable)");
     return true;
 }
 

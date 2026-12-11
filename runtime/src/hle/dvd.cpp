@@ -68,7 +68,11 @@ Dvd::Dvd(Vfs vfs, std::vector<uint8_t> fst) : vfs_(std::move(vfs)) {
         for (size_t at = strings + entry.name_offset; at < fst.size() && fst[at] != 0; ++at) name.push_back(fst[at]);
         entry.path = dirs.back().second + "/" + name;
         by_path_[lower(entry.path)] = static_cast<int32_t>(i);
-        if (entry.is_dir) dirs.emplace_back(entry.size_or_next, entry.path);
+        if (entry.is_dir) {
+            dirs.emplace_back(entry.size_or_next, entry.path);
+        } else {
+            by_start_[entry.disc_offset].push_back(static_cast<int32_t>(i));
+        }
     }
     by_path_["/"] = 0;
 }
@@ -140,6 +144,11 @@ std::optional<int32_t> Dvd::open_file(uint32_t info, uint32_t start, uint32_t le
     for (const auto& [address, index] : open_files_) {
         if (file_start(index) == start && file_size(index) == length) return index;
     }
+    if (const auto it = by_start_.find(start); it != by_start_.end()) {
+        for (const int32_t index : it->second) {
+            if (file_size(index) == length) return index;
+        }
+    }
     return std::nullopt;
 }
 
@@ -185,7 +194,7 @@ bool open_entry(Memory& mem, int32_t index, uint32_t info) {
     return true;
 }
 
-// Reads into guest memory; returns the byte count or -1.
+// Reads into guest memory; returns the byte count (short at the end of the file) or -1.
 int32_t read_into(Memory& mem, uint32_t info, uint32_t address, uint32_t length, uint32_t offset) {
     if (!valid_guest_ptr(info, kFileInfoSize) || !valid_guest_ptr(address, length)) return -1;
     const auto index = dvd().open_file(info, mem.read32(info + kFileStart), mem.read32(info + kFileLength));

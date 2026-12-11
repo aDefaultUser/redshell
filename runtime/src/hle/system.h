@@ -14,13 +14,17 @@
 #include <vector>
 
 #include "gx/fifo.h"
+#include "hle/console.h"
 #include "hle/dvd.h"
+#include "hle/es.h"
 #include "hle/kernel.h"
 #include "hle/nand.h"
+#include "hle/net.h"
 #include "redshell/guest.h"
 #include "redshell/input.h"
 #include "redshell/loader.h"
 #include "redshell/memory.h"
+#include "redshell/riivolution.h"
 
 namespace redshell::hle {
 
@@ -133,7 +137,18 @@ public:
         std::filesystem::path extracted;
         std::filesystem::path generated;
         std::optional<std::filesystem::path> mod_dir;
+        // A Riivolution XML whose selected options patch the disc's files; its paths are
+        // relative to `riivolution_root` (default: the parent of the XML's directory).
+        std::optional<std::filesystem::path> riivolution;
+        std::optional<std::filesystem::path> riivolution_root;
+        std::vector<RiivolutionChoice> riivolution_choices;
+        // The disc as the guest sees it: its FST (empty: sys/fst.bin) and the host files
+        // that replace or add entries. tools::Session fills these from `riivolution`.
+        std::vector<uint8_t> fst;
+        std::vector<std::pair<std::string, std::filesystem::path>> disc_files;
         std::filesystem::path nand_dir;
+        // A BootMii/Dolphin keys.bin: the console key /dev/es signs with (online play).
+        std::optional<std::filesystem::path> keys_bin;
         bool trace = false;
         ControllerMode controllers = ControllerMode::GameCube;
         // System settings (SC): EuRGB60 (60 Hz) and progressive output on PAL consoles,
@@ -162,6 +177,13 @@ public:
     AudioState& audio() { return audio_; }
     IosState& ios() { return ios_; }
     InputHle& input() { return input_; }
+    const ConsoleIdentity& identity() const { return identity_; }
+    const Es& es() const { return es_; }
+    Net& net() { return *net_; }
+    // The console's Wii number (NWC24 user ID), registered in the WiiConnect24 configuration.
+    uint64_t wii_number() const { return wii_number_; }
+    // Whether __RedShellKamekInit has placed the Kamek module.
+    bool& kamek_loaded() { return kamek_loaded_; }
 
     // Records the first time a boot milestone is reached.
     void milestone(const std::string& name);
@@ -198,10 +220,15 @@ private:
     AudioState audio_;
     IosState ios_;
     InputHle input_;
+    ConsoleIdentity identity_;
+    Es es_;
+    uint64_t wii_number_ = 0;
+    bool kamek_loaded_ = false;
     std::vector<Milestone> milestones_;
     std::vector<std::string> reports_;
     std::vector<std::string> logged_;
     std::string report_line_;
+    std::unique_ptr<Net> net_;  // last: its requests may still refer to the rest
 };
 
 }  // namespace redshell::hle

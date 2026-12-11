@@ -107,4 +107,58 @@ void fn_80003160(PpcContext& ctx, Memory& mem) {
     return;  // 80003168: bclr 20, 0
 }
 
+// 80003180..80003194 (hook_caller), 5 instructions
+void fn_80003180(PpcContext& ctx, Memory& mem) {
+    { const uint32_t ea = ctx.r[1] - 16; mem.write32(ea, ctx.r[1]); ctx.r[1] = ea; }  // 80003180: stwu r1, -16(r1)
+    ctx.r[0] = ctx.lr;  // 80003184: mfspr r0, 8
+    mem.write32(ctx.r[1] + 20, ctx.r[0]);  // 80003188: stw r0, 20(r1)
+    ctx.lr = 0x80003190u; fn_800031C0(ctx, mem); if (ctx.branch_return != 0) { const uint32_t target = ctx.branch_return; ctx.branch_return = 0; if (target == 0x80003194u) { REDSHELL_MUSTTAIL return fn_80003194(ctx, mem); } REDSHELL_MUSTTAIL return lookup(target)(ctx, mem); }  // 8000318C: bl 0x800031C0
+    ctx.r[3] = 1u;  // 80003190: addi r3, r0, 1
+    REDSHELL_MUSTTAIL return fn_80003194(ctx, mem);
+}
+
+// 80003194..800031A8, 5 instructions
+void fn_80003194(PpcContext& ctx, Memory& mem) {
+    ctx.r[5] = ctx.lr;  // 80003194: mfspr r5, 8
+    ctx.r[0] = mem.read32(ctx.r[1] + 20);  // 80003198: lwz r0, 20(r1)
+    ctx.lr = ctx.r[0];  // 8000319C: mtspr 8, r0
+    ctx.r[1] = ctx.r[1] + 16;  // 800031A0: addi r1, r1, 16
+    return;  // 800031A4: bclr 20, 0
+}
+
+// 800031C0..800031C8 (hook), 2 instructions
+void fn_800031C0(PpcContext& ctx, Memory& mem) {
+    ctx.r[4] = 7u;  // 800031C0: addi r4, r0, 7
+    ctx.branch_return = 0x80003194u; return;  // 800031C4: b 0x80003194
+}
+
+// 800031E0..8000321C (ctr_hook_caller), 15 instructions
+void fn_800031E0(PpcContext& ctx, Memory& mem) {
+    { const uint32_t ea = ctx.r[1] - 16; mem.write32(ea, ctx.r[1]); ctx.r[1] = ea; }  // 800031E0: stwu r1, -16(r1)
+    ctx.r[0] = ctx.lr;  // 800031E4: mfspr r0, 8
+    mem.write32(ctx.r[1] + 20, ctx.r[0]);  // 800031E8: stw r0, 20(r1)
+    ctx.r[12] = 0x80000000u;  // 800031EC: addis r12, r0, 0x8000
+    ctx.r[12] = ctx.r[12] | 0x3220u;  // 800031F0: ori r12, r12, 0x3220
+    ctx.ctr = ctx.r[12];  // 800031F4: mtspr 9, r12
+    ctx.lr = 0x800031FCu; fn_80003220(ctx, mem); if (ctx.branch_return != 0) { const uint32_t target = ctx.branch_return; ctx.branch_return = 0; if (target == 0x80003204u) goto L_80003204; REDSHELL_MUSTTAIL return lookup(target)(ctx, mem); }  // 800031F8: bcctrl 20, 0
+    ctx.r[3] = 1u;  // 800031FC: addi r3, r0, 1
+    ctx.r[3] = 2u;  // 80003200: addi r3, r0, 2
+L_80003204:
+    ctx.r[5] = ctx.lr;  // 80003204: mfspr r5, 8
+    ctx.r[6] = ctx.ctr;  // 80003208: mfspr r6, 9
+    ctx.r[0] = mem.read32(ctx.r[1] + 20);  // 8000320C: lwz r0, 20(r1)
+    ctx.lr = ctx.r[0];  // 80003210: mtspr 8, r0
+    ctx.r[1] = ctx.r[1] + 16;  // 80003214: addi r1, r1, 16
+    return;  // 80003218: bclr 20, 0
+}
+
+// 80003220..80003234 (ctr_hook), 5 instructions
+void fn_80003220(PpcContext& ctx, Memory& mem) {
+    ctx.r[4] = 9u;  // 80003220: addi r4, r0, 9
+    ctx.r[12] = ctx.lr;  // 80003224: mfspr r12, 8
+    ctx.r[12] = ctx.r[12] + 8;  // 80003228: addi r12, r12, 8
+    ctx.ctr = ctx.r[12];  // 8000322C: mtspr 9, r12
+    ctx.branch_return = ctx.ctr; return;  // 80003230: bcctr 20, 0
+}
+
 }  // namespace redshell::guest

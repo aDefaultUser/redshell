@@ -14,6 +14,11 @@ void fn_800030C0(PpcContext& ctx, Memory& mem);
 void fn_80003100(PpcContext& ctx, Memory& mem);
 void fn_80003140(PpcContext& ctx, Memory& mem);
 void fn_80003160(PpcContext& ctx, Memory& mem);
+void fn_80003180(PpcContext& ctx, Memory& mem);
+void fn_80003194(PpcContext& ctx, Memory& mem);
+void fn_800031C0(PpcContext& ctx, Memory& mem);
+void fn_800031E0(PpcContext& ctx, Memory& mem);
+void fn_80003220(PpcContext& ctx, Memory& mem);
 
 // Every lifted function, sorted by guest address.
 std::span<const FunctionEntry> function_table();

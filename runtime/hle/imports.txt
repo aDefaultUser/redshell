@@ -147,6 +147,7 @@ KPADEnableDPD
 
 # ios.cpp
 IOS_Open
+0x801938FC IOS_Open_2ndInst  # IOS_Open + 4 (PAL), entered with its frame already pushed
 IOS_OpenAsync
 IOS_Close
 IOS_CloseAsync

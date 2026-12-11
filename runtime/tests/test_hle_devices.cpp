@@ -1,9 +1,10 @@
 // Device models behind the HLE: the FST-backed DVD, the sandboxed NAND, SC
 // settings, OSReport formatting and the checked-in HLE import list.
 #include <gtest/gtest.h>
-
+#include <openssl/evp.h>
 #include <unistd.h>
 
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -16,13 +17,16 @@
 #include "gx/fifo.h"
 #include "hle/abi.h"
 #include "hle/ax_mixer.h"
+#include "hle/console.h"
 #include "hle/dvd.h"
 #include "hle/format.h"
 #include "hle/modules.h"
 #include "hle/nand.h"
 #include "hle/system.h"
+#include "hle/wc24.h"
 #include "redshell/dispatch.h"
 #include "redshell/guest.h"
+#include "redshell/hooks.h"
 #include "redshell/input.h"
 
 using namespace redshell;
@@ -137,6 +141,24 @@ TEST(HleDvd, IdentifiesACopiedFileInfoByItsStartAndLength) {
     EXPECT_EQ(dvd.open_file(0x80100000, 0x1000, 5), 1);
     EXPECT_EQ(dvd.file_start(-1), 0u);
     EXPECT_EQ(dvd.file_start(1000), 0u);
+}
+
+TEST(HleDvd, AnEmptyFileSharingAStartDoesNotHideTheNextFile) {
+    // / { e.silent (empty), f.bin }, both stored at 0x1000.
+    const std::string names("e.silent\0f.bin\0", 15);
+    std::vector<uint8_t> fst;
+    for (const uint32_t word : {0x01000000u, 0u, 3u, 0u, 0x1000u, 0u, 9u, 0x1000u, 5u}) {
+        for (int shift = 24; shift >= 0; shift -= 8) fst.push_back(static_cast<uint8_t>(word >> shift));
+    }
+    fst.insert(fst.end(), names.begin(), names.end());
+    TempDir dir;
+    write_file(dir.path() / "files/e.silent", "");
+    write_file(dir.path() / "files/f.bin", "fffff");
+    Dvd dvd(Vfs(dir.path() / "files"), fst);
+
+    EXPECT_EQ(dvd.open_file(0x80200000, 0x1000, 5), 2);
+    EXPECT_EQ(dvd.open_file(0x80200000, 0x1000, 0), 1);
+    EXPECT_EQ(dvd.open_file(0x80200000, 0x1000, 3), std::nullopt);
 }
 
 TEST(HleNand, KeepsTheTitleDataDirectoryInsideTheSandbox) {
@@ -267,7 +289,7 @@ TEST(HleNand, NeverFollowsSymbolicLinksInsideTheSandbox) {
 
 Handler handler(const char* name) {
     for (auto table : {os_thread_handlers(), os_system_handlers(), dvd_handlers(), nand_handlers(), ios_handlers(),
-                       vi_handlers(), gx_handlers(), audio_handlers(), input_handlers()}) {
+                       vi_handlers(), gx_handlers(), audio_handlers(), input_handlers(), kamek_handlers()}) {
         for (const HandlerEntry& entry : table) {
             if (std::strcmp(entry.name, name) == 0) return entry.handler;
         }
@@ -428,7 +450,12 @@ TEST_F(HleSystem, DeviceStateDoesNotOutliveItsSystem) {
         EXPECT_EQ(ctx.r[3], 3u);
     }
     auto system = make_system();
-    // The DVDFileInfo was opened under the previous System.
+    // The DVDFileInfo was opened under the previous System, which this one does not
+    // remember; it still names a file by its disc position, as it would for the drive.
+    EXPECT_TRUE(system->dvd().open_files().empty());
+    call("DVDReadPrio", {kInfo, kBuffer, 5, 0, 2});
+    EXPECT_EQ(ctx.r[3], 5u);
+    mem.write32(kInfo + 0x30, 0x7777);  // a start no FST file has
     call("DVDReadPrio", {kInfo, kBuffer, 5, 0, 2});
     EXPECT_EQ(static_cast<int32_t>(ctx.r[3]), -1);
     // IOS descriptors start over, and the old one is not open here.
@@ -474,9 +501,29 @@ TEST_F(HleSystem, DvdReadsThroughACopyOfAnOpenFileInfo) {
     for (uint32_t i = 0; i < 4; ++i) text[i] = static_cast<char>(mem.read8(kBuffer + i));
     EXPECT_EQ(text, "tent");
 
-    call("DVDClose", {kInfo});
+    // A block whose length does not match the file at its start names no file.
+    mem.write32(kCopy + 0x34, 6);
     call("DVDReadPrio", {kCopy, kBuffer, 4, 3, 2});
     EXPECT_EQ(static_cast<int32_t>(ctx.r[3]), -1);
+}
+
+// Blocks the guest's own DVDOpen fills from the FST in RAM (a mod hooking DVDOpen runs
+// the native function) are found by their start. Reads past the end of the file stop
+// there, including unaligned final chunks.
+TEST_F(HleSystem, DvdReadsBlocksFilledFromTheFst) {
+    constexpr uint32_t kInfo = 0x80100100, kBuffer = 0x80100300;
+    auto system = make_system();
+    fill(mem, kInfo, 0x3C, 0);
+    mem.write32(kInfo + 0x30, 0x2000);  // Dir/b.txt: start and length as the FST stores them
+    mem.write32(kInfo + 0x34, 7);
+    fill(mem, kBuffer, 64, 0xEE);
+    call("DVDReadPrio", {kInfo, kBuffer, 32, 0, 2});
+    ASSERT_EQ(ctx.r[3], 7u);
+    EXPECT_EQ(mem.read8(kBuffer + 6), static_cast<uint8_t>('t'));
+    EXPECT_EQ(mem.read8(kBuffer + 7), 0xEEu);
+    call("DVDReadPrio", {kInfo, kBuffer, 3, 4, 2});
+    EXPECT_EQ(ctx.r[3], 3u);
+    EXPECT_EQ(mem.read8(kBuffer), static_cast<uint8_t>('e'));
 }
 
 TEST_F(HleSystem, IosFsRenameMovesAFileToAFullPath) {
@@ -867,6 +914,424 @@ TEST_F(HleSystem, NandStartsWithTheWiiConnect24SystemFiles) {
     write_file(wc24 / "nwc24fl.bin", "changed");
     system = make_system();
     EXPECT_EQ(fs::file_size(wc24 / "nwc24fl.bin"), 7u);
+}
+
+namespace {
+
+std::vector<uint8_t> read_bytes(const fs::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+}
+
+uint32_t be32_at(const std::vector<uint8_t>& data, size_t offset) {
+    return uint32_t{data[offset]} << 24 | uint32_t{data[offset + 1]} << 16 | uint32_t{data[offset + 2]} << 8 |
+           data[offset + 3];
+}
+
+uint64_t be64_at(const std::vector<uint8_t>& data, size_t offset) {
+    return uint64_t{be32_at(data, offset)} << 32 | be32_at(data, offset + 4);
+}
+
+bool valid_wc24_checksum(const std::vector<uint8_t>& config) {
+    uint32_t sum = 0;
+    for (size_t offset = 0; offset < 0x3FC; offset += 4) sum += be32_at(config, offset);
+    return config.size() == 0x400 && be32_at(config, 0x3FC) == sum;
+}
+
+// A configuration as earlier RedShell versions seeded it: no Wii number (stage 0).
+std::vector<uint8_t> stage_zero_config() {
+    std::vector<uint8_t> config(0x400, 0);
+    const uint8_t header[] = {0x57, 0x63, 0x43, 0x66, 0, 0, 0, 8};
+    std::copy(std::begin(header), std::end(header), config.begin());
+    const std::string domain = "@wii.com";
+    std::copy(domain.begin(), domain.end(), config.begin() + 0x18);
+    uint32_t sum = 0;
+    for (size_t offset = 0; offset < 0x3FC; offset += 4) sum += be32_at(config, offset);
+    for (int i = 0; i < 4; ++i) config[0x3FC + i] = static_cast<uint8_t>(sum >> (24 - 8 * i));
+    return config;
+}
+
+void write_bytes(const fs::path& path, const std::vector<uint8_t>& data) {
+    fs::create_directories(path.parent_path());
+    std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(data.data()),
+                                                static_cast<std::streamsize>(data.size()));
+}
+
+}  // namespace
+
+TEST_F(HleSystem, TheConsoleIdentityIsGeneratedOnceAndKeptAcrossBoots) {
+    constexpr uint32_t kSerial = 0x80100000;
+    auto system = make_system();
+    const ConsoleIdentity first = system->identity();
+    EXPECT_FALSE(first.from_setting_txt);
+    EXPECT_EQ(first.code, "LEH");
+    ASSERT_EQ(first.serial.size(), 9u);
+    EXPECT_NE(first.serial[0], '0');
+    EXPECT_EQ(first.mac[0], 0x00);
+    EXPECT_EQ(first.mac[1], 0x17);
+    EXPECT_EQ(first.mac[2], 0xAB);
+    EXPECT_NE(first.device_id, 0u);
+    EXPECT_TRUE(fs::is_regular_file(options.nand_dir / "redshell_identity.txt"));
+
+    // The IPL's copy of setting.txt in low memory, which SCGetProductCode/SN parse.
+    std::vector<uint8_t> setting(kSettingTxtSize);
+    ASSERT_TRUE(mem.copy_out(kSettingTxtAddress, setting));
+    const auto settings = decode_setting_txt(setting);
+    EXPECT_EQ(settings.at("CODE"), "LEH");
+    EXPECT_EQ(settings.at("SERNO"), first.serial);
+    EXPECT_EQ(settings.at("AREA"), "EUR");
+    EXPECT_EQ(settings.at("GAME"), "EU");
+    call("SCGetProductSN", {kSerial});
+    EXPECT_EQ(ctx.r[3], 1u);
+    EXPECT_EQ(mem.read32(kSerial), std::stoul(first.serial));
+
+    const uint64_t wii_number = system->wii_number();
+    EXPECT_TRUE(valid_nwc24_user_id(wii_number));
+    EXPECT_EQ(mem.read64(0x800031C0), wii_number);  // where NWC24GetMyUserId reads it before the library opens
+
+    system.reset();
+    system = make_system();
+    EXPECT_EQ(system->identity().serial, first.serial);
+    EXPECT_EQ(system->identity().mac, first.mac);
+    EXPECT_EQ(system->identity().device_id, first.device_id);
+    EXPECT_EQ(system->wii_number(), wii_number);
+}
+
+TEST_F(HleSystem, AnImportedSettingTxtProvidesTheProductCodeAndSerial) {
+    ConsoleIdentity imported;
+    imported.code = "LEF";
+    imported.serial = "123456780";
+    const auto encrypted = encode_setting_txt(imported);
+    write_bytes(options.nand_dir / "title/00000001/00000002/data/setting.txt",
+                std::vector<uint8_t>(encrypted.begin(), encrypted.end()));
+    auto system = make_system();
+    EXPECT_TRUE(system->identity().from_setting_txt);
+    EXPECT_EQ(system->identity().code, "LEF");
+    EXPECT_EQ(system->identity().serial, "123456780");
+    call("SCGetProductSN", {0x80100000});
+    EXPECT_EQ(mem.read32(0x80100000), 123456780u);
+}
+
+TEST_F(HleSystem, TheWiiConnect24ConfigurationHasARegisteredWiiNumber) {
+    constexpr uint32_t kPath = 0x80100000, kOut = 0x80100100;
+    auto system = make_system();
+    const fs::path wc24 = options.nand_dir / "shared2/wc24";
+    const std::vector<uint8_t> config = read_bytes(wc24 / "nwc24msg.cfg");
+    ASSERT_TRUE(valid_wc24_checksum(config));
+    EXPECT_EQ(be64_at(config, 0x08), system->wii_number());  // NWC24GetMyUserId
+    EXPECT_EQ(be32_at(config, 0x14), kNwc24StageRegistered);  // NWC24GetIdCreationStage
+    EXPECT_EQ(read_bytes(wc24 / "nwc24msg.cbk"), config);
+    EXPECT_LE(system->wii_number(), kNwc24MaxUserId);
+
+    // KD's "generate user ID" request answers with the same number.
+    mem.copy_in(kPath, bytes(std::string_view("/dev/net/kd/request\0", 20)));
+    call("IOS_Open", {kPath, 0});
+    const uint32_t kd = ctx.r[3];
+    call("IOS_Ioctl", {kd, 0x0F, 0, 0, kOut, 32});
+    EXPECT_EQ(ctx.r[3], 0u);
+    EXPECT_EQ(mem.read32(kOut), 0u);
+    EXPECT_EQ(uint64_t{mem.read32(kOut + 4)} << 32 | mem.read32(kOut + 8), system->wii_number());
+    EXPECT_EQ(mem.read32(kOut + 12), kNwc24StageRegistered);
+}
+
+TEST_F(HleSystem, OlderNandsGetAWiiNumberAndRegisteredNumbersAreKept) {
+    const fs::path wc24 = options.nand_dir / "shared2/wc24";
+    write_bytes(wc24 / "nwc24msg.cfg", stage_zero_config());
+    write_bytes(wc24 / "nwc24msg.cbk", stage_zero_config());
+    auto system = make_system();
+    std::vector<uint8_t> config = read_bytes(wc24 / "nwc24msg.cfg");
+    ASSERT_TRUE(valid_wc24_checksum(config));
+    EXPECT_EQ(be32_at(config, 0x14), kNwc24StageRegistered);
+    EXPECT_TRUE(valid_nwc24_user_id(be64_at(config, 0x08)));
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(&config[0x18])), "@wii.com");
+    EXPECT_EQ(read_bytes(wc24 / "nwc24msg.cbk"), config);
+    system.reset();
+
+    // A NAND imported from a console keeps its own Wii number.
+    const auto existing = make_nwc24_user_id(0xCAFE1234, 3, 1, 2);
+    ASSERT_TRUE(existing);
+    config = stage_zero_config();
+    for (int i = 0; i < 8; ++i) config[0x08 + i] = static_cast<uint8_t>(*existing >> (56 - 8 * i));
+    config[0x17] = 1;  // generated, not yet registered
+    uint32_t sum = 0;
+    for (size_t offset = 0; offset < 0x3FC; offset += 4) sum += be32_at(config, offset);
+    for (int i = 0; i < 4; ++i) config[0x3FC + i] = static_cast<uint8_t>(sum >> (24 - 8 * i));
+    write_bytes(wc24 / "nwc24msg.cfg", config);
+    system = make_system();
+    EXPECT_EQ(system->wii_number(), *existing);
+    config = read_bytes(wc24 / "nwc24msg.cfg");
+    EXPECT_EQ(be64_at(config, 0x08), *existing);
+    EXPECT_EQ(be32_at(config, 0x14), kNwc24StageRegistered);
+    EXPECT_TRUE(valid_wc24_checksum(config));
+}
+
+TEST(HleWc24, WiiNumbersCarryTheirCrc) {
+    for (const uint32_t device : {0x00000001u, 0x0403AC68u, 0xFFFFFFFFu}) {
+        for (uint16_t counter = 0; counter < 4; ++counter) {
+            const auto id = make_nwc24_user_id(device, counter, 1, 2);
+            ASSERT_TRUE(id);
+            EXPECT_LE(*id, kNwc24MaxUserId);
+            EXPECT_TRUE(valid_nwc24_user_id(*id)) << std::hex << *id;
+            EXPECT_FALSE(valid_nwc24_user_id(*id ^ 1)) << std::hex << *id;
+        }
+    }
+    EXPECT_NE(*make_nwc24_user_id(0x0403AC68, 0, 1, 2), *make_nwc24_user_id(0x0403AC69, 0, 1, 2));
+}
+
+TEST_F(HleSystem, IsfsReadDirListsNandDirectories) {
+    constexpr uint32_t kFs = 0x80100000, kPath = 0x80100040, kVectors = 0x80100100, kNames = 0x80100200,
+                       kCount = 0x80100300;
+    mem.copy_in(kFs, bytes(std::string_view("/dev/fs\0", 8)));
+    mem.copy_in(kPath, bytes(std::string_view("/shared2/Pulsar\0", 16)));
+    auto system = make_system();
+    ASSERT_EQ(system->nand().create_dir("/shared2/Pulsar"), Nand::kOk);
+    ASSERT_EQ(system->nand().create_dir("/shared2/Pulsar/RetroRewind6"), Nand::kOk);
+    ASSERT_EQ(system->nand().create("/shared2/Pulsar/b.bin"), Nand::kOk);
+    ASSERT_EQ(system->nand().create("/shared2/Pulsar/a.bin"), Nand::kOk);
+    call("IOS_Open", {kFs, 0});
+    const uint32_t fd = ctx.r[3];
+    auto vector = [&](uint32_t i, uint32_t base, uint32_t length) {
+        mem.write32(kVectors + 8 * i, base);
+        mem.write32(kVectors + 8 * i + 4, length);
+    };
+
+    // Two vectors: (path) -> (count).
+    vector(0, kPath, 64);
+    vector(1, kCount, 4);
+    call("IOS_Ioctlv", {fd, 4, 1, 1, kVectors});
+    ASSERT_EQ(ctx.r[3], 0u);
+    EXPECT_EQ(mem.read32(kCount), 3u);
+
+    // Four vectors: (path, max) -> (names, count), with the count word shared by the
+    // input limit and the output count as ISFS_ReadDir passes it.
+    mem.write32(kCount, 2);
+    vector(1, kCount, 4);
+    vector(2, kNames, 64);
+    vector(3, kCount, 4);
+    call("IOS_Ioctlv", {fd, 4, 2, 2, kVectors});
+    ASSERT_EQ(ctx.r[3], 0u);
+    EXPECT_EQ(mem.read32(kCount), 2u);
+    EXPECT_EQ(read_string(mem, kNames), "RetroRewind6");
+    EXPECT_EQ(read_string(mem, kNames + 13), "a.bin");
+    EXPECT_EQ(mem.read8(kNames + 19), 0u);  // nothing after the second name
+
+    mem.copy_in(kPath, bytes(std::string_view("/shared2/Missing\0", 17)));
+    vector(1, kCount, 4);
+    call("IOS_Ioctlv", {fd, 4, 1, 1, kVectors});
+    EXPECT_EQ(static_cast<int32_t>(ctx.r[3]), -106);
+
+    // Malformed requests are rejected before any output vector is cleared.
+    mem.copy_in(kPath, bytes(std::string_view("/shared2/Pulsar\0", 16)));
+    const auto rejected = [&](uint32_t inputs, uint32_t outputs) {
+        mem.write32(kCount, 0xAAAAAAAA);
+        call("IOS_Ioctlv", {fd, 4, inputs, outputs, kVectors});
+        return static_cast<int32_t>(ctx.r[3]) == -4 && mem.read32(kCount) == 0xAAAAAAAAu;
+    };
+    vector(0, kPath, 64);
+    vector(1, kCount, 4);
+    vector(2, kNames, 64);
+    vector(3, kCount, 4);
+    EXPECT_TRUE(rejected(1, 2));
+    EXPECT_TRUE(rejected(2, 1));
+    EXPECT_TRUE(rejected(3, 1));
+    EXPECT_TRUE(rejected(0, 1));
+    // The path must end within its vector: 15 bytes stop short of the terminator.
+    vector(0, kPath, 15);
+    vector(1, kCount, 4);
+    EXPECT_TRUE(rejected(1, 1));
+    vector(0, kPath, 16);
+    call("IOS_Ioctlv", {fd, 4, 1, 1, kVectors});
+    EXPECT_EQ(ctx.r[3], 0u);
+    EXPECT_EQ(mem.read32(kCount), 3u);
+    // The max_entries vector must hold a readable word.
+    vector(1, kCount, 2);
+    vector(3, kCount, 4);
+    EXPECT_TRUE(rejected(2, 2));
+    vector(1, 0, 4);
+    EXPECT_TRUE(rejected(2, 2));
+}
+
+TEST_F(HleSystem, DolphinDeviceAnswersAndUsbHidIsAbsent) {
+    constexpr uint32_t kDolphin = 0x80100000, kHid = 0x80100020, kFile = 0x80100040, kVectors = 0x80100100,
+                       kOut = 0x80100200;
+    mem.copy_in(kDolphin, bytes(std::string_view("/dev/dolphin\0", 13)));
+    mem.copy_in(kHid, bytes(std::string_view("/dev/usb/hid\0", 13)));
+    mem.copy_in(kFile, bytes(std::string_view("file\0", 5)));
+    auto system = make_system();
+    call("IOS_Open", {kHid, 0});
+    EXPECT_EQ(static_cast<int32_t>(ctx.r[3]), -106);
+    call("IOS_Open", {kFile, 1});
+    EXPECT_EQ(static_cast<int32_t>(ctx.r[3]), -106);
+    call("IOS_Open", {kDolphin, 0});
+    const auto fd = static_cast<int32_t>(ctx.r[3]);
+    ASSERT_GT(fd, 0);
+
+    mem.write32(kVectors, kOut);
+    mem.write32(kVectors + 4, 16);
+    call("IOS_Ioctlv", {static_cast<uint32_t>(fd), 0x02, 0, 1, kVectors});  // GET_VERSION
+    ASSERT_EQ(ctx.r[3], 0u);
+    EXPECT_EQ(read_string(mem, kOut), "RedShell");
+    call("IOS_Ioctlv", {static_cast<uint32_t>(fd), 0x01, 0, 1, kVectors});  // GET_ELAPSED_TIME
+    ASSERT_EQ(ctx.r[3], 0u);
+    EXPECT_EQ(mem.read32(kOut), 0u);                                        // no kernel clock running
+    call("IOS_Ioctlv", {static_cast<uint32_t>(fd), 0x0A, 0, 1, kVectors});  // GET_SYSTEM_TIME
+    ASSERT_EQ(ctx.r[3], 0u);
+    EXPECT_GT(mem.read64(kOut), uint64_t{1'600'000'000'000});  // after 2020
+    for (uint32_t discord = 0x07; discord <= 0x09; ++discord) {
+        call("IOS_Ioctlv", {static_cast<uint32_t>(fd), discord, 0, 0, kVectors});
+        EXPECT_EQ(ctx.r[3], 0u);
+    }
+}
+
+TEST_F(HleSystem, IosOpenSecondInstructionPopsTheCallersFrame) {
+    constexpr uint32_t kPath = 0x80100000;
+    mem.copy_in(kPath, bytes(std::string_view("/dev/es\0", 8)));
+    auto system = make_system();
+    ctx.r[1] = 0x80F00000 - 0x20;  // IO::OpenFix ran IOS_Open's `stwu r1, -0x20(r1)`
+    call("IOS_Open_2ndInst", {kPath, 0});
+    EXPECT_EQ(ctx.r[3], 3u);
+    EXPECT_EQ(ctx.r[1], 0x80F00000u);
+}
+
+TEST_F(HleSystem, KamekInitPlacesTheModuleAndRunsItsConstructors) {
+    static constexpr GuestPatch kBootPatches[] = {{0x80001614, 0xDEADBEEF, 4}, {0x80001200, 0x01, 1}};
+    static constexpr GuestKamek kKamek{"Code.pul.bin", 0x81600000, 0x10,       0x20,       0x81600008,
+                                       0x81600010,     0x80242698, 0x80100000, 0x800017B0, {0x50, 0x61, 0x37}};
+    // The heap pointer at 0x80100000 -> heap 0x80100010 -> vtable 0x80100020, alloc at +0x14.
+    mem.write32(0x80100000, 0x80100010);
+    mem.write32(0x80100010, 0x80100020);
+    mem.write32(0x80100034, 0x81600100);
+    layout.boot_patches = kBootPatches;
+    layout.kamek = &kKamek;
+    LoadedImage image;
+    // Code: a constructor `addi r20, r20, 1; blr`, then the table {ctor, null}.
+    image.kamek_image = {0x3A, 0x94, 0x00, 0x01, 0x4E, 0x80, 0x00, 0x20, 0x81, 0x60, 0x00, 0x00, 0, 0, 0, 0};
+    static constexpr FunctionEntry kFunctions[] = {
+        {0x81600000,
+         [](PpcContext& c, Memory&) {
+             c.r[20] += 1;
+             c.r[3] = 99;
+         }},
+        // alloc(heap, size, align): records its arguments and returns the linked base.
+        {0x81600100, [](PpcContext& c, Memory&) {
+             c.r[21] = c.r[3] ^ c.r[4] ^ c.r[5];
+             c.r[3] = 0x81600000;
+         }}};
+    set_function_table(kFunctions);
+    fill(mem, 0x81600010, 0x20, 0xAA);
+    auto system = std::make_unique<System>(mem, layout, std::move(image), env, options);
+    call("__RedShellKamekInit", {0x1234});
+    EXPECT_EQ(ctx.r[20], 1u);
+    EXPECT_EQ(ctx.r[21], 0x80100010u ^ 0x30u ^ 32u);  // allocated code + BSS, 32-byte aligned
+    EXPECT_EQ(ctx.r[3], 0x1234u);                     // the caller sees initMemory's registers
+    EXPECT_EQ(mem.read32(0x81600008), 0x81600000u);
+    EXPECT_EQ(mem.read32(0x81600010), 0u);  // BSS cleared
+    EXPECT_EQ(mem.read32(0x8160002C), 0u);
+    EXPECT_EQ(mem.read32(0x80001614), 0xDEADBEEFu);
+    EXPECT_EQ(mem.read8(0x80001200), 1u);
+    EXPECT_EQ(mem.read32(0x800017B0), 0x50613700u);
+    // The hook replaces a `blr`; later calls do nothing.
+    call("__RedShellKamekInit", {});
+    EXPECT_EQ(ctx.r[20], 1u);
+    set_function_table({});
+}
+
+TEST_F(HleSystem, KamekInitFaultsWhenTheHeapAllocatesElsewhere) {
+    static constexpr GuestKamek kKamek{"Code.pul.bin", 0x81600000, 0x10,       0,          0x81600010,
+                                       0x81600010,     0x80242698, 0x80100000, 0x800017B0, {}};
+    mem.write32(0x80100000, 0x80100010);
+    mem.write32(0x80100010, 0x80100020);
+    mem.write32(0x80100034, 0x81600100);
+    layout.kamek = &kKamek;
+    LoadedImage image;
+    image.kamek_image.resize(0x10);
+    static constexpr FunctionEntry kFunctions[] = {{0x81600100, [](PpcContext& c, Memory&) { c.r[3] = 0x80500000; }}};
+    set_function_table(kFunctions);
+    auto system = std::make_unique<System>(mem, layout, std::move(image), env, options);
+    EXPECT_THROW(call("__RedShellKamekInit", {}), GuestFault);
+    set_function_table({});
+}
+
+TEST_F(HleSystem, KamekInitRejectsTablesOutsideRam) {
+    // A SHA-1 record at null, a reversed constructor table, and one outside RAM.
+    static constexpr GuestKamek kBadSha1{"k.bin", 0x81600000, 0x10, 0, 0x81600008, 0x81600010, 0, 0, 0, {}};
+    static constexpr GuestKamek kReversed{"k.bin", 0x81600000, 0x10, 0, 0x81600010, 0x81600008, 0, 0, 0x800017B0, {}};
+    static constexpr GuestKamek kUnmapped{"k.bin", 0x81600000, 0x10, 0, 0x70000000, 0x70000008, 0, 0, 0x800017B0, {}};
+    for (const GuestKamek* kamek : {&kBadSha1, &kReversed, &kUnmapped}) {
+        layout.kamek = kamek;
+        LoadedImage image;
+        image.kamek_image.resize(0x10, 0xCC);
+        auto system = std::make_unique<System>(mem, layout, std::move(image), env, options);
+        EXPECT_THROW(call("__RedShellKamekInit", {}), GuestFault) << kamek->ctor_start;
+        EXPECT_NE(mem.read32(0x81600000), 0xCCCCCCCCu);  // nothing was placed
+    }
+}
+
+// A downloaded WWFC payload: header, salt and info, then a body. Returns its body SHA-256.
+std::array<uint8_t, 32> write_wwfc_payload(Memory& mem, uint32_t at, uint32_t size, uint32_t version) {
+    const char magic[] = "WWFC/Payload";
+    for (uint32_t i = 0; i < 12; ++i) mem.write8(at + i, static_cast<uint8_t>(magic[i]));
+    mem.write32(at + 0x0C, size);
+    for (uint32_t i = 0x10; i < size; i += 4) mem.write32(at + i, 0x01010101u * (i & 0xFF));
+    mem.write32(at + 0x144, version);
+    std::array<uint8_t, 32> digest{};
+    unsigned int length = 0;
+    EVP_Digest(mem.host(at + 0x130), size - 0x130, digest.data(), &length, EVP_sha256(), nullptr);
+    return digest;
+}
+
+TEST_F(HleSystem, WwfcHandoffRunsTheLiftedPayloadOnlyForTheLiftedDownload) {
+    constexpr uint32_t kBuffer = 0x80417820, kBase = 0x81680000, kSize = 0x200, kEntry = 0x1A4, kStatic = 0x1B0;
+    const std::array<uint8_t, 32> digest = write_wwfc_payload(mem, kBuffer, kSize, 0x1001);
+    GuestWwfc wwfc{"p.bin", kBase, kSize, kEntry, kStatic, 0x1001, {}, {}};
+    std::copy(digest.begin(), digest.end(), wwfc.body_sha256);
+    layout.wwfc = &wwfc;
+    // The lifted payload: its header keeps the relocated end pointer.
+    mem.write32(kBase, 0x57574643);
+    mem.write32(kBase + 0x0C, kBase + kSize);
+    // StaticEntry(payload): records its argument and returns WL_ERROR_PAYLOAD_OK.
+    static constexpr FunctionEntry kFunctions[] = {{0x81680000 + 0x1B0, [](PpcContext& c, Memory&) {
+                                                       c.r[20] = c.r[3];
+                                                       c.r[3] = 0;
+                                                   }}};
+    set_function_table(kFunctions);
+    auto system = make_system();
+
+    // A call elsewhere is not a payload handoff.
+    ctx.r[3] = kBuffer;
+    EXPECT_THROW(dispatch(ctx, mem, kBuffer + 4), GuestFault);
+    // HandleResponse: `mtctr buffer + entry_point; bctrl` with r3 = buffer.
+    ctx.r[20] = 0;
+    dispatch(ctx, mem, kBuffer + kEntry);
+    EXPECT_EQ(ctx.r[20], kBase);
+    EXPECT_EQ(ctx.r[3], 0u);
+    EXPECT_EQ(mem.read32(kBase + 0x10), mem.read32(kBuffer + 0x10));    // the server's signature
+    EXPECT_EQ(mem.read32(kBase + 0x12C), mem.read32(kBuffer + 0x12C));  // and salt
+    EXPECT_EQ(mem.read32(kBase + 0x0C), kBase + kSize);
+    ASSERT_FALSE(system->milestones().empty());
+    EXPECT_EQ(system->milestones().back().name, "Retro WFC payload verified and activated (v0.1.1)");
+
+    // A tampered body, and a newer payload of another size, are rejected without running it.
+    ctx.r[20] = 0;
+    mem.write8(kBuffer + 0x1F0, 0xEE);
+    ctx.r[3] = kBuffer;
+    EXPECT_THROW(dispatch(ctx, mem, kBuffer + kEntry), GuestFault);
+    write_wwfc_payload(mem, kBuffer, kSize + 0x20, 0x1002);
+    ctx.r[3] = kBuffer;
+    try {
+        dispatch(ctx, mem, kBuffer + kEntry);
+        ADD_FAILURE() << "a different payload was accepted";
+    } catch (const GuestFault& fault) {
+        EXPECT_NE(std::string(fault.what()).find("does not match the lifted payload"), std::string::npos);
+    }
+    EXPECT_EQ(ctx.r[20], 0u);
+
+    // Without a System the fallback is gone.
+    system.reset();
+    ctx.r[3] = kBuffer;
+    write_wwfc_payload(mem, kBuffer, kSize, 0x1001);
+    EXPECT_THROW(dispatch(ctx, mem, kBuffer + kEntry), GuestFault);
+    set_function_table({});
 }
 
 TEST(HleImports, ListMatchesTheRegisteredHandlers) {

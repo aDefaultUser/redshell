@@ -6,6 +6,7 @@
 #include <fstream>
 #include <stdexcept>
 
+#include "hle/modules.h"
 #include "hle/wc24.h"
 #include "redshell/dispatch.h"
 
@@ -14,10 +15,29 @@ namespace {
 
 System* g_system = nullptr;
 
-std::vector<uint8_t> read_fst(const std::filesystem::path& sys_dir) {
-    std::ifstream file(sys_dir / "fst.bin", std::ios::binary);
-    if (!file) throw std::runtime_error("cannot open " + (sys_dir / "fst.bin").string());
+std::vector<uint8_t> read_fst(const System::Options& options) {
+    if (!options.fst.empty()) return options.fst;
+    const std::filesystem::path path = options.extracted / "sys" / "fst.bin";
+    std::ifstream file(path, std::ios::binary);
+    if (!file) throw std::runtime_error("cannot open " + path.string());
     return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+}
+
+std::optional<KeysBin> load_keys(const std::optional<std::filesystem::path>& path) {
+    if (!path) return std::nullopt;
+    std::string error;
+    auto keys = load_keys_bin(*path, &error);
+    if (!keys) throw std::runtime_error(error);
+    return keys;
+}
+
+// Where the IPL leaves the console's Wii number for NWC24GetMyUserId.
+constexpr uint32_t kLowNwc24UserId = 0x800031C0;
+
+Vfs make_vfs(const System::Options& options) {
+    Vfs vfs(options.extracted / "files", options.mod_dir);
+    for (const auto& [guest, host] : options.disc_files) vfs.map_file(guest, host);
+    return vfs;
 }
 
 }  // namespace
@@ -28,16 +48,27 @@ System::System(Memory& mem, const GuestLayout& layout, LoadedImage image, const 
       image_(std::move(image)),
       env_(env),
       options_(std::move(options)),
-      dvd_(Vfs(options_.extracted / "files", options_.mod_dir), read_fst(options_.extracted / "sys")),
-      nand_(options_.nand_dir, env.title_id_low) {
+      dvd_(make_vfs(options_), read_fst(options_)),
+      nand_(options_.nand_dir, env.title_id_low),
+      identity_(load_console_identity(options_.nand_dir)),
+      es_(load_keys(options_.keys_bin)) {
     if (g_system != nullptr) throw std::logic_error("only one System may exist at a time");
-    seed_wc24_files(options_.nand_dir);
+    wii_number_ = seed_wc24_files(options_.nand_dir, es_.has_keys() ? es_.keys()->ng_id : identity_.device_id);
+    // What the IPL leaves in low memory: setting.txt for SC and the Wii number for NWC24.
+    mem_.copy_in(kSettingTxtAddress, encode_setting_txt(identity_));
+    mem_.write32(kLowNwc24UserId, static_cast<uint32_t>(wii_number_ >> 32));
+    mem_.write32(kLowNwc24UserId + 4, static_cast<uint32_t>(wii_number_));
+    net_ = std::make_unique<Net>(mem_, identity_.mac);
     vi_.tv_format = env.tv_format;
     input_.mode = options_.controllers;
     g_system = this;
+    if (layout_.wwfc != nullptr) set_dispatch_fallback(&wwfc_handoff);
 }
 
-System::~System() { g_system = nullptr; }
+System::~System() {
+    if (layout_.wwfc != nullptr) set_dispatch_fallback(nullptr);
+    g_system = nullptr;
+}
 
 System& System::get() { return *g_system; }
 

@@ -11,14 +11,20 @@
 // so polling loops make progress. Device completions, alarms and VI retraces are
 // events; they run in "interrupt context" (a separate PpcContext on a dedicated guest
 // stack) when no thread is runnable or at a safe point of a thread with MSR[EE] set.
+//
+// Host work that takes real time (network I/O, DNS) runs on other host threads, which
+// post completion actions back to the kernel thread. While such work is outstanding, an
+// idle kernel waits for it in real time instead of jumping ahead or declaring a deadlock.
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <exception>
 #include <functional>
 #include <initializer_list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -88,6 +94,9 @@ struct Thread {
     int suspend = 0;
     bool detached = false;
     WaitKey waiting_on = 0;
+    // Set while the thread is inside block_current with an abort action; run (once) if the
+    // thread finishes before that call returns.
+    std::function<void()> on_wait_aborted;
     uint64_t ready_order = 0;
     uint64_t switches = 0;
     bool linked = false;            // in the guest active-thread list
@@ -146,6 +155,21 @@ public:
     // Runs due events now when allowed (not nested, MSR[EE] set), then preempts if needed.
     void safe_point(PpcContext& ctx);
 
+    // ---- host work
+    // Queues `action` to run on the kernel thread (at the next safe point, or at once if
+    // the kernel is idle). The only kernel call that is safe from other host threads.
+    void post_host_action(std::function<void()> action);
+    // Runs the queued host actions; kernel thread only. Actions must not run guest code:
+    // they wake threads and schedule events.
+    void drain_host_actions();
+    // Outstanding host operations (kernel thread only). Each begin is ended once, when
+    // its completion has been handled on the kernel thread.
+    void begin_host_io() { ++pending_host_io_; }
+    void end_host_io() {
+        if (pending_host_io_ > 0) --pending_host_io_;
+    }
+    size_t pending_host_io() const { return pending_host_io_; }
+
     // ---- threads
     // Creates a suspended thread that will run entry(param) on the given guest stack.
     Thread& create_thread(uint32_t guest, uint32_t entry, uint32_t param, uint32_t stack_top, int priority,
@@ -157,8 +181,10 @@ public:
     void adopt_current(uint32_t guest);
 
     void make_ready(Thread& thread);
-    // Blocks the current thread on `key` until wake_all(key).
-    void block_current(WaitKey key);
+    // Blocks the current thread on `key` until wake_all(key). If the thread is finished
+    // (cancelled, reclaimed) instead of resuming, `on_aborted` runs on the kernel thread so
+    // whoever would have resumed it lets go of its state; it must not run guest code.
+    void block_current(WaitKey key, std::function<void()> on_aborted = {});
     // Readies every thread blocked on `key`; returns how many.
     size_t wake_all(WaitKey key);
     void sleep_current_until(Ticks when);
@@ -220,6 +246,9 @@ private:
     void switch_to(Thread& thread);
     void switch_to_root();
     void deliver_events();
+    // Idle with host work outstanding: waits for a host action, at most until the next
+    // event or a short slice, and advances virtual time by the real time that passed.
+    void wait_for_host();
     void link_active(Thread& thread);
     void unlink_active(Thread& thread);
     bool active_list_contains(uint32_t guest) const;
@@ -249,6 +278,12 @@ private:
     std::string stop_reason_;
     std::unordered_map<uint32_t, EventId> alarm_events_;
     uint32_t switch_thread_callback_ = 0;
+
+    std::mutex host_mutex_;
+    std::condition_variable host_wake_;
+    std::vector<std::function<void()>> host_actions_;  // guarded by host_mutex_
+    std::atomic<bool> host_actions_queued_{false};
+    size_t pending_host_io_ = 0;
 };
 
 // Calls a guest function on `ctx` like a nested `bl`: arguments in r3.., result in r3.

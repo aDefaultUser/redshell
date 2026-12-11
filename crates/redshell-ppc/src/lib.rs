@@ -5,10 +5,12 @@ pub mod codegen;
 pub mod decode;
 pub mod disasm;
 pub mod dol;
+pub mod kamek;
 pub mod manifest;
 pub mod program;
 pub mod rel;
 pub mod symbols;
+pub mod wwfc;
 
 pub use decode::{Ins, Opcode};
 

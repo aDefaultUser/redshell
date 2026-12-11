@@ -1,9 +1,11 @@
 #include "hle/kernel.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 #include "redshell/dispatch.h"
 #include "redshell/hle.h"
@@ -16,6 +18,8 @@ Kernel* g_kernel = nullptr;
 // Virtual cost of a time-base read and of an HLE call, so polling loops see time pass.
 constexpr Ticks kTimebaseReadCost = 8;
 constexpr Ticks kHleCallCost = ticks_from_us(1);
+// Longest real-time wait of an idle kernel for host work before it checks again.
+constexpr Ticks kHostWaitSlice = ticks_from_us(2000);
 
 uint64_t virtual_timebase() {
     Kernel& kernel = Kernel::get();
@@ -128,8 +132,43 @@ void Kernel::deliver_events() {
     in_interrupt_ = false;
 }
 
+void Kernel::post_host_action(std::function<void()> action) {
+    {
+        std::lock_guard lock(host_mutex_);
+        host_actions_.push_back(std::move(action));
+        host_actions_queued_.store(true, std::memory_order_release);
+    }
+    host_wake_.notify_one();
+}
+
+void Kernel::drain_host_actions() {
+    if (!host_actions_queued_.load(std::memory_order_acquire)) return;
+    std::vector<std::function<void()>> actions;
+    {
+        std::lock_guard lock(host_mutex_);
+        actions.swap(host_actions_);
+        host_actions_queued_.store(false, std::memory_order_relaxed);
+    }
+    for (auto& action : actions) action();
+}
+
+void Kernel::wait_for_host() {
+    Ticks budget = kHostWaitSlice;
+    if (!events_.empty()) budget = std::min(budget, events_.begin()->first.when - clock_);
+    const auto start = std::chrono::steady_clock::now();
+    {
+        std::unique_lock lock(host_mutex_);
+        host_wake_.wait_for(lock, std::chrono::microseconds(budget * 1'000'000 / kTicksPerSecond),
+                            [this] { return !host_actions_.empty(); });
+    }
+    const auto waited = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
+    clock_ += std::min(budget, ticks_from_us(static_cast<uint64_t>(waited.count())));
+    note_progress();
+}
+
 void Kernel::safe_point(PpcContext& ctx) {
     if (in_interrupt_ || current_ == nullptr || &ctx != &current_->ctx) return;
+    drain_host_actions();
     if (!stop_ && (ctx.msr & kMsrEE) && has_due_events()) deliver_events();
     // The kernel stopped (here or earlier): unwind this thread instead of returning to guest code.
     if (stop_) throw KernelStop{};
@@ -302,15 +341,17 @@ void Kernel::check_can_block() const {
     if (current_ == nullptr) throw std::logic_error("blocking call outside a guest thread");
 }
 
-void Kernel::block_current(WaitKey key) {
+void Kernel::block_current(WaitKey key, std::function<void()> on_aborted) {
     check_can_block();
     Thread* self = current_;
     self->state = ThreadState::Waiting;
     self->waiting_on = key;
+    self->on_wait_aborted = std::move(on_aborted);
     if (self->guest != 0 && key <= 0xFFFFFFFFu) mem_.write32(self->guest + os_thread::kQueue, static_cast<uint32_t>(key));
     waiters_[key].push_back(self);
     sync_guest(*self);
     switch_to_root();
+    self->on_wait_aborted = nullptr;
 }
 
 size_t Kernel::wake_all(WaitKey key) {
@@ -383,6 +424,8 @@ void Kernel::finish_thread(Thread& thread, uint32_t value) {
         if (const auto it = waiters_.find(thread.waiting_on); it != waiters_.end()) std::erase(it->second, &thread);
         thread.waiting_on = 0;
     }
+    // Woken or not, it will never return from block_current to collect what it waited for.
+    if (auto aborted = std::exchange(thread.on_wait_aborted, nullptr)) aborted();
     release_mutexes(thread);
     thread.state = thread.detached ? ThreadState::Dead : ThreadState::Moribund;
     if (thread.guest != 0) {
@@ -442,8 +485,16 @@ void Kernel::boot(uint32_t entry) {
 void Kernel::run() {
     while (!stop_) {
         try {
+            drain_host_actions();
             if (Thread* next = pick_ready()) {
                 switch_to(*next);
+                last_thread_run_ = clock_;
+                continue;
+            }
+            if (pending_host_io_ > 0) {
+                // Blocked on the network, not hung: let real time pass until it answers.
+                if (!has_due_events()) wait_for_host();
+                deliver_events();
                 last_thread_run_ = clock_;
                 continue;
             }

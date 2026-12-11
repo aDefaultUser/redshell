@@ -104,6 +104,76 @@ frame rate, the game's own rate and speed, and the scale, for example
        --dump-wav build/audio.wav
    ```
 
+### Retro Rewind and other Pulsar mods
+
+RedShell lifts Pulsar/Kamek mods offline. `--riivolution` reads a Riivolution XML: its
+selected options' `<memory>` patches and the Kamek module next to its loader
+(`Code.pul`) are linked into the lifted image, and at run time the same XML maps the
+mod's files and folders onto the disc. Retro Rewind v6.13.5 (PAL) boots, saves its
+settings under `/shared2/Pulsar/RetroRewind6` in the NAND sandbox and races its custom
+tracks:
+
+```sh
+./target/release/redshell lift build/extracted --out build/generated-rr \
+    --symbols build/symbols/symbols.txt --rel-symbols build/symbols/rel_symbols.txt \
+    --hle runtime/hle/imports.txt \
+    --riivolution /path/to/sd/riivolution/RetroRewind6.xml
+cmake -S . -B build/cmake-rr -G Ninja -DCMAKE_CXX_COMPILER=clang++ \
+      -DCMAKE_BUILD_TYPE=Release -DREDSHELL_GENERATED_DIR=$PWD/build/generated-rr
+ninja -C build/cmake-rr
+./build/cmake-rr/redshell_play --extracted build/extracted --generated build/generated-rr \
+    --riivolution /path/to/sd/riivolution/RetroRewind6.xml --nand-dir build/nand-rr
+```
+
+* Paths in the XML are relative to the SD card root, by default the parent of the
+  XML's directory (`--riivolution-root DIR` changes it). Missing optional files are
+  skipped with a note.
+* With no `--riivolution-choice "OPTION=CHOICE"`, a `Pack` option is enabled and other
+  options use their `default` attribute. An empty choice disables an option. Pass the
+  same choices to `lift` and to `redshell_boot`/`redshell_play`.
+* The module is placed where Pulsar's loader puts it on a PAL console: allocated from
+  the game's system heap at the end of `EGG::BaseSystem::initMemory` (0x803992E0),
+  which Retro Rewind's integrity checks depend on. `--kamek PATH`, `--kamek-region`,
+  `--kamek-base`, `--kamek-heap` and `--kamek-hook` override the defaults;
+  `--kamek-base 0x81600000` reserves the top of MEM1 instead.
+* Hand-written hooks that return through a rewritten LR (a constant, an offset, or a
+  branch back into the caller) or through CTR (`mflr; addi; mtctr; bctr`) are
+  recognized and lifted as jumps, as are constant `lis/ori; mtctr; bctrl` calls;
+  `lift_report.txt` lists them.
+* Retro Rewind's menus treat the Wii Remote as the main controller: use
+  `--controller both` (or `wiimote`). On the character screen A and B change skins;
+  2 confirms, as on a sideways Wii Remote.
+
+### Retro WFC (online)
+
+Retro Rewind goes online by downloading a signed WiiLink WFC payload that patches the
+game. A lifted game cannot run code it has never seen, so the payload is lifted ahead of
+time. Save the one the server sends (`rwfc-payload-RMCPD00.bin` for PAL) and pass it to
+`lift` along with the Retro Rewind options above:
+
+```sh
+./target/release/redshell lift build/extracted --out build/generated-rr-wfc \
+    ... --riivolution /path/to/sd/riivolution/RetroRewind6.xml \
+    --rwfc-payload rwfc-payload-RMCPD00.bin
+./build/cmake-rr-wfc/redshell_play --extracted build/extracted --generated build/generated-rr-wfc \
+    --riivolution /path/to/sd/riivolution/RetroRewind6.xml --nand-dir build/nand-rr \
+    --keys-bin keys/keys.bin
+```
+
+* The payload is relocated at a fixed MEM1 address (`--rwfc-base`, default
+  0x81680000; the MEM1 arena ends below it) and its game patches are applied to the
+  lifted image, after the Riivolution and Kamek patches, as a console applies them.
+  `lift` prints the payload version, the patches that override earlier ones and the
+  SHA-256 of the payload body.
+* When the game hands its download to the payload (after checking the server's RSA
+  signature), RedShell checks that the download is the lifted payload (same size and
+  body SHA-256) and enters it at its patch-free `StaticEntry`. A different payload
+  stops the game with "Retro WFC payload from server does not match the lifted
+  payload": download the new one and lift again.
+* Signing in needs your console's `keys.bin` (see `--keys-bin` below).
+* `REDSHELL_NET_TRACE=1` prints name lookups, connections and the start of what each
+  guest socket sends and receives.
+
 ### Useful options
 
 Both `redshell_play` and `redshell_boot` accept:
@@ -114,7 +184,18 @@ Both `redshell_play` and `redshell_boot` accept:
   on its own means Start / plus.
 * `--screenshot FRAME:PATH.png` saves the displayed frame.
 * `--mod-dir DIR` overlays files on top of the disc.
+* `--riivolution XML` applies a Riivolution XML's file and folder patches (see above).
 * `--nand-dir DIR` holds the NAND sandbox where saves are written.
+* `--keys-bin PATH` loads a BootMii/Dolphin `keys.bin` (1024 bytes) dumped from your
+  own console. `/dev/es` signs with its console key, which online services such as
+  Retro WFC check at sign-in. Without the flag, `$REDSHELL_KEYS_BIN` and then
+  `keys/keys.bin` are used if present; without a key, offline play is unaffected.
+
+Each NAND sandbox is one console. On first boot RedShell gives it a PAL product code
+and serial number, a MAC address and a registered Wii number, and keeps them in
+`redshell_identity.txt` and the WiiConnect24 configuration, so the console looks the
+same to online services on every boot. A NAND imported from a real console keeps its own
+`setting.txt` and Wii number. Network requests go to the host's sockets (IPv4).
 
 `redshell_play` also takes:
 
@@ -188,10 +269,10 @@ The GameCube controller is the default and is enough to reach the menus. With
 ```
 crates/
   redshell-disc/     Wii ISO parsing, partition decryption, FST, Yaz0
-  redshell-ppc/      DOL/REL loading, Broadway decoder, analysis, C++20 generator
+  redshell-ppc/      DOL/REL/Kamek loading, Broadway decoder, analysis, C++20 generator
   redshell-cli/      the `redshell` binary: inspect, extract, lift
 runtime/
-  include/redshell/  guest CPU context, memory, dispatch, VFS, Vulkan host
+  include/redshell/  guest CPU context, memory, dispatch, VFS, Riivolution, Vulkan host
   src/               runtime core, loader, SDL3 input
   src/hle/           clean-room OS and device HLE (threads, DVD, NAND, IOS, VI, AX, input)
   src/gx/            GX command processor, transform, textures, TEV shader, Vulkan renderer

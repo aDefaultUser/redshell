@@ -26,6 +26,9 @@ fn li(d: u32, v: i32) -> u32 {
 fn lis(d: u32, v: i32) -> u32 {
     d_form(15, d, 0, v)
 }
+fn ori(a: u32, s: u32, v: i32) -> u32 {
+    d_form(24, s, a, v)
+}
 fn addi(d: u32, a: u32, v: i32) -> u32 {
     d_form(14, d, a, v)
 }
@@ -185,6 +188,48 @@ fn sample_functions() -> Vec<(u32, &'static str, Vec<u32>)> {
         ),
         (0x8000_3140, "truncate", vec![fctiwz(2, 1), addi(5, 1, -8), stfiwx(2, 0, 5), lwz(3, -8, 1), BLR]),
         (0x8000_3160, "add64", vec![addc(4, 4, 6), adde(3, 3, 5), BLR]),
+        // Calls a hook that leaves with a plain `b` past the call site, as Kamek hooks do.
+        (
+            0x8000_3180,
+            "hook_caller",
+            vec![
+                stwu(1, -16, 1),
+                mfspr(0, 8),
+                stw(0, 20, 1),
+                bl(0x34),
+                li(3, 1), // skipped by the hook
+                mfspr(5, 8),
+                lwz(0, 20, 1),
+                mtspr(8, 0),
+                addi(1, 1, 16),
+                BLR,
+            ],
+        ),
+        (0x8000_31C0, "hook", vec![li(4, 7), b(-0x30)]),
+        // Calls a hook through CTR (as WWFC's BRANCH_CTR_LINK patches do) that resumes it
+        // through CTR two instructions past the call site, leaving LR alone.
+        (
+            0x8000_31E0,
+            "ctr_hook_caller",
+            vec![
+                stwu(1, -16, 1),
+                mfspr(0, 8),
+                stw(0, 20, 1),
+                lis(12, 0x8000),
+                ori(12, 12, 0x3220),
+                mtspr(9, 12),
+                BCTRL,
+                li(3, 1), // skipped by the hook
+                li(3, 2), // skipped by the hook
+                mfspr(5, 8),
+                mfspr(6, 9),
+                lwz(0, 20, 1),
+                mtspr(8, 0),
+                addi(1, 1, 16),
+                BLR,
+            ],
+        ),
+        (0x8000_3220, "ctr_hook", vec![li(4, 9), mfspr(12, 8), addi(12, 12, 8), mtspr(9, 12), BCTR]),
     ]
 }
 
@@ -208,8 +253,10 @@ fn sample_program() -> Program {
         ],
         TEXT,
     );
-    for (address, name, _) in sample_functions() {
-        program.functions.insert(address, FunctionSymbol { name: name.into(), size: None });
+    for (address, name, code) in sample_functions() {
+        // The hook's branch-back is recognized only inside a sized caller.
+        let size = (name == "hook_caller").then_some(code.len() as u32 * 4);
+        program.functions.insert(address, FunctionSymbol { name: name.into(), size });
     }
     program
 }
@@ -221,8 +268,14 @@ fn sample_guest_lifts_to_the_checked_in_fixture() {
     assert!(analysis.unsupported.is_empty());
     assert!(analysis.bad_targets.is_empty());
     let starts: Vec<u32> = analysis.functions.iter().map(|f| f.start).collect();
-    let expected: Vec<u32> = sample_functions().iter().map(|f| f.0).collect();
+    // The hook's resume address becomes an entry point of its own.
+    let mut expected: Vec<u32> = sample_functions().iter().map(|f| f.0).collect();
+    expected.push(0x8000_3194);
+    expected.sort();
     assert_eq!(starts, expected);
+    assert_eq!(analysis.branch_returns.get(&0x8000_31C4), Some(&0x8000_3194));
+    assert_eq!(analysis.ctr_calls.get(&0x8000_31F8), Some(&0x8000_3220));
+    assert_eq!(analysis.ctr_return_sites.get(&0x8000_3230).map(|d| d.iter().copied().collect()), Some(vec![8]));
     assert_eq!(analysis.jump_tables[&0x8000_30DC].targets, vec![0x8000_30E0, 0x8000_30E8, 0x8000_30F0]);
     // The dead `nop` inside fib is not lifted.
     assert!(!analysis.functions[1].instructions.contains(&0x8000_307C));

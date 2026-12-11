@@ -231,6 +231,27 @@ int32_t Nand::type(std::string_view path, uint8_t* type) const {
     }
 }
 
+int32_t Nand::read_dir(std::string_view path, std::vector<std::string>* names) const {
+    const auto guest = absolute(path);
+    if (!guest) return kInvalid;
+    const fs::file_type kind = host_type(*guest);
+    if (kind == fs::file_type::symlink) return kAccess;
+    if (kind != fs::file_type::directory) return kNoExists;
+    names->clear();
+    std::error_code error;
+    for (fs::directory_iterator it(host_path(*guest), error), end; !error && it != end; it.increment(error)) {
+        // Like every other lookup, entries that are links (or anything but files and
+        // directories) do not exist inside the sandbox.
+        const fs::file_type type = it->symlink_status(error).type();
+        if (type == fs::file_type::regular || type == fs::file_type::directory) {
+            names->push_back(it->path().filename().string());
+        }
+    }
+    if (error) return kUnknown;
+    std::sort(names->begin(), names->end());
+    return kOk;
+}
+
 // ---------------------------------------------------------------- handlers
 
 namespace {
@@ -308,8 +329,11 @@ int32_t status_of(Memory& mem, uint32_t path, uint32_t out) {
     return Nand::kOk;
 }
 
-void nand_init(PpcContext& ctx, Memory&) {
+// Like the SDK's NANDInit, this opens the ISFS library (/dev/fs and its IPC heap), so
+// code calling ISFS_* directly, such as Pulsar's NAND I/O, reaches the IOS HLE.
+void nand_init(PpcContext& ctx, Memory& mem) {
     System::get().milestone("NANDInit");
+    System::get().call_symbol(ctx, mem, "ISFS_OpenLib");
     return_s32(ctx, Nand::kOk);
 }
 

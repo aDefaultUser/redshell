@@ -1,6 +1,7 @@
 // Guest image loading and the boot environment the Wii loader leaves behind.
 #include <gtest/gtest.h>
 
+#include <openssl/evp.h>
 #include <unistd.h>
 
 #include <filesystem>
@@ -51,8 +52,11 @@ TEST_F(LoaderTest, CopiesSectionsInsideAClearedBssAndAppliesPatches) {
 
     // The BSS range spans the data section, like .sdata inside a real DOL's BSS.
     static constexpr GuestSection kSections[] = {{0x100, 0x80004000, 8, true}, {0x108, 0x80005010, 8, false}};
-    static constexpr GuestPatch kPatches[] = {{0x80004004, 0x60000000}};
-    const GuestLayout layout{0x80004000, kSections, 0x80005000, 0x40, {}, kPatches, {}, {}};
+    // A word, and a byte patch at an odd address.
+    static constexpr GuestPatch kPatches[] = {{0x80004004, 0x60000000, 4}, {0x80005015, 0xAB, 1}};
+    // Low-memory patches wait for the boot environment.
+    static constexpr GuestPatch kBootPatches[] = {{0x80001200, 0x01, 1}};
+    const GuestLayout layout{0x80004000, kSections, 0x80005000, 0x40, {}, kPatches, {}, {}, kBootPatches};
     for (uint32_t a = 0x80005000; a < 0x80005040; a += 4) mem.write32(a, 0xFFFFFFFF);
 
     const LoadedImage image = load_guest_image(mem, layout, dir / "main.dol", dir);
@@ -61,8 +65,62 @@ TEST_F(LoaderTest, CopiesSectionsInsideAClearedBssAndAppliesPatches) {
     EXPECT_EQ(mem.read32(0x80004004), 0x60000000u);  // patched
     EXPECT_EQ(mem.read32(0x80005000), 0u);
     EXPECT_EQ(mem.read32(0x80005010), 0xCAFEF00Du);
-    EXPECT_EQ(mem.read32(0x80005014), 0x12345678u);
+    EXPECT_EQ(mem.read32(0x80005014), 0x12AB5678u);
     EXPECT_EQ(mem.read32(0x8000503C), 0u);
+    EXPECT_EQ(mem.read8(0x80001200), 0u);
+    apply_boot_patches(mem, layout);
+    EXPECT_EQ(mem.read8(0x80001200), 1u);
+}
+
+TEST_F(LoaderTest, KamekImagesAreReadAndItsPatchesSkipped) {
+    write(dir / "main.dol", std::vector<uint8_t>(0x10, 0));
+    write(dir / "Code.pul.81600000.bin", words({0x4E800020, 0x81600000}));
+    static constexpr GuestKamek kKamek{
+        "Code.pul.81600000.bin", 0x81600000, 8, 0x100, 0x81600004, 0x81600008, 0x80242698, 0, 0x800017B0, {}};
+    // A patch inside the module is part of its image file, not applied at load time.
+    static constexpr GuestPatch kPatches[] = {{0x81600000, 0x60000000, 4}};
+    GuestLayout layout{0x80004000, {}, 0, 0, {}, kPatches, {}, {}};
+    layout.kamek = &kKamek;
+    const LoadedImage image = load_guest_image(mem, layout, dir / "main.dol", dir);
+    EXPECT_EQ(image.kamek_image, words({0x4E800020, 0x81600000}));
+    EXPECT_EQ(mem.read32(0x81600000), 0u);
+
+    write(dir / "Code.pul.81600000.bin", words({0x4E800020}));
+    EXPECT_THROW(load_guest_image(mem, layout, dir / "main.dol", dir), std::runtime_error);
+}
+
+TEST_F(LoaderTest, WwfcPayloadsArePlacedAtTheirBaseAndTheirPatchesSkipped) {
+    write(dir / "main.dol", std::vector<uint8_t>(0x10, 0));
+    std::vector<uint8_t> payload = words({0x57574643, 0x81680008, 0x4E800020});
+    write(dir / "payload.81680000.bin", payload);
+    GuestWwfc wwfc{"payload.81680000.bin", 0x81680000, 12, 0, 8, 0x1001, {}, {}};
+    unsigned int length = 0;
+    ASSERT_EQ(EVP_Digest(payload.data(), payload.size(), wwfc.image_sha256, &length, EVP_sha256(), nullptr), 1);
+    // A patch inside the payload is part of its image file.
+    static constexpr GuestPatch kPatches[] = {{0x81680008, 0x60000000, 4}};
+    GuestLayout layout{0x80004000, {}, 0, 0, {}, kPatches, {}, {}};
+    layout.wwfc = &wwfc;
+    load_guest_image(mem, layout, dir / "main.dol", dir);
+    EXPECT_EQ(mem.read32(0x81680000), 0x57574643u);
+    EXPECT_EQ(mem.read32(0x81680004), 0x81680008u);
+    EXPECT_EQ(mem.read32(0x81680008), 0x4E800020u);
+
+    // A same-size image that differs from the lifted one in a single byte is rejected.
+    payload[9] ^= 0x01;
+    write(dir / "payload.81680000.bin", payload);
+    mem.write32(0x81680008, 0);
+    try {
+        load_guest_image(mem, layout, dir / "main.dol", dir);
+        ADD_FAILURE() << "a modified payload image loaded";
+    } catch (const std::runtime_error& error) {
+        EXPECT_NE(std::string(error.what()).find("does not match the lifted Retro WFC payload; re-run"),
+                  std::string::npos)
+            << error.what();
+    }
+    EXPECT_EQ(mem.read32(0x81680008), 0u);  // nothing was placed
+
+    write(dir / "payload.81680000.bin", words({0x57574643}));
+    EXPECT_THROW(load_guest_image(mem, layout, dir / "main.dol", dir), std::runtime_error);
 }
 
 TEST_F(LoaderTest, RejectsStaleModuleImages) {
@@ -90,7 +148,9 @@ TEST_F(LoaderTest, BootEnvironmentPlacesFstAndFillsLowMemory) {
     EXPECT_EQ(env.game_id, "RMCP01");
     EXPECT_EQ(env.title_id_low, 0x524D4350u);
     EXPECT_EQ(env.tv_format, 1u);  // PAL
-    EXPECT_EQ(env.fst_address, (0x81800000u - 0x64u) & ~0x1Fu);
+    // The FST sits below the top 32 bytes of MEM1, which stay zero (not a vWii).
+    EXPECT_EQ(env.fst_address, (0x81800000u - 0x20u - 0x64u) & ~0x1Fu);
+    EXPECT_EQ(mem.read32(0x817FFFF8), 0u);
     EXPECT_EQ(env.bi2_address, env.fst_address - 0x2000);
     EXPECT_LT(env.arena_hi, env.bi2_address);
     EXPECT_LT(env.interrupt_stack_top, env.bi2_address);
@@ -109,6 +169,39 @@ TEST_F(LoaderTest, BootEnvironmentPlacesFstAndFillsLowMemory) {
     EXPECT_EQ(mem.read32(0x80003140), kIosVersion);
     EXPECT_EQ(mem.read32(env.fst_address), 0x01000000u);
     EXPECT_EQ(mem.read8(env.bi2_address), 0xB2u);
+
+    // A Kamek module ends the MEM1 arena below itself, and must fit under the runtime area.
+    GuestKamek kamek{"k.bin", 0x81600000, 0x77944, 0x38158, 0, 0, 0, 0, 0, {}};
+    const BootEnvironment modded = setup_boot_environment(mem, dir / "sys", {}, &kamek);
+    EXPECT_EQ(modded.arena_hi, 0x81600000u);
+    EXPECT_EQ(mem.read32(0x80000034), 0x81600000u);
+    EXPECT_EQ(mem.read32(0x80003110), 0x81600000u);
+    kamek.base = 0x81780000;
+    EXPECT_THROW(setup_boot_environment(mem, dir / "sys", {}, &kamek), std::runtime_error);
+    // A module the guest heap allocates at boot leaves the arena alone.
+    kamek.base = 0x803992E0;
+    kamek.heap = 0x802A40A4;
+    EXPECT_EQ(setup_boot_environment(mem, dir / "sys", {}, &kamek).arena_hi, env.arena_hi);
+
+    // A WWFC payload also ends the arena below itself, clear of the runtime area and of a
+    // statically placed Kamek module.
+    GuestWwfc wwfc{"p.bin", 0x81680000, 0x7140, 0xC94, 0x43F0, 0x1001, {}, {}};
+    EXPECT_EQ(setup_boot_environment(mem, dir / "sys", {}, nullptr, &wwfc).arena_hi, 0x81680000u);
+    EXPECT_EQ(mem.read32(0x80003110), 0x81680000u);
+    EXPECT_EQ(setup_boot_environment(mem, dir / "sys", {}, &kamek, &wwfc).arena_hi, 0x81680000u);  // heap Kamek
+    kamek = {"k.bin", 0x81600000, 0x77944, 0x38158, 0, 0, 0, 0, 0, {}};
+    EXPECT_THROW(setup_boot_environment(mem, dir / "sys", {}, &kamek, &wwfc), std::runtime_error);
+    kamek.base = 0x81500000;
+    EXPECT_EQ(setup_boot_environment(mem, dir / "sys", {}, &kamek, &wwfc).arena_hi, 0x81500000u);
+    for (const uint32_t base : {0x80000000u, env.runtime_area - 0x7000u}) {
+        wwfc.base = base;
+        EXPECT_THROW(setup_boot_environment(mem, dir / "sys", {}, nullptr, &wwfc), std::runtime_error) << base;
+    }
+
+    // A merged FST replaces sys/fst.bin.
+    std::vector<uint8_t> merged = words({0x01000000, 0, 1});
+    merged.resize(0x100, 0);
+    EXPECT_EQ(setup_boot_environment(mem, dir / "sys", merged).fst_size, 0x100u);
 }
 
 }  // namespace

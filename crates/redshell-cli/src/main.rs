@@ -1,12 +1,15 @@
 //! `redshell`: inspect and extract Wii discs, and lift their code to C++20.
 
-use anyhow::{bail, Context, Result};
+mod riivolution;
+
+use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
 use redshell_disc::{load_common_key, yaz0, Partition, WiiDisc};
 use redshell_ppc::analysis::analyze;
 use redshell_ppc::codegen::{generate, CodegenOptions, BANNER};
 use redshell_ppc::dol::Dol;
-use redshell_ppc::manifest::{HleOverride, Manifest};
+use redshell_ppc::kamek::Region;
+use redshell_ppc::manifest::{HleOverride, KamekModule, Manifest, WwfcModule};
 use redshell_ppc::program::Program;
 use redshell_ppc::rel::Rel;
 use redshell_ppc::symbols::parse_u32;
@@ -75,7 +78,110 @@ enum Command {
         /// HLE override list (`Name` or `0xADDRESS Name` per line), added to the manifest's list.
         #[arg(long)]
         hle: Option<PathBuf>,
+        #[command(flatten)]
+        mods: Box<ModArgs>,
     },
+}
+
+/// Code mods layered on the image: a Riivolution XML's memory patches and its Kamek module.
+#[derive(clap::Args)]
+struct ModArgs {
+    /// Riivolution XML whose selected options' memory patches (and Pulsar Code.pul) to lift.
+    #[arg(long)]
+    riivolution: Option<PathBuf>,
+    /// SD card root the XML's paths are relative to (default: the parent of its directory).
+    #[arg(long)]
+    riivolution_root: Option<PathBuf>,
+    /// `OPTION=CHOICE` selections (an empty CHOICE disables; default: Pack=Enabled when the
+    /// XML has that option). Pass the same to redshell_boot/redshell_play.
+    #[arg(long = "riivolution-choice", value_parser = riivolution::parse_choice)]
+    riivolution_choices: Vec<(String, String)>,
+    /// Kamek v2 binary or Pulsar Code.pul (default: the one next to the XML's loader).
+    #[arg(long)]
+    kamek: Option<PathBuf>,
+    /// Pinned load address of the Kamek module (default: where Pulsar's loader puts it on a
+    /// console, allocated from the system heap; 0x81600000 reserves the top of MEM1 instead).
+    #[arg(long, value_parser = parse_address)]
+    kamek_base: Option<u32>,
+    /// Address of the EGG::Heap* to allocate the module from at boot (default: Pulsar's).
+    #[arg(long, value_parser = parse_address)]
+    kamek_heap: Option<u32>,
+    /// Region binary to take from a Pulsar container: pal, usa, japan or korea.
+    #[arg(long, value_parser = parse_region, default_value = "pal")]
+    kamek_region: Region,
+    /// The `blr` replaced by the Kamek loader (default: the region's EGG::BaseSystem::initMemory end).
+    #[arg(long, value_parser = parse_address)]
+    kamek_hook: Option<u32>,
+    /// Retro WFC / WiiLink WFC payload (e.g. rwfc-payload-RMCPD00.bin) to lift for online play.
+    #[arg(long)]
+    rwfc_payload: Option<PathBuf>,
+    /// Pinned MEM1 address of the payload (32-byte aligned, default 0x81680000).
+    #[arg(long, value_parser = parse_address, requires = "rwfc_payload")]
+    rwfc_base: Option<u32>,
+}
+
+fn parse_region(text: &str) -> Result<Region, String> {
+    Region::parse(text).ok_or_else(|| format!("unknown region `{text}` (pal, usa, japan or korea)"))
+}
+
+/// Adds the code mods to the manifest: Riivolution memory patches first (the disc loader
+/// applies them before boot), then the Kamek module.
+fn apply_mods(manifest: &mut Manifest, mods: &ModArgs) -> Result<()> {
+    let mut kamek = mods.kamek.as_deref().map(absolute);
+    let mut ctor_hook = mods.kamek_hook;
+    if let Some(xml) = &mods.riivolution {
+        let text = std::fs::read_to_string(xml).with_context(|| format!("reading {}", xml.display()))?;
+        let root = riivolution::parse_xml(&text).with_context(|| format!("parsing {}", xml.display()))?;
+        // Absolute, so the Code.pul found below does not resolve against the manifest root.
+        let sd_root =
+            match &mods.riivolution_root {
+                Some(root) => absolute(root),
+                None => absolute(xml).parent().and_then(Path::parent).map(Path::to_path_buf).ok_or_else(|| {
+                    anyhow!("cannot derive the SD root from {}; pass --riivolution-root", xml.display())
+                })?,
+            };
+        let choices = match mods.riivolution_choices.as_slice() {
+            [] => riivolution::default_choices(&root),
+            choices => choices.to_vec(),
+        };
+        let code = riivolution::code_patches(&root, &sd_root, &choices)?;
+        println!(
+            "Riivolution {}: {} memory patches; skipped loaders {:?} and their bootstrap hooks {}",
+            xml.display(),
+            code.patches.len(),
+            code.loaders.iter().map(|(at, file)| format!("{file} @ {at:#010x}")).collect::<Vec<_>>(),
+            code.hooks.iter().map(|a| format!("{a:#010x}")).collect::<Vec<_>>().join(", ")
+        );
+        for item in &code.unsupported {
+            println!("  warning: unsupported Riivolution memory patch skipped: {item}");
+        }
+        // The region's loader hook confirms where the module takes over at boot.
+        let region_hook = mods.kamek_region.default_ctor_hook();
+        if ctor_hook.is_none() && !code.hooks.is_empty() {
+            ctor_hook = region_hook.filter(|h| code.hooks.contains(h));
+            if ctor_hook.is_none() {
+                bail!("no {:?} bootstrap hook among {:#x?}; pass --kamek-hook", mods.kamek_region, code.hooks);
+            }
+        }
+        manifest.patches.extend(code.patches);
+        kamek = kamek.or(code.kamek);
+        if kamek.is_none() && !code.loaders.is_empty() {
+            bail!("the XML's loader has no Code.pul next to it; pass --kamek");
+        }
+    }
+    if let Some(path) = kamek {
+        manifest.kamek = Some(KamekModule {
+            path,
+            region: mods.kamek_region,
+            base: mods.kamek_base,
+            heap: mods.kamek_heap,
+            ctor_hook,
+        });
+    }
+    if let Some(path) = &mods.rwfc_payload {
+        manifest.wwfc = Some(WwfcModule { path: absolute(path), base: mods.rwfc_base });
+    }
+    Ok(())
 }
 
 fn parse_address(text: &str) -> Result<u32, String> {
@@ -97,6 +203,7 @@ fn main() -> Result<()> {
             manifest,
             allow_unsupported,
             hle,
+            mods,
         } => {
             let mut manifest = match manifest {
                 Some(path) => Manifest::load(&path)?,
@@ -112,6 +219,7 @@ fn main() -> Result<()> {
                 let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
                 manifest.hle.extend(HleOverride::parse_list(&text)?);
             }
+            apply_mods(&mut manifest, &mods)?;
             lift(&manifest, &out, shard_size, allow_unsupported)
         }
     }
@@ -275,6 +383,12 @@ fn copy_out<R: Read + Seek>(part: &mut Partition<'_, R>, offset: u64, size: u64,
     Ok(())
 }
 
+/// `+0x14` or `-0x24`.
+fn signed_hex(value: i32) -> String {
+    let sign = if value < 0 { '-' } else { '+' };
+    format!("{sign}{:#x}", value.unsigned_abs())
+}
+
 /// Plain-text listing of functions, jump tables and unreached code for debugging the lifter.
 fn report(analysis: &redshell_ppc::analysis::Analysis) -> String {
     use std::fmt::Write as _;
@@ -293,6 +407,33 @@ fn report(analysis: &redshell_ppc::analysis::Analysis) -> String {
     let _ = writeln!(out, "\n# jump tables: bctr table targets");
     for (site, table) in &analysis.jump_tables {
         let _ = writeln!(out, "{site:08X} {:08X} {}", table.table, table.targets.len());
+    }
+    let _ = writeln!(out, "\n# blr to a constant LR: blr target");
+    for (site, target) in &analysis.return_jumps {
+        let _ = writeln!(out, "{site:08X} {target:08X}");
+    }
+    let _ = writeln!(out, "\n# functions returning past their call site: entry deltas");
+    for (entry, deltas) in &analysis.return_offsets {
+        let deltas: Vec<String> = deltas.iter().map(|&d| signed_hex(d)).collect();
+        let _ = writeln!(out, "{entry:08X} {}", deltas.join(" "));
+    }
+    let _ = writeln!(out, "\n# hooks entered with bl that branch back into their caller: b resume");
+    for (site, target) in &analysis.branch_returns {
+        let _ = writeln!(out, "{site:08X} {target:08X}");
+    }
+    let _ = writeln!(out, "\n# constant-target bctrl (direct calls): bctrl target");
+    for (site, target) in &analysis.ctr_calls {
+        let _ = writeln!(out, "{site:08X} {target:08X}");
+    }
+    let _ = writeln!(out, "\n# functions resuming their caller through CTR: entry deltas");
+    for (entry, deltas) in &analysis.ctr_return_offsets {
+        let deltas: Vec<String> = deltas.iter().map(|&d| signed_hex(d)).collect();
+        let _ = writeln!(out, "{entry:08X} {}", deltas.join(" "));
+    }
+    let _ = writeln!(out, "\n# bctr = LR + delta sites: bctr deltas");
+    for (site, deltas) in &analysis.ctr_return_sites {
+        let deltas: Vec<String> = deltas.iter().map(|&d| signed_hex(d)).collect();
+        let _ = writeln!(out, "{site:08X} {}", deltas.join(" "));
     }
     let _ = writeln!(out, "\n# unreached instruction ranges: start end");
     for (start, end) in &analysis.stats.unreached_ranges {
@@ -375,6 +516,73 @@ fn lift(manifest: &Manifest, out: &Path, shard_size: usize, allow_unsupported: b
     if !program.hle_unresolved.is_empty() {
         println!("  HLE names without a function symbol (skipped): {}", program.hle_unresolved.join(", "));
     }
+    println!("  patches:                 {} image, {} low memory", program.patches.len(), program.boot_patches.len());
+    if !program.skipped_patches.is_empty() {
+        let skipped: Vec<_> = program.skipped_patches.iter().map(|a| format!("{a:#010x}")).collect();
+        println!("  conditional patches whose original bytes differ (skipped): {}", skipped.join(", "));
+    }
+    for (address, name) in &program.hle_dropped {
+        println!(
+            "  notice: a patch hooks {name} at {address:#010x}; its HLE override is dropped so the patched code runs"
+        );
+    }
+    for (address, name) in &program.hle_shadowed {
+        println!("  warning: patch at {address:#010x} is inside HLE-overridden {name} and never runs");
+    }
+    if let Some(kamek) = &program.kamek {
+        let k = &kamek.linked;
+        let sha1: String = k.sha1.iter().map(|b| format!("{b:02x}")).collect();
+        let placement = match kamek.heap {
+            Some(heap) => format!("allocated from the heap at *{heap:#010x}"),
+            None => "reserved above the MEM1 arena".into(),
+        };
+        println!(
+            "  Kamek {} ({:?}): {:#010x}..{:#010x} + BSS {:#x} ({placement}), {} constructors, loader at {:#010x}, SHA-1 {sha1}",
+            kamek.name,
+            kamek.region,
+            k.base,
+            k.end(),
+            k.bss_size,
+            k.ctors.len(),
+            kamek.ctor_hook
+        );
+    }
+    if program.kamek.is_some() || program.wwfc.is_some() {
+        println!(
+            "  LR-rewriting hooks:      {} constant returns, {} return-offset callees, {} branch returns, \
+             {} CTR-return callees ({} bctr sites), {} constant bctrl calls",
+            analysis.return_jumps.len(),
+            analysis.return_offsets.len(),
+            analysis.branch_returns.len(),
+            analysis.ctr_return_offsets.len(),
+            analysis.ctr_return_sites.len(),
+            analysis.ctr_calls.len()
+        );
+    }
+    if let Some(wwfc) = &program.wwfc {
+        let p = &wwfc.payload;
+        let sha256: String = p.body_sha256.iter().map(|b| format!("{b:02x}")).collect();
+        println!(
+            "  WWFC {} {} v{} ({}): {:#010x}..{:#010x}, code {:#010x}..{:#010x}, {} of {} patches applied, \
+             StaticEntry {:#010x}, body SHA-256 {sha256}",
+            wwfc.name,
+            p.name,
+            p.version_string(),
+            p.build_timestamp,
+            wwfc.base,
+            wwfc.base + p.size(),
+            wwfc.base + p.ctors_end,
+            wwfc.base + p.executable_end,
+            wwfc.applied,
+            p.patches.len(),
+            wwfc.base + p.static_entry
+        );
+        for (address, len) in &wwfc.overrides {
+            println!(
+                "  notice: WWFC patch at {address:#010x} (+{len:#x}) overrides an earlier Riivolution/Kamek patch"
+            );
+        }
+    }
     for u in analysis.unsupported.iter().take(50) {
         println!("    {:#010x}: {:#010x} (primary opcode {})", u.address, u.word, u.word >> 26);
     }
@@ -402,6 +610,12 @@ fn lift(manifest: &Manifest, out: &Path, shard_size: usize, allow_unsupported: b
     }
     for rel in &program.rels {
         write_if_changed(&out.join(rel.image_file_name()), &rel.image)?;
+    }
+    if let Some(kamek) = &program.kamek {
+        write_if_changed(&out.join(kamek.image_file_name()), &kamek.linked.image)?;
+    }
+    if let Some(wwfc) = &program.wwfc {
+        write_if_changed(&out.join(wwfc.image_file_name()), &wwfc.image)?;
     }
     manifest.save(&out.join("manifest.json"))?;
     write_file(&out.join("lift_report.txt"), report(&analysis).as_bytes())?;
@@ -440,6 +654,46 @@ mod tests {
         left.sort();
         assert_eq!(left, ["functions.h", "hooks.cpp", "notes.h", "shard_0008.cpp"]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn relative_riivolution_roots_give_an_absolute_kamek_path() {
+        let sd = std::env::temp_dir().join(format!("redshell-cli-sd-{}", std::process::id()));
+        std::fs::create_dir_all(sd.join("riivolution")).unwrap();
+        std::fs::create_dir_all(sd.join("Mod/Bin")).unwrap();
+        std::fs::write(sd.join("Mod/Bin/Code.pul"), b"").unwrap();
+        let xml = sd.join("riivolution/mod.xml");
+        std::fs::write(
+            &xml,
+            r#"<wiidisc><options><section name="M"><option name="Pack"><choice name="On"><patch id="p"/></choice>
+               </option></section></options><patch id="p"><memory valuefile="/Mod/Bin/Loader.pul" offset="0x80004000"/>
+               </patch></wiidisc>"#,
+        )
+        .unwrap();
+        // The same SD root, spelled relative to the working directory.
+        let cwd = std::env::current_dir().unwrap();
+        let up: PathBuf = cwd.components().skip(1).map(|_| "..").collect();
+        let relative = up.join(sd.strip_prefix("/").unwrap());
+        assert!(relative.is_relative());
+
+        let mods = ModArgs {
+            riivolution: Some(xml),
+            riivolution_root: Some(relative),
+            riivolution_choices: Vec::new(),
+            kamek: None,
+            kamek_base: None,
+            kamek_heap: None,
+            kamek_region: Region::Pal,
+            kamek_hook: None,
+            rwfc_payload: None,
+            rwfc_base: None,
+        };
+        let mut manifest = Manifest::for_extracted_dir(Path::new("build/extracted"), 0x8051_02E0);
+        apply_mods(&mut manifest, &mods).unwrap();
+        let kamek = manifest.kamek.unwrap().path;
+        assert!(kamek.is_absolute(), "{}", kamek.display());
+        assert!(manifest.root.join(&kamek).is_file());
+        std::fs::remove_dir_all(&sd).unwrap();
     }
 
     #[test]

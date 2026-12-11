@@ -7,7 +7,9 @@
 // turn on redshell_play's picture enhancements (off here, so frames match the console).
 //
 //   redshell_boot --extracted build/extracted --generated build/generated
-//                 [--mod-dir DIR] [--nand-dir build/nand] [--frames N] [--trace]
+//                 [--mod-dir DIR] [--nand-dir build/nand] [--keys-bin keys/keys.bin]
+//                 [--riivolution XML [--riivolution-root DIR] [--riivolution-choice OPTION=CHOICE]...]
+//                 [--frames N] [--trace]
 //                 [--render] [--scale 1-4] [--af 1-16] [--msaa 1|2|4] [--no-copy-filter]
 //                 [--60hz] [--widescreen]
 //                 [--screenshot FRAME:PATH.png]... [--interpolated-shot FRAME:PATH.png]...
@@ -27,6 +29,7 @@
 #include "gx/vk_renderer.h"
 #include "hle/ax_mixer.h"
 #include "redshell/input.h"
+#include "redshell/riivolution.h"
 #include "redshell/vk_host.h"
 #include "redshell/wav.h"
 
@@ -49,14 +52,16 @@ struct Arguments {
 };
 
 [[noreturn]] void usage(const std::string& message) {
-    std::fprintf(stderr,
-                 "%s\nusage: redshell_boot --extracted DIR --generated DIR [--mod-dir DIR] [--nand-dir DIR]\n"
-                 "                     [--frames N] [--watchdog SECONDS] [--trace] [--render] [--scale 1-4]\n"
-                 "                     [--af 1-16] [--msaa 1|2|4] [--no-copy-filter]\n"
-                 "                     [--60hz] [--widescreen] [--screenshot FRAME:PATH.png]...\n"
-                 "                     [--interpolated-shot FRAME:PATH.png]... [--press FIRST-LAST:BUTTON[+BUTTON]]...\n"
-                 "                     [--controller gc|wiimote|both] [--dump-wav PATH.wav]\n",
-                 message.c_str());
+    std::fprintf(
+        stderr,
+        "%s\nusage: redshell_boot --extracted DIR --generated DIR [--mod-dir DIR] [--nand-dir DIR] [--keys-bin PATH]\n"
+        "                     [--riivolution XML [--riivolution-root DIR] [--riivolution-choice OPTION=CHOICE]...]\n"
+        "                     [--frames N] [--watchdog SECONDS] [--trace] [--render] [--scale 1-4]\n"
+        "                     [--af 1-16] [--msaa 1|2|4] [--no-copy-filter]\n"
+        "                     [--60hz] [--widescreen] [--screenshot FRAME:PATH.png]...\n"
+        "                     [--interpolated-shot FRAME:PATH.png]... [--press FIRST-LAST:BUTTON[+BUTTON]]...\n"
+        "                     [--controller gc|wiimote|both] [--dump-wav PATH.wav]\n",
+        message.c_str());
     std::exit(2);
 }
 
@@ -87,8 +92,18 @@ Arguments parse(int argc, char** argv) {
             args.options.generated = value();
         } else if (flag == "--mod-dir") {
             args.options.mod_dir = value();
+        } else if (flag == "--riivolution") {
+            args.options.riivolution = value();
+        } else if (flag == "--riivolution-root") {
+            args.options.riivolution_root = value();
+        } else if (flag == "--riivolution-choice") {
+            const auto choice = parse_riivolution_choice(value());
+            if (!choice) usage("--riivolution-choice needs OPTION=CHOICE");
+            args.options.riivolution_choices.push_back(*choice);
         } else if (flag == "--nand-dir") {
             args.options.nand_dir = value();
+        } else if (flag == "--keys-bin") {
+            args.options.keys_bin = value();
         } else if (flag == "--frames") {
             args.frames = parse_count(flag, value(), 1);
         } else if (flag == "--watchdog") {

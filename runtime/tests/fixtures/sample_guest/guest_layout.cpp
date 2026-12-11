@@ -10,6 +10,8 @@ constexpr std::span<const GuestModule> kModules{};
 
 constexpr std::span<const GuestPatch> kPatches{};
 
+constexpr std::span<const GuestPatch> kBootPatches{};
+
 constexpr std::span<const HleImport> kHleImports{};
 
 constexpr GuestSymbol kSymbols[] = {
@@ -20,9 +22,13 @@ constexpr GuestSymbol kSymbols[] = {
     {0x80003100u, "call_through"},
     {0x80003140u, "truncate"},
     {0x80003160u, "add64"},
+    {0x80003180u, "hook_caller"},
+    {0x800031C0u, "hook"},
+    {0x800031E0u, "ctr_hook_caller"},
+    {0x80003220u, "ctr_hook"},
 };
 
-constexpr GuestLayout kLayout{0x80003000u, kDolSections, 0x00000000u, 0x00000000u, kModules, kPatches, kHleImports, kSymbols};
+constexpr GuestLayout kLayout{0x80003000u, kDolSections, 0x00000000u, 0x00000000u, kModules, kPatches, kHleImports, kSymbols, kBootPatches, nullptr, nullptr};
 
 }  // namespace
 

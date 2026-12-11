@@ -191,8 +191,8 @@ fn layout_file(program: &Program) -> GeneratedFile {
         })
         .collect();
     table(&mut out, "GuestModule", "kModules", &modules);
-    let patches: Vec<String> = program.patches.iter().map(|(a, w)| format!("0x{a:08X}u, 0x{w:08X}u")).collect();
-    table(&mut out, "GuestPatch", "kPatches", &patches);
+    table(&mut out, "GuestPatch", "kPatches", &patch_rows(&program.patches));
+    table(&mut out, "GuestPatch", "kBootPatches", &patch_rows(&program.boot_patches));
     let imports: Vec<String> = program
         .hle
         .iter()
@@ -203,15 +203,71 @@ fn layout_file(program: &Program) -> GeneratedFile {
     names.extend(program.hle.iter().map(|(&a, name)| (a, name.as_str())));
     let symbols: Vec<String> = names.iter().map(|(a, name)| format!("0x{a:08X}u, {}", cpp_string(name))).collect();
     table(&mut out, "GuestSymbol", "kSymbols", &symbols);
+    let kamek = match &program.kamek {
+        Some(kamek) => {
+            let k = &kamek.linked;
+            let sha1: Vec<String> = k.sha1.iter().map(|b| format!("0x{b:02X}")).collect();
+            let _ = writeln!(
+                out,
+                "constexpr GuestKamek kKamek{{{}, 0x{:08X}u, 0x{:08X}u, 0x{:08X}u, 0x{:08X}u, 0x{:08X}u, 0x{:08X}u, \
+                 0x{:08X}u, 0x{:08X}u, {{{}}}}};\n",
+                cpp_string(&kamek.image_file_name()),
+                k.base,
+                k.code_size,
+                k.bss_size,
+                k.base + k.ctor_start,
+                k.base + k.ctor_end,
+                kamek.ctor_hook,
+                kamek.heap.unwrap_or(0),
+                crate::kamek::PULSAR_SHA1_ADDRESS,
+                sha1.join(", ")
+            );
+            "&kKamek"
+        }
+        None => "nullptr",
+    };
+    let wwfc = match &program.wwfc {
+        Some(wwfc) => {
+            let p = &wwfc.payload;
+            let bytes = |digest: &[u8]| digest.iter().map(|b| format!("0x{b:02X}")).collect::<Vec<_>>().join(", ");
+            let _ = writeln!(
+                out,
+                "constexpr GuestWwfc kWwfc{{{}, 0x{:08X}u, 0x{:08X}u, 0x{:08X}u, 0x{:08X}u, 0x{:08X}u, {{{}}}, {{{}}}}};\n",
+                cpp_string(&wwfc.image_file_name()),
+                wwfc.base,
+                p.size(),
+                p.entry_point,
+                p.static_entry,
+                p.version,
+                bytes(&p.body_sha256),
+                bytes(&crate::wwfc::sha256(&wwfc.image))
+            );
+            "&kWwfc"
+        }
+        None => "nullptr",
+    };
     let _ = writeln!(
         out,
         "constexpr GuestLayout kLayout{{0x{:08X}u, kDolSections, 0x{:08X}u, 0x{:08X}u, kModules, kPatches, \
-         kHleImports, kSymbols}};\n",
+         kHleImports, kSymbols, kBootPatches, {kamek}, {wwfc}}};\n",
         program.entry, program.dol_bss.0, program.dol_bss.1
     );
     out.push_str("}  // namespace\n\nconst GuestLayout& guest_layout() { return kLayout; }\n\n");
     out.push_str("}  // namespace redshell::guest\n");
     GeneratedFile { name: "guest_layout.cpp".into(), contents: out }
+}
+
+/// `GuestPatch` rows: each patch split into big-endian pieces of at most four bytes.
+fn patch_rows(patches: &[(u32, Vec<u8>)]) -> Vec<String> {
+    let mut rows = Vec::new();
+    for (address, bytes) in patches {
+        for (i, chunk) in bytes.chunks(4).enumerate() {
+            let value = chunk.iter().fold(0u32, |v, &b| v << 8 | u32::from(b));
+            let width = 2 * chunk.len();
+            rows.push(format!("0x{:08X}u, 0x{value:0width$X}u, {}", address + 4 * i as u32, chunk.len()));
+        }
+    }
+    rows
 }
 
 fn dispatch_file(analysis: &Analysis) -> GeneratedFile {
@@ -699,14 +755,19 @@ impl Lifter<'_> {
                 let target = branch_target(ins, pc);
                 let link = format!("ctx.lr = 0x{next:08X}u;");
                 let cond = (ins.opcode() == Bc).then(|| condition(ins.bo(), ins.bi())).flatten();
-                match cond {
+                let call = match cond {
                     // `bl $+4` only materializes the PC.
-                    None if target == next => link,
+                    None if target == next => return link,
                     // Both outcomes continue at $+4, but the condition may still decrement CTR.
-                    Some(cond) if target == next => format!("{link} static_cast<void>({cond});"),
+                    Some(cond) if target == next => return format!("{link} static_cast<void>({cond});"),
                     Some(cond) => format!("{link} if ({cond}) {}", self.call(pc, target)),
                     None => format!("{link} {}", self.call(pc, target)),
-                }
+                };
+                call + &self.continuations(pc, target)
+            }
+            // A hook's branch back into its caller returns there (see Analysis::branch_returns).
+            B if self.analysis.branch_returns.contains_key(&pc) => {
+                format!("ctx.branch_return = 0x{:08X}u; return;", self.analysis.branch_returns[&pc])
             }
             B => self.jump(pc, branch_target(ins, pc)),
             Bc => {
@@ -724,14 +785,29 @@ impl Lifter<'_> {
                     None => format!("{call}dispatch(ctx, mem, target); }}"),
                 }
             }
+            Bclr if self.analysis.return_jumps.contains_key(&pc) => self.jump(pc, self.analysis.return_jumps[&pc]),
             Bclr => match condition(ins.bo(), ins.bi()) {
                 Some(cond) => format!("if ({cond}) return;"),
                 None => "return;".into(),
             },
+            // `lis/ori; mtctr; bctrl` with a constant target is a direct call.
+            Bcctr if ins.lk() && self.analysis.ctr_calls.contains_key(&pc) => {
+                let target = self.analysis.ctr_calls[&pc];
+                format!("ctx.lr = 0x{next:08X}u; {}{}", self.call(pc, target), self.continuations(pc, target))
+            }
             Bcctr if ins.lk() => match condition(ins.bo() | 0x04, ins.bi()) {
                 Some(cond) => format!("ctx.lr = 0x{next:08X}u; if ({cond}) dispatch(ctx, mem, ctx.ctr);"),
                 None => format!("ctx.lr = 0x{next:08X}u; dispatch(ctx, mem, ctx.ctr);"),
             },
+            // `mflr; addi; mtctr; bctr` resumes the caller through CTR, past (or before) the
+            // call site, with LR untouched (see Analysis::ctr_return_sites).
+            Bcctr if self.analysis.ctr_return_sites.contains_key(&pc) => {
+                let jump = "ctx.branch_return = ctx.ctr; return;";
+                match condition(ins.bo() | 0x04, ins.bi()) {
+                    Some(cond) => format!("if ({cond}) {{ {jump} }}"),
+                    None => jump.into(),
+                }
+            }
             Bcctr => {
                 let tail = "REDSHELL_MUSTTAIL return lookup(ctx.ctr)(ctx, mem);";
                 match (self.analysis.jump_tables.get(&pc), condition(ins.bo() | 0x04, ins.bi())) {
@@ -793,6 +869,47 @@ impl Lifter<'_> {
             Dcbf | Dcbi | Dcbst | Dcbt | Dcbtst | Icbi | Sync | Isync | Eieio | Tlbie | Tlbsync => ";".into(),
             Illegal => format!("unsupported_instruction(ctx, mem, 0x{pc:08X}u, 0x{:08X}u); return;", ins.0),
         }
+    }
+
+    /// Checks emitted after a call to `target` for where the callee sent control back.
+    fn continuations(&self, pc: u32, target: u32) -> String {
+        let next = pc + 4;
+        let mut out = String::new();
+        // Hooks that branch back into their caller (directly or through CTR) leave LR alone
+        // and report the resume address in `ctx.branch_return` instead.
+        let mut targets: BTreeSet<u32> = self.analysis.return_targets.get(&target).cloned().unwrap_or_default();
+        let ctr_deltas = self.analysis.ctr_return_offsets.get(&target).into_iter().flatten();
+        targets.extend(ctr_deltas.map(|&delta| next.wrapping_add(delta as u32)));
+        if !targets.is_empty() {
+            let resume = self.resume(pc, "target", &targets);
+            let _ = write!(
+                out,
+                " if (ctx.branch_return != 0) {{ const uint32_t target = ctx.branch_return; \
+                 ctx.branch_return = 0; {resume} }}"
+            );
+        }
+        // Hooks that add to LR before `blr` really change it.
+        if let Some(deltas) = self.analysis.return_offsets.get(&target) {
+            let targets = deltas.iter().map(|&delta| next.wrapping_add(delta as u32)).collect();
+            let _ = write!(out, " if (ctx.lr != 0x{next:08X}u) {{ {} }}", self.resume(pc, "ctx.lr", &targets));
+        }
+        out
+    }
+
+    /// After a call to a function that returned elsewhere than its call site: continues at
+    /// `address` (one of `targets`, or anywhere through the table).
+    fn resume(&self, pc: u32, address: &str, targets: &BTreeSet<u32>) -> String {
+        let mut out = String::new();
+        for &target in targets {
+            let jump = self.jump(pc, target);
+            if jump.starts_with("goto") {
+                let _ = write!(out, "if ({address} == 0x{target:08X}u) {jump} ");
+            } else {
+                let _ = write!(out, "if ({address} == 0x{target:08X}u) {{ {jump} }} ");
+            }
+        }
+        let _ = write!(out, "REDSHELL_MUSTTAIL return lookup({address})(ctx, mem);");
+        out
     }
 
     fn switch(&self, pc: u32, targets: &[u32], default: &str) -> String {
@@ -859,7 +976,8 @@ mod tests {
         program.functions.insert(START, FunctionSymbol { name: "f".into(), size: None });
         program.functions.insert(START + 8, FunctionSymbol { name: "Odd\"Name".into(), size: None });
         program.dol_segments = vec![DolSegment { file_offset: 0x100, address: START, size: 16, code: true }];
-        program.patches = vec![(START + 4, 0x6000_0000)];
+        program.patches = vec![(START + 4, vec![0x60, 0, 0, 0]), (START + 0xA, vec![0x12, 0x34, 0x56, 0x78, 0x9A])];
+        program.boot_patches = vec![(0x8000_1200, vec![1])];
         program.hle.insert(START + 8, "OSReport".into());
         let analysis = crate::analysis::analyze(&program);
         let files = generate(&program, &analysis, &CodegenOptions::default()).unwrap();
@@ -873,7 +991,10 @@ mod tests {
         let layout = file("guest_layout.cpp");
         assert!(layout.contains("{0x80001008u, \"OSReport\", &orig_80001008},"));
         assert!(layout.contains("{0x00000100u, 0x80001000u, 0x00000010u, true},"));
-        assert!(layout.contains("{0x80001004u, 0x60000000u},"));
+        assert!(layout.contains("{0x80001004u, 0x60000000u, 4},"));
+        assert!(layout.contains("{0x8000100Au, 0x12345678u, 4},\n    {0x8000100Eu, 0x9Au, 1},"));
+        assert!(layout.contains("constexpr GuestPatch kBootPatches[] = {\n    {0x80001200u, 0x01u, 1},"));
+        assert!(layout.contains("kSymbols, kBootPatches, nullptr, nullptr};"));
         assert!(layout.contains("constexpr std::span<const GuestModule> kModules{};"));
         assert!(layout.contains("{0x80001000u, \"f\"},"));
         assert!(file("CMakeLists.txt").contains("guest_layout.cpp"));

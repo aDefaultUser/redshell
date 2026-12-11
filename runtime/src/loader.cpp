@@ -1,5 +1,8 @@
 #include "redshell/loader.h"
 
+#include <openssl/evp.h>
+
+#include <algorithm>
 #include <cstdio>
 #include <fstream>
 #include <stdexcept>
@@ -23,11 +26,20 @@ void copy_checked(Memory& mem, uint32_t address, std::span<const uint8_t> bytes,
     if (!mem.copy_in(address, bytes)) throw std::runtime_error(what + " does not fit in guest RAM at " + hex(address));
 }
 
-bool inside_module(const GuestLayout& layout, uint32_t address) {
+// Patches inside REL, Kamek and WWFC images are already part of the lifted image files.
+bool inside_image(const GuestLayout& layout, uint32_t address) {
     for (const GuestModule& module : layout.modules) {
         if (address >= module.base && address - module.base < module.size) return true;
     }
-    return false;
+    if (layout.wwfc && address >= layout.wwfc->base && address - layout.wwfc->base < layout.wwfc->size) return true;
+    return layout.kamek && address >= layout.kamek->base && address - layout.kamek->base < layout.kamek->code_size;
+}
+
+void apply_checked(Memory& mem, const GuestPatch& patch) {
+    if (patch.size < 1 || patch.size > 4 || !Memory::is_mapped(patch.address, patch.size)) {
+        throw std::runtime_error("patch at " + hex(patch.address) + " is not in RAM");
+    }
+    apply_patch(mem, patch);
 }
 
 uint32_t be32(const std::vector<uint8_t>& bytes, size_t offset) {
@@ -53,9 +65,7 @@ LoadedImage load_guest_image(Memory& mem, const GuestLayout& layout, const std::
         copy_checked(mem, section.address, std::span(dol).subspan(section.file_offset, section.size), "DOL section");
     }
     for (const GuestPatch& patch : layout.patches) {
-        if (inside_module(layout, patch.address)) continue;
-        if (!Memory::is_mapped(patch.address, 4)) throw std::runtime_error("patch address " + hex(patch.address) + " is not in RAM");
-        mem.write32(patch.address, patch.word);
+        if (!inside_image(layout, patch.address)) apply_checked(mem, patch);
     }
 
     LoadedImage image;
@@ -67,13 +77,46 @@ LoadedImage load_guest_image(Memory& mem, const GuestLayout& layout, const std::
         }
         image.module_images.push_back(std::move(bytes));
     }
+    if (const GuestKamek* kamek = layout.kamek) {
+        image.kamek_image = read_file(generated_dir / kamek->image_file);
+        if (image.kamek_image.size() != kamek->code_size) {
+            throw std::runtime_error(std::string(kamek->image_file) +
+                                     " does not match the lifted Kamek module; re-run "
+                                     "`redshell lift`");
+        }
+    }
+    if (const GuestWwfc* wwfc = layout.wwfc) {
+        const std::vector<uint8_t> payload = read_file(generated_dir / wwfc->image_file);
+        uint8_t digest[EVP_MAX_MD_SIZE];
+        unsigned int length = 0;
+        const bool same_hash =
+            EVP_Digest(payload.data(), payload.size(), digest, &length, EVP_sha256(), nullptr) == 1 &&
+            length == sizeof(wwfc->image_sha256) && std::equal(digest, digest + length, wwfc->image_sha256);
+        if (payload.size() != wwfc->size || !same_hash) {
+            throw std::runtime_error(std::string(wwfc->image_file) +
+                                     " does not match the lifted Retro WFC payload; re-run `redshell lift`");
+        }
+        copy_checked(mem, wwfc->base, payload, "the Retro WFC payload");
+    }
     return image;
 }
 
-BootEnvironment setup_boot_environment(Memory& mem, const std::filesystem::path& sys_dir) {
+void apply_patch(Memory& mem, const GuestPatch& patch) {
+    for (uint32_t i = 0; i < patch.size; ++i) mem.write8(patch.address + i, patch.value >> (8 * (patch.size - 1 - i)));
+}
+
+void apply_boot_patches(Memory& mem, const GuestLayout& layout) {
+    for (const GuestPatch& patch : layout.boot_patches) apply_checked(mem, patch);
+}
+
+BootEnvironment setup_boot_environment(Memory& mem, const std::filesystem::path& sys_dir,
+                                       std::span<const uint8_t> fst_override, const GuestKamek* kamek,
+                                       const GuestWwfc* wwfc) {
     const std::vector<uint8_t> boot = read_file(sys_dir / "boot.bin");
     const std::vector<uint8_t> bi2 = read_file(sys_dir / "bi2.bin");
-    const std::vector<uint8_t> fst = read_file(sys_dir / "fst.bin");
+    const std::vector<uint8_t> fst = fst_override.empty()
+                                         ? read_file(sys_dir / "fst.bin")
+                                         : std::vector<uint8_t>(fst_override.begin(), fst_override.end());
     // The FST, BI2 and the runtime area sit at the top of MEM1, above the OS globals and
     // the DOL; a larger FST would push them below that.
     constexpr size_t kMaxFstSize = 4u << 20;
@@ -87,18 +130,42 @@ BootEnvironment setup_boot_environment(Memory& mem, const std::filesystem::path&
     env.title_id_low = be32(boot, 0);
     env.fst_size = static_cast<uint32_t>(fst.size());
     constexpr uint32_t kMem1End = Memory::kMem1Base + Memory::kMem1Size;
-    env.fst_address = (kMem1End - env.fst_size) & ~0x1Fu;
+    env.fst_address = (kMem1End - kMem1Reserved - env.fst_size) & ~0x1Fu;
     env.bi2_address = env.fst_address - 0x2000;
     env.runtime_area = env.bi2_address - kRuntimeAreaSize;
     env.interrupt_context = env.runtime_area;  // 0x2C8-byte OSContext, then the stack above it
     env.interrupt_stack_top = env.bi2_address - 0x20;
     env.arena_hi = env.runtime_area;
+    if (kamek != nullptr && kamek->heap == 0) {
+        if (uint64_t{kamek->base} + kamek->code_size + kamek->bss_size > env.runtime_area || kamek->base < 0x80004000) {
+            throw std::runtime_error("the Kamek module at " + hex(kamek->base) + " (" +
+                                     hex(kamek->code_size + kamek->bss_size) +
+                                     " bytes) overlaps the FST and runtime area at " + hex(env.runtime_area) +
+                                     "; re-lift with a lower --kamek-base");
+        }
+        env.arena_hi = std::min(env.arena_hi, kamek->base);
+    }
+    if (wwfc != nullptr) {
+        const uint64_t end = uint64_t{wwfc->base} + wwfc->size;
+        if (wwfc->base < 0x80004000 || end > env.runtime_area) {
+            throw std::runtime_error("the Retro WFC payload at " + hex(wwfc->base) + " (" + hex(wwfc->size) +
+                                     " bytes) overlaps the FST and runtime area at " + hex(env.runtime_area) +
+                                     "; re-lift with a lower --rwfc-base");
+        }
+        if (kamek != nullptr && kamek->heap == 0 && wwfc->base < uint64_t{kamek->base} + kamek->code_size + kamek->bss_size &&
+            kamek->base < end) {
+            throw std::runtime_error("the Retro WFC payload at " + hex(wwfc->base) + " overlaps the Kamek module at " +
+                                     hex(kamek->base) + "; re-lift with another --rwfc-base");
+        }
+        env.arena_hi = std::min(env.arena_hi, wwfc->base);
+    }
     // The fourth character of the game code is the region; P (Europe) and its variants use PAL.
     const char region = env.game_id.size() > 3 ? env.game_id[3] : 'E';
     env.tv_format = (region == 'P' || region == 'D' || region == 'F' || region == 'X' || region == 'Y') ? 1 : 0;
 
     copy_checked(mem, 0x80000000, std::span(boot).first(0x20), "disc header");
     copy_checked(mem, env.fst_address, fst, "FST");
+    std::fill_n(mem.host(kMem1End - kMem1Reserved), kMem1Reserved, uint8_t{0});
     copy_checked(mem, env.bi2_address, bi2, "BI2");
     std::fill_n(mem.host(env.runtime_area), kRuntimeAreaSize, uint8_t{0});
 

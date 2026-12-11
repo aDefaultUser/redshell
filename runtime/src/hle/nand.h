@@ -64,6 +64,8 @@ public:
     // ISFS_Rename: `destination` is the new full path of the file or directory.
     int32_t rename(std::string_view path, std::string_view destination);
     int32_t type(std::string_view path, uint8_t* type) const;
+    // ISFS_ReadDir: the names of the files and directories in `path`, sorted.
+    int32_t read_dir(std::string_view path, std::vector<std::string>* names) const;
 
     struct Stats {
         std::vector<std::string> created;

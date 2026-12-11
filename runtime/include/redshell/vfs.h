@@ -1,8 +1,8 @@
 #pragma once
 
-// Layered DVD file system: an optional mod directory overrides files from the
-// extracted disc root. Guest paths are resolved case-insensitively, like the
-// Wii's DVD library does against the FST.
+// Layered DVD file system: exact file mappings (a Riivolution overlay) come first, then
+// an optional mod directory, then the extracted disc root. Guest paths are resolved
+// case-insensitively, like the Wii's DVD library does against the FST.
 
 #include <cstdint>
 #include <filesystem>
@@ -10,6 +10,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace redshell {
@@ -17,6 +18,9 @@ namespace redshell {
 class Vfs {
 public:
     explicit Vfs(std::filesystem::path disc_root, std::optional<std::filesystem::path> mod_root = std::nullopt);
+
+    // Serves `host` for `guest_path`; a later mapping of the same path replaces an earlier one.
+    void map_file(std::string_view guest_path, std::filesystem::path host);
 
     // Host path for a guest path such as "/Race/Course/castle_course.szs".
     std::optional<std::filesystem::path> resolve(std::string_view guest_path) const;
@@ -32,6 +36,7 @@ public:
 private:
     std::filesystem::path disc_root_;
     std::optional<std::filesystem::path> mod_root_;
+    std::unordered_map<std::string, std::filesystem::path> mapped_;  // normalized lower-case guest path -> host
 };
 
 }  // namespace redshell

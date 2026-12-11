@@ -58,6 +58,9 @@ struct PpcContext {
     int64_t timebase_offset = 0;
     uint32_t reservation_address = 0;
     bool reservation_valid = false;
+    // Not guest state: set by a hook entered with `bl` that leaves with a plain `b` into
+    // its caller, so the lifted caller resumes there while LR keeps its value.
+    uint32_t branch_return = 0;
 
     void update_cr0(uint32_t result) {
         const auto value = static_cast<int32_t>(result);

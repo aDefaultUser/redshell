@@ -55,6 +55,7 @@ public:
     // The open file a DVDFileInfo at `info` refers to: the one opened there, or else one
     // still open whose start and length match, since the DVD library identifies a file
     // by those fields and NW4R's DvdFileStream reads through its own copy of the block.
+    // Blocks the guest's own DVDOpen filled from the FST match an FST entry by start.
     std::optional<int32_t> open_file(uint32_t info, uint32_t start, uint32_t length) const;
     // The start a DVDFileInfo records for a file entry.
     uint32_t file_start(int32_t index) const;
@@ -70,6 +71,8 @@ private:
     Stats stats_;
     std::unordered_map<int32_t, bool> opened_;
     std::unordered_map<uint32_t, int32_t> open_files_;
+    // FST file entries by stored disc offset; empty files may share one with the next file.
+    std::unordered_map<uint32_t, std::vector<int32_t>> by_start_;
 };
 
 }  // namespace redshell::hle

@@ -81,14 +81,29 @@ std::optional<size_t> read_at(const fs::path& path, uint64_t offset, std::span<u
     return static_cast<size_t>(file.gcount());
 }
 
+// The key a mapped path is stored under: "/a/b", lower-cased.
+std::string mapping_key(std::span<const std::string> parts) {
+    std::string key;
+    for (const std::string& part : parts) key += "/" + part;
+    std::ranges::transform(key, key.begin(), [](unsigned char c) { return std::tolower(c); });
+    return key;
+}
+
 }  // namespace
 
 Vfs::Vfs(fs::path disc_root, std::optional<fs::path> mod_root)
     : disc_root_(std::move(disc_root)), mod_root_(std::move(mod_root)) {}
 
+void Vfs::map_file(std::string_view guest_path, fs::path host) {
+    if (const auto parts = components(guest_path)) mapped_[mapping_key(*parts)] = std::move(host);
+}
+
 std::optional<fs::path> Vfs::resolve(std::string_view guest_path) const {
     const auto parts = components(guest_path);
     if (!parts) return std::nullopt;
+    if (!mapped_.empty()) {
+        if (const auto it = mapped_.find(mapping_key(*parts)); it != mapped_.end()) return it->second;
+    }
     if (mod_root_) {
         if (auto overridden = find_in(*mod_root_, *parts)) return overridden;
     }
@@ -97,6 +112,7 @@ std::optional<fs::path> Vfs::resolve(std::string_view guest_path) const {
 
 bool Vfs::is_overridden(std::string_view guest_path) const {
     const auto parts = components(guest_path);
+    if (parts && mapped_.contains(mapping_key(*parts))) return true;
     return parts && mod_root_ && find_in(*mod_root_, *parts).has_value();
 }
 

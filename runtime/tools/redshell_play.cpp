@@ -7,14 +7,16 @@
 // --fps N), each interpolating the 3D scene between the game's last two frames, while
 // the game itself keeps running at its normal speed: they are presented after each
 // retrace and also between the guest's GX commands, within the time its emulation
-// leaves (not with --vsync, whose presents wait for the display). Interpolated frames lag the game by one frame, so the motion they show always
-// moves forward.
+// leaves (not with --vsync, whose presents wait for the display). Interpolated frames lag the game by one frame, so the
+// motion they show always moves forward.
 //
 // The picture is enhanced by default with 16x anisotropic filtering, 2x MSAA and, above
 // 1x, no deflicker blur in the display copy (--af, --msaa and --copy-filter change that).
 //
 //   redshell_play --extracted build/extracted --generated build/generated
-//                 [--nand-dir build/nand] [--mod-dir DIR] [--controller gc|wiimote|both]
+//                 [--nand-dir build/nand] [--keys-bin keys/keys.bin] [--mod-dir DIR]
+//                 [--riivolution XML [--riivolution-root DIR] [--riivolution-choice OPTION=CHOICE]...]
+//                 [--controller gc|wiimote|both]
 //                 [--scale 1-4] [--af 1-16] [--msaa 1|2|4] [--copy-filter]
 //                 [--fps uncapped|native|N] [--no-interpolate]
 //                 [--60hz | --50hz] [--widescreen | --4:3]
@@ -30,9 +32,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <optional>
-#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -43,6 +45,7 @@
 #include "redshell/frame_pacing.h"
 #include "redshell/frame_rate.h"
 #include "redshell/input.h"
+#include "redshell/riivolution.h"
 #include "redshell/sdl_audio.h"
 #include "redshell/sdl_input.h"
 #include "redshell/vk_host.h"
@@ -92,15 +95,17 @@ std::string game_title(const std::filesystem::path& extracted) {
 }
 
 [[noreturn]] void usage(const std::string& message) {
-    std::fprintf(stderr,
-                 "%s\nusage: redshell_play --extracted DIR --generated DIR [--nand-dir DIR] [--mod-dir DIR]\n"
-                 "                     [--controller gc|wiimote|both] [--scale 1-4] [--af 1-16] [--msaa 1|2|4]\n"
-                 "                     [--copy-filter] [--fps uncapped|native|N]\n"
-                 "                     [--no-interpolate] [--60hz | --50hz] [--widescreen | --4:3]\n"
-                 "                     [--vsync | --tear-free | --allow-tearing | --unlocked] [--size WxH]\n"
-                 "                     [--aspect auto|4:3|16:9] [--frames N] [--press FIRST-LAST:BUTTON]...\n"
-                 "                     [--screenshot FRAME:PATH.png]... [--mute]\n",
-                 message.c_str());
+    std::fprintf(
+        stderr,
+        "%s\nusage: redshell_play --extracted DIR --generated DIR [--nand-dir DIR] [--keys-bin PATH] [--mod-dir DIR]\n"
+        "                     [--riivolution XML [--riivolution-root DIR] [--riivolution-choice OPTION=CHOICE]...]\n"
+        "                     [--controller gc|wiimote|both] [--scale 1-4] [--af 1-16] [--msaa 1|2|4]\n"
+        "                     [--copy-filter] [--fps uncapped|native|N]\n"
+        "                     [--no-interpolate] [--60hz | --50hz] [--widescreen | --4:3]\n"
+        "                     [--vsync | --tear-free | --allow-tearing | --unlocked] [--size WxH]\n"
+        "                     [--aspect auto|4:3|16:9] [--frames N] [--press FIRST-LAST:BUTTON]...\n"
+        "                     [--screenshot FRAME:PATH.png]... [--mute]\n",
+        message.c_str());
     std::exit(2);
 }
 
@@ -132,8 +137,18 @@ Arguments parse(int argc, char** argv) {
             args.options.generated = value();
         } else if (flag == "--mod-dir") {
             args.options.mod_dir = value();
+        } else if (flag == "--riivolution") {
+            args.options.riivolution = value();
+        } else if (flag == "--riivolution-root") {
+            args.options.riivolution_root = value();
+        } else if (flag == "--riivolution-choice") {
+            const auto choice = parse_riivolution_choice(value());
+            if (!choice) usage("--riivolution-choice needs OPTION=CHOICE");
+            args.options.riivolution_choices.push_back(*choice);
         } else if (flag == "--nand-dir") {
             args.options.nand_dir = value();
+        } else if (flag == "--keys-bin") {
+            args.options.keys_bin = value();
         } else if (flag == "--frames") {
             args.frames = parse_count(flag, value(), 1);
         } else if (flag == "--vsync") {

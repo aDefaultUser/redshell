@@ -89,3 +89,30 @@ TEST_F(LiftedSample, FloatToIntegerAndCarryChains) {
     EXPECT_EQ(ctx.r[3], 2u);
     EXPECT_EQ(ctx.r[4], 0u);
 }
+
+TEST_F(LiftedSample, HooksThatBranchBackIntoTheirCallerKeepLr) {
+    ctx.lr = 0x80005000;  // hook_caller's own return address
+    ctx.r[3] = 0x55;
+    fn_80003180(ctx, mem);  // hook_caller
+    EXPECT_EQ(ctx.r[4], 7u);     // the hook ran
+    EXPECT_EQ(ctx.r[3], 0x55u);  // and skipped the instruction after the call
+    // A plain `b` preserves LR: at the resume point it still holds the call's return address.
+    EXPECT_EQ(ctx.r[5], 0x80003190u);
+    EXPECT_EQ(ctx.lr, 0x80005000u);
+    EXPECT_EQ(ctx.branch_return, 0u);
+    EXPECT_EQ(ctx.r[1], 0x80400000u);
+}
+
+TEST_F(LiftedSample, HooksThatResumeTheirCallerThroughCtrKeepLr) {
+    ctx.lr = 0x80005000;  // ctr_hook_caller's own return address
+    ctx.r[3] = 0x55;
+    fn_800031E0(ctx, mem);  // ctr_hook_caller: lis/ori/mtctr/bctrl ctr_hook
+    EXPECT_EQ(ctx.r[4], 9u);     // the hook ran
+    EXPECT_EQ(ctx.r[3], 0x55u);  // and skipped the two instructions after the call
+    // At the resume point LR still holds the call's return address, CTR the computed target.
+    EXPECT_EQ(ctx.r[5], 0x800031FCu);
+    EXPECT_EQ(ctx.r[6], 0x80003204u);
+    EXPECT_EQ(ctx.lr, 0x80005000u);
+    EXPECT_EQ(ctx.branch_return, 0u);
+    EXPECT_EQ(ctx.r[1], 0x80400000u);
+}
