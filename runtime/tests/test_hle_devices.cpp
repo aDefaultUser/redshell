@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -776,6 +777,42 @@ TEST_F(HleSystem, KpadReadLatchesButtonEdgesOncePerRetrace) {
     call("KPADRead", {1, kSamples, 16});
     EXPECT_EQ(ctx.r[3], 0u);
     EXPECT_EQ(static_cast<int8_t>(mem.read8(kSamples + 0x5D)), -1);
+}
+
+TEST_F(HleSystem, KpadAndWpadTiltTheWiiWheelWithTheStick) {
+    constexpr uint32_t kSamples = 0x80100000, kWpad = 0x80100400;
+    options.controllers = ControllerMode::Both;
+    auto system = make_system();
+    InputState& host = system->input().host;
+    auto expect_tilt = [&](float steer) {
+        const Accel acc = wii_wheel_accel(steer);
+        call("KPADRead", {0, kSamples, 16});
+        ASSERT_EQ(ctx.r[3], 1u);
+        EXPECT_EQ(mem.read_f32(kSamples + 0x0C), acc.x) << steer;
+        EXPECT_EQ(mem.read_f32(kSamples + 0x10), acc.y) << steer;
+        EXPECT_EQ(mem.read_f32(kSamples + 0x14), acc.z) << steer;
+        EXPECT_EQ(mem.read_f32(kSamples + 0x18), 1.0f);  // acc_value
+        call("WPADRead", {0, kWpad});
+        EXPECT_EQ(static_cast<int16_t>(mem.read16(kWpad + 2)), std::lround(acc.x * 104)) << steer;
+        EXPECT_EQ(static_cast<int16_t>(mem.read16(kWpad + 4)), std::lround(acc.y * 104)) << steer;
+        EXPECT_EQ(static_cast<int16_t>(mem.read16(kWpad + 6)), std::lround(acc.z * 104)) << steer;
+    };
+    expect_tilt(0.0f);
+    EXPECT_EQ(mem.read_f32(kSamples + 0x14), 0.0f);  // centered: no lean
+    host.stick_x = 1.0f;
+    expect_tilt(1.0f);
+    EXPECT_LT(mem.read_f32(kSamples + 0x14), -0.5f);  // right leans toward -z
+    host.stick_x = -1.0f;
+    expect_tilt(-1.0f);
+    host.stick_x = 0.5f;
+    expect_tilt(0.5f);
+
+    // A gamepad's d-pad presses the remote's d-pad (tricks) without turning the wheel.
+    host = {};
+    host.buttons = button::kLeft;
+    system->vi().retraces = 1;
+    expect_tilt(0.0f);
+    EXPECT_EQ(mem.read32(kSamples), 0x0008u);  // hold: the sideways remote's up
 }
 
 TEST_F(HleSystem, KpadAndWpadRejectEmptyBuffersAndUnknownChannels) {

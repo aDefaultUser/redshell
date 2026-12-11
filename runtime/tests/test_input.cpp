@@ -2,6 +2,10 @@
 // The PAD/WPAD/KPAD handlers are exercised in test_hle_devices.cpp.
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <numbers>
 #include <string>
 #include <vector>
 
@@ -69,4 +73,64 @@ TEST(Input, MapsButtonsOntoControllerLayouts) {
     state.buttons = button::kLeft | button::kOne | button::kTwo | button::kHome | button::kMinus | button::kB;
     EXPECT_EQ(wiimote_buttons(state, true), 0x0008 | 0x0200 | 0x0100 | 0x8000 | 0x1000 | 0x0400);
     EXPECT_EQ(gamecube_buttons(state), 0x0001 | 0x0200);  // only left and B exist on a GameCube pad
+}
+
+TEST(Input, ScriptedDirectionsPushTheStickLikeTheKeyboard) {
+    const std::vector<ScriptedPress> script = {
+        {10, 20, button::kRight | button::kTwo}, {15, 30, button::kLeft}, {40, 40, button::kUp}};
+    InputState state = scripted_state(script, 10);
+    EXPECT_EQ(state.buttons, button::kRight | button::kTwo);
+    EXPECT_EQ(state.stick_x, 1.0f);
+    EXPECT_EQ(state.stick_y, 0.0f);
+    state = scripted_state(script, 15);  // left and right cancel, as on the keyboard
+    EXPECT_EQ(state.stick_x, 0.0f);
+    state = scripted_state(script, 25);
+    EXPECT_EQ(state.stick_x, -1.0f);
+    state = scripted_state(script, 40);
+    EXPECT_EQ(state.stick_x, 0.0f);
+    EXPECT_EQ(state.stick_y, 1.0f);
+}
+
+namespace {
+
+constexpr float kPi = std::numbers::pi_v<float>;
+
+// Mario Kart Wii's Wii Wheel reading (fn_80746C64, fn_8071D43C): the steering ratio is the
+// angle of normalize(-g.z, (g.x - g.y) / sqrt 2) from (0, 1) over a 50 degree full lock, and
+// the stick's x byte is 7 + trunc(7 * 1.08 * ratio), clamped to 0..14. The pitch is
+// atan2(g.y, g.x) measured from -20 degrees; within 30 degrees the stick's y byte stays 7.
+float mkw_steer(const Accel& g) {
+    return std::atan2(-g.z, (g.x - g.y) / std::numbers::sqrt2_v<float>) / (50.0f * kPi / 180.0f);
+}
+
+int mkw_stick_x(const Accel& g) { return 7 + std::clamp(static_cast<int>(7.0f * 1.08f * mkw_steer(g)), -7, 7); }
+
+float mkw_pitch(const Accel& g) { return std::atan2(g.y, g.x) * 180.0f / kPi + 20.0f; }
+
+}  // namespace
+
+TEST(Input, WiiWheelTiltsGravityAsMarioKartWiiSteers) {
+    for (float steer = -1.0f; steer <= 1.0f; steer += 0.05f) {
+        const Accel g = wii_wheel_accel(steer);
+        EXPECT_NEAR(std::hypot(g.x, g.y, g.z), 1.0f, 1e-6f) << steer;  // gravity alone: no shake
+        EXPECT_NEAR(mkw_pitch(g), 0.0f, 1e-3f) << steer;               // steering never pitches the wheel
+        EXPECT_NEAR(mkw_steer(g), steer, 1e-5f) << steer;              // in proportion to the stick
+    }
+
+    const Accel center = wii_wheel_accel(0.0f);
+    EXPECT_FLOAT_EQ(center.x, std::cos(20.0f * kPi / 180.0f));
+    EXPECT_FLOAT_EQ(center.y, -std::sin(20.0f * kPi / 180.0f));
+    EXPECT_EQ(center.z, 0.0f);
+    EXPECT_EQ(mkw_steer(center), 0.0f);  // no drift
+    EXPECT_EQ(mkw_stick_x(center), 7);
+    EXPECT_EQ(mkw_stick_x(wii_wheel_accel(-1.0f)), 0);  // full left
+    EXPECT_EQ(mkw_stick_x(wii_wheel_accel(1.0f)), 14);  // full right
+    EXPECT_EQ(mkw_stick_x(wii_wheel_accel(-0.5f)), 4);
+    EXPECT_EQ(mkw_stick_x(wii_wheel_accel(0.5f)), 10);
+    EXPECT_EQ(mkw_stick_x(wii_wheel_accel(2.0f)), 14);  // out of range input is clamped
+
+    const Accel from_nan = wii_wheel_accel(std::numeric_limits<float>::quiet_NaN());  // centered
+    EXPECT_EQ(from_nan.x, center.x);
+    EXPECT_EQ(from_nan.y, center.y);
+    EXPECT_EQ(from_nan.z, center.z);
 }

@@ -58,9 +58,19 @@ struct ScriptedPress {
 std::optional<ScriptedPress> parse_press(std::string_view spec, std::string* error);
 // Buttons the script holds at `retrace`.
 uint32_t scripted_buttons(const std::vector<ScriptedPress>& script, uint32_t retrace);
+// The script's controller at `retrace`. Like the keyboard's arrow keys, scripted
+// directions press the d-pad and push the stick.
+InputState scripted_state(const std::vector<ScriptedPress>& script, uint32_t retrace);
 
 // Controller bit layouts.
 uint16_t gamecube_buttons(const InputState& state);
 uint16_t wiimote_buttons(const InputState& state, bool sideways);
+
+// Gravity in KPAD units (|acc| == 1) for a Wii Remote held sideways in a Wii Wheel,
+// turned by `steer` from -1 (full left) through 0 (centered) to 1 (full right).
+struct Accel {
+    float x = 0, y = 0, z = 0;
+};
+Accel wii_wheel_accel(float steer);
 
 }  // namespace redshell

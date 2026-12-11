@@ -195,7 +195,7 @@ int main(int argc, char** argv) {
         system.audio().sink = [&wav](std::span<const int16_t> stereo) { wav.write(stereo); };
     }
     system.vi().host_retrace = [&](uint32_t retrace) {
-        system.input().host.buttons = scripted_buttons(args.presses, retrace);
+        system.input().host = scripted_state(args.presses, retrace);
         for (const tools::Screenshot& shot : args.screenshots) {
             if (shot.frame == retrace && renderer) tools::save_screenshot(*renderer, shot.path, retrace);
         }

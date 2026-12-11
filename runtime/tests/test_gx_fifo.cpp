@@ -139,6 +139,30 @@ TEST_F(GxFifo, DecodesDirectFixedPointPositionsAndColors) {
     EXPECT_EQ(draw.vertices[2].position_matrix, 6);
 }
 
+TEST_F(GxFifo, VertexFormatsFollowLaterDescriptorAndVatLoads) {
+    Stream s;
+    // Direct float xyz positions in VAT 0 and VAT 1, s16 with 8 fractional bits in VAT 1.
+    s.cp(cp::kVcdLo, 1u << 9).cp(cp::kVcdHi, 0);
+    s.cp(cp::kVatA, 1u | 4u << 1).cp(cp::kVatA + 1, 1u | 3u << 1 | 8u << 4);
+    s.u8(0xB8).u16(1).f32(1).f32(2).f32(3);  // points, VAT 0
+    s.u8(0xB9).u16(1).u16(0x0100).u16(0x0200).u16(0x0300);  // VAT 1
+    // VAT 0 changes to s16 / 2; then the descriptor adds a direct RGBA8888 color.
+    s.cp(cp::kVatA, 1u | 3u << 1 | 1u << 4 | 1u << 13 | 5u << 14);
+    s.u8(0xB8).u16(1).u16(2).u16(4).u16(6);
+    s.cp(cp::kVcdLo, 1u << 9 | 1u << 13);
+    s.u8(0xB8).u16(1).u16(2).u16(4).u16(6).u32(0x11223344);
+    ASSERT_EQ(run(s), s.bytes.size());
+    ASSERT_EQ(backend.draws.size(), 4u);
+    EXPECT_FLOAT_EQ(backend.draws[0].vertices[0].position[2], 3.0f);
+    EXPECT_FLOAT_EQ(backend.draws[1].vertices[0].position[2], 3.0f);
+    EXPECT_FLOAT_EQ(backend.draws[2].vertices[0].position[2], 3.0f);
+    EXPECT_FALSE(backend.draws[2].attributes.color[0]);
+    EXPECT_FLOAT_EQ(backend.draws[3].vertices[0].position[2], 3.0f);
+    EXPECT_TRUE(backend.draws[3].attributes.color[0]);
+    EXPECT_EQ(backend.draws[3].vertices[0].color[0][0], 0x11);
+    EXPECT_EQ(processor.vertex_size(0), 10u);
+}
+
 TEST_F(GxFifo, ReadsIndexedAttributesFromGuestArrays) {
     // Float xyz positions at 0x80100000, stride 12; RGB565 colors at 0x80100100, stride 2.
     constexpr uint32_t kPositions = 0x80100000, kColors = 0x80100100;

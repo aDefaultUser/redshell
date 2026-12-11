@@ -5,6 +5,7 @@
 // started: WPAD and KPAD calls are answered here.
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 #include "hle/abi.h"
@@ -26,6 +27,7 @@ constexpr uint32_t kWpadStateSetup = 3;
 constexpr uint32_t kSiErrorNoResponse = 0x08;
 constexpr uint32_t kKpadStatusSize = 0x84;
 constexpr uint32_t kWpadChannels = 4;
+constexpr float kWpadAccPerG = 104.0f;  // raw WPADStatus accelerometer counts for 1 g
 
 InputHle& input() { return System::get().input(); }
 
@@ -34,6 +36,12 @@ bool connected(uint32_t chan) { return chan == 0 && input().wiimote(); }
 int8_t axis(float value, float range) { return static_cast<int8_t>(std::clamp(value, -1.0f, 1.0f) * range); }
 
 uint8_t trigger(float value) { return static_cast<uint8_t>(std::clamp(value, 0.0f, 1.0f) * 255); }
+
+// The remote is held sideways as a Wii Wheel, so the stick turns it. The d-pad stays a
+// separate input: a gamepad's d-pad (tricks in Mario Kart Wii) never steers.
+Accel wheel_accel() { return wii_wheel_accel(input().host.stick_x); }
+
+uint16_t wpad_acc(float g) { return static_cast<uint16_t>(static_cast<int16_t>(std::lround(g * kWpadAccPerG))); }
 
 // Runs a WPAD completion callback(chan, result) as the Bluetooth interrupt would.
 void complete(uint32_t callback, uint32_t chan, int32_t result, Memory& mem) {
@@ -92,7 +100,10 @@ void wpad_read(PpcContext& ctx, Memory& mem) {
     latch_wiimote();
     fill(mem, status, kWpadStatusError + 1, 0);
     mem.write16(status, input().current);
-    mem.write16(status + 4, 0xFF98);  // resting: about -1 g on y
+    const Accel acc = wheel_accel();
+    mem.write16(status + 2, wpad_acc(acc.x));
+    mem.write16(status + 4, wpad_acc(acc.y));
+    mem.write16(status + 6, wpad_acc(acc.z));
     mem.write8(status + kWpadStatusDevice, kWpadDeviceCore);
 }
 
@@ -114,10 +125,13 @@ void kpad_read(PpcContext& ctx, Memory& mem) {
     mem.write32(samples + 0x00, in.current);                 // hold
     mem.write32(samples + 0x04, in.current & ~in.previous);  // trig
     mem.write32(samples + 0x08, in.previous & ~in.current);  // release
-    mem.write_f32(samples + 0x10, -1.0f);                    // acc.y: resting
-    mem.write_f32(samples + 0x18, 1.0f);                     // acc_value
-    mem.write_f32(samples + 0x34, 1.0f);                     // horizon.x
-    mem.write_f32(samples + 0x48, 1.0f);                     // dist
+    const Accel acc = wheel_accel();
+    mem.write_f32(samples + 0x0C, acc.x);
+    mem.write_f32(samples + 0x10, acc.y);
+    mem.write_f32(samples + 0x14, acc.z);
+    mem.write_f32(samples + 0x18, 1.0f);  // acc_value: |acc|, only gravity
+    mem.write_f32(samples + 0x34, 1.0f);  // horizon.x
+    mem.write_f32(samples + 0x48, 1.0f);  // dist
     mem.write8(samples + 0x5C, kWpadDeviceCore);
     mem.write8(samples + 0x5D, 0);  // wpad_err
     mem.write8(samples + 0x5E, 0);  // dpd_valid_fg: not pointing at the screen

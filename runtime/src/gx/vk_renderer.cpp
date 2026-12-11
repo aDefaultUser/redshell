@@ -33,16 +33,33 @@ bool check(VkResult result, const char* what, std::string* error) {
     return false;
 }
 
+// The XXH64 round. Its rotate also keeps compilers from vectorizing the 64-bit multiplies,
+// which baseline x86-64 can only emulate.
+uint64_t hash_round(uint64_t hash, uint64_t word) {
+    hash += word * 0xC2B2AE3D27D4EB4Full;
+    return std::rotl(hash, 31) * 0x9E3779B185EBCA87ull;
+}
+
+// Every texture a frame samples is hashed again each frame (megabytes in a race), so the
+// bulk goes through four independent lanes: one dependent multiply chain is about four
+// times slower.
 uint64_t hash_bytes(const uint8_t* data, size_t size, uint64_t seed = 0x9E3779B97F4A7C15ull) {
-    uint64_t hash = seed ^ (size * 0xFF51AFD7ED558CCDull);
-    size_t i = 0;
-    for (; i + 8 <= size; i += 8) {
+    auto word_at = [data](size_t i) {
         uint64_t word;
         std::memcpy(&word, data + i, 8);
-        hash = (hash ^ word) * 0x100000001B3ull;
-        hash ^= hash >> 29;
+        return word;
+    };
+    const uint64_t start = seed ^ (size * 0xFF51AFD7ED558CCDull);
+    uint64_t lanes[4] = {start, start + 0x9E3779B97F4A7C15ull, start + 0x3C6EF372FE94F82Aull,
+                         start + 0xDAA66D2C7DDF743Full};
+    size_t i = 0;
+    for (; i + 32 <= size; i += 32) {
+        for (int lane = 0; lane < 4; ++lane) lanes[lane] = hash_round(lanes[lane], word_at(i + 8 * lane));
     }
-    for (; i < size; ++i) hash = (hash ^ data[i]) * 0x100000001B3ull;
+    uint64_t hash = lanes[0];
+    for (int lane = 1; lane < 4; ++lane) hash = hash_round(hash, lanes[lane]);
+    for (; i + 8 <= size; i += 8) hash = hash_round(hash, word_at(i));
+    for (; i < size; ++i) hash = hash_round(hash, data[i]);
     hash ^= hash >> 32;
     return hash * 0xC4CEB9FE1A85EC53ull;
 }

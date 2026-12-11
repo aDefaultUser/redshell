@@ -99,6 +99,18 @@ uint32_t quant_size(QuantType type) {
     }
 }
 
+namespace {
+
+// value * 2^exponent. Within the normal float exponents (which hold every GQR scale, -32
+// to 32) a multiply by a built 2^exponent rounds exactly like ldexp without the library
+// call: games run psq_l and psq_st over whole images (THP movies). ldexp handles the rest.
+float scale_by_power_of_two(float value, int exponent) {
+    if (exponent < -126 || exponent > 127) return std::ldexp(value, exponent);
+    return value * std::bit_cast<float>(static_cast<uint32_t>(exponent + 127) << 23);
+}
+
+}  // namespace
+
 float dequantize(uint32_t raw, QuantType type, int scale) {
     float value;
     switch (type) {
@@ -117,15 +129,17 @@ float dequantize(uint32_t raw, QuantType type, int scale) {
         default:
             return std::bit_cast<float>(raw);
     }
-    return std::ldexp(value, -scale);
+    // INT_MIN cannot be negated; one more makes no difference this far out of range.
+    return scale_by_power_of_two(value, -std::max(scale, -std::numeric_limits<int>::max()));
 }
 
 uint32_t quantize(float value, QuantType type, int scale) {
     if (quant_size(type) == 4) return std::bit_cast<uint32_t>(value);
-    const float scaled = std::ldexp(value, scale);
+    const float scaled = scale_by_power_of_two(value, scale);
+    // The bounds are whole numbers, so saturating first and then truncating toward zero
+    // (the conversion) gives the same result.
     const auto saturate = [scaled](float lo, float hi) {
-        if (std::isnan(scaled)) return 0.0f;
-        return std::clamp(std::trunc(scaled), lo, hi);
+        return std::isnan(scaled) ? 0 : static_cast<int32_t>(std::clamp(scaled, lo, hi));
     };
     switch (type) {
         case QuantType::U8:

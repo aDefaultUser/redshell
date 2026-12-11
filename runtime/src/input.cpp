@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <cmath>
+#include <numbers>
 
 namespace redshell {
 namespace {
@@ -19,6 +21,17 @@ std::optional<uint32_t> parse_frame(std::string_view text) {
     if (ec != std::errc() || end != text.data() + text.size() || text.empty()) return std::nullopt;
     return value;
 }
+
+// How Mario Kart Wii reads a Wii Wheel from KPAD's gravity vector g:
+// - Steering (fn_80746C64): the angle of normalize(-g.z, (g.x - g.y) / sqrt 2) from
+//   (0, 1), positive right, over a full lock of 50 degrees. Turning further widens the
+//   full lock for a while, so a full press stops exactly there.
+// - Pitch (fn_8071D43C, fn_8071C224): atan2(g.y, g.x) in degrees from a -20 degree
+//   center, which reaches the stick's y axis once more than 30 degrees off.
+// The wheel therefore leans toward -z/+z to steer right/left, pitched at that center so
+// the y axis stays neutral (and the game's pitch recalibration keeps averaging -20).
+constexpr float kWheelPitchDegrees = -20.0f;
+constexpr float kWheelFullLockDegrees = 50.0f;
 
 }  // namespace
 
@@ -87,6 +100,18 @@ uint32_t scripted_buttons(const std::vector<ScriptedPress>& script, uint32_t ret
     return buttons;
 }
 
+InputState scripted_state(const std::vector<ScriptedPress>& script, uint32_t retrace) {
+    InputState state;
+    state.buttons = scripted_buttons(script, retrace);
+    auto axis = [&state](uint32_t positive, uint32_t negative) {
+        return static_cast<float>((state.buttons & positive) != 0) -
+               static_cast<float>((state.buttons & negative) != 0);
+    };
+    state.stick_x = axis(button::kRight, button::kLeft);
+    state.stick_y = axis(button::kUp, button::kDown);
+    return state;
+}
+
 uint16_t gamecube_buttons(const InputState& state) {
     static constexpr struct {
         uint32_t from;
@@ -122,6 +147,17 @@ uint16_t wiimote_buttons(const InputState& state, bool sideways) {
         if (state.buttons & m.from) bits |= m.to;
     }
     return bits;
+}
+
+Accel wii_wheel_accel(float steer) {
+    constexpr float kRadiansPerDegree = std::numbers::pi_v<float> / 180.0f;
+    const float pitch = kWheelPitchDegrees * kRadiansPerDegree;
+    if (std::isnan(steer)) steer = 0.0f;
+    const float turn = std::clamp(steer, -1.0f, 1.0f) * kWheelFullLockDegrees * kRadiansPerDegree;
+    // Lean the wheel so the game's steering angle, read in its skewed plane, is `turn`.
+    const float lean =
+        std::atan(std::tan(turn) * (std::cos(pitch) - std::sin(pitch)) / std::numbers::sqrt2_v<float>);
+    return {std::cos(lean) * std::cos(pitch), std::cos(lean) * std::sin(pitch), -std::sin(lean)};
 }
 
 }  // namespace redshell

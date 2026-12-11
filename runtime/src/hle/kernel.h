@@ -17,6 +17,7 @@
 // idle kernel waits for it in real time instead of jumping ahead or declaring a deadlock.
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <exception>
@@ -169,6 +170,15 @@ public:
         if (pending_host_io_ > 0) --pending_host_io_;
     }
     size_t pending_host_io() const { return pending_host_io_; }
+    // Ties the current virtual time to `wall_time` (redshell_play does at each paced VI
+    // retrace, with the wall-clock deadline it slept until). Waits for host work then run
+    // until the wall-clock time that matches the virtual target instead of for a fresh
+    // interval, so frame work already done counts toward it and nothing sleeps twice.
+    void anchor_real_time(std::chrono::steady_clock::time_point wall_time) {
+        real_time_anchored_ = true;
+        real_time_anchor_ticks_ = clock_;
+        real_time_anchor_wall_ = wall_time;
+    }
 
     // ---- threads
     // Creates a suspended thread that will run entry(param) on the given guest stack.
@@ -284,6 +294,9 @@ private:
     std::vector<std::function<void()>> host_actions_;  // guarded by host_mutex_
     std::atomic<bool> host_actions_queued_{false};
     size_t pending_host_io_ = 0;
+    bool real_time_anchored_ = false;
+    Ticks real_time_anchor_ticks_ = 0;
+    std::chrono::steady_clock::time_point real_time_anchor_wall_;
 };
 
 // Calls a guest function on `ctx` like a nested `bl`: arguments in r3.., result in r3.

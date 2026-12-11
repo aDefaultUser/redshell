@@ -32,18 +32,23 @@ from your disc lands in `build/`, which is gitignored.
 | 1. Lifter | Disc decryption and extraction, DOL/REL loading and relocation, full Broadway decoder, C++20 code generator | Done |
 | 2. Headless boot | Cooperative OS kernel, DVD, NAND, IOS, VI and AX HLE; boots from `__start` into the game's scene loop | Done |
 | 3. Vulkan GX renderer and input | GX command processor, TEV uber-shader, EFB copies, textures; SDL3 keyboard, gamepad and scripted input | Done |
-| 4. Audio and races | AX audio mixing to SDL3, 3D races, Retro Rewind support | In progress |
+| 4. Audio, movies and races | Software AX audio mixer to SDL3 or WAV, THP movie playback with LC and AI DMA, 3D races with depth of field, bloom and fog | Done |
+| 5. High-res rendering and frame interpolation | 1x to 4x scaling, PAL60 and 16:9, MSAA, 16x anisotropic filtering, crisp display copy, uncapped 3D frame interpolation | Done |
+| 6. Retro Rewind and Retro WFC | Offline Kamek v2 and WWFC payload lifting, Riivolution XML/FST/VFS overlay, `/dev/es` signing, async IOS networking, Wii Wheel left-stick steering, full-speed 60 Hz pacing | Done |
 
-Stage 3 renders the strap screen, the 50 Hz notice, save creation (`rksys.dat`),
-the title screen and the main menu correctly, both offscreen and in a paced
-1280x720 window. Stage 4 so far adds character and vehicle select, races with
-depth of field, bloom and fog, and a software AX mixer that plays the game's
-music and sound effects at 32 kHz. `redshell_play` renders at 3x the native
-resolution in 60 Hz widescreen mode with 2x MSAA, 16x anisotropic filtering and a
-sharp (unblurred) display copy, and presents as many frames as the GPU allows by
-interpolating 3D motion between the game's frames. The window title shows the presented
-frame rate, the game's own rate and speed, and the scale, for example
-`RedShell | MarioKartWii | 240.0 FPS (60.0 Hz, 100%) | 3x`.
+See [PROGRESS.md](PROGRESS.md) for the full milestone checklist, the configurations
+that have been tested and the work that remains.
+
+Vanilla PAL Mario Kart Wii (`RMCP01`) plays from the strap screen through the menus,
+movies and races, with the game's music and sound effects. Retro Rewind v6.13.5 boots
+and races its custom tracks offline, and with a lifted Retro WFC payload and your
+console's `keys.bin` it signs in to Retro WFC. In Wii Remote mode a gamepad's left
+stick steers the emulated Wii Wheel, and the game runs at its full 60 Hz speed.
+`redshell_play` renders at 3x the native resolution in 60 Hz widescreen mode with 2x
+MSAA, 16x anisotropic filtering and a sharp (unblurred) display copy, and presents as
+many frames as the GPU allows by interpolating 3D motion between the game's frames.
+The window title shows the presented frame rate, the game's own rate and speed, and
+the scale, for example `RedShell | MarioKartWii | 240.0 FPS (60.0 Hz, 100%) | 3x`.
 
 ## Quick start
 
@@ -263,6 +268,9 @@ frame halfway between the last two game frames shown at FRAME.
 
 The GameCube controller is the default and is enough to reach the menus. With
 `--controller wiimote` the remote is held sideways, so the d-pad follows the screen.
+In Wii Remote mode (`--controller wiimote` or `--controller both`) the remote is a Wii
+Wheel: a gamepad's left stick tilts its emulated accelerometer to steer, while the
+d-pad stays separate, so tricks never steer.
 
 ## Architecture
 
@@ -337,6 +345,10 @@ keys/                your Wii common key goes here (gitignored)
 * **Interpolation moves positions only.** Lighting, texture coordinate matrices and
   effects built from EFB copies come from the newest frame. Draws using more than 10
   position matrices are drawn as recorded.
+* **Retro Rewind is not interpolated yet.** It makes an EFB scratch copy below line
+  456, outside the rectangle the previous display copy cleared, which frame
+  interpolation cannot replay safely. Retro Rewind therefore presents its native 60
+  FPS while vanilla Mario Kart Wii interpolates.
 * **Race starts are CPU-bound.** A race issues about 13,000 small draws per frame, and
   emulating and drawing one takes 13 to 27 ms of the 20 ms a 50 Hz frame has, so the
   countdown and the first seconds interpolate little. Over a Luigi Circuit race start on

@@ -41,6 +41,21 @@ TEST(PairedSingles, QuantizesWithSaturationAndTruncation) {
     EXPECT_EQ(quantize(1e9f, QuantType::S16, 0), 0x7FFFu);
     EXPECT_EQ(quantize(-1.9f, QuantType::S16, 0), 0xFFFFu);  // truncates toward zero: -1
     EXPECT_EQ(quantize(std::numeric_limits<float>::quiet_NaN(), QuantType::S16, 0), 0u);
+    EXPECT_EQ(quantize(std::numeric_limits<float>::infinity(), QuantType::U8, 0), 255u);
+    EXPECT_EQ(quantize(-std::numeric_limits<float>::infinity(), QuantType::S8, 0), 0x80u);
+    // The extreme 6-bit scales.
+    EXPECT_EQ(quantize(65535.0f, QuantType::U16, -32), 0u);
+    EXPECT_EQ(quantize(1.0f, QuantType::S16, 31), 0x7FFFu);
+    EXPECT_EQ(quantize(1.5f * 0x1p-31f, QuantType::U8, 31), 1u);
+    EXPECT_EQ(dequantize(1, QuantType::U8, -32), 0x1p32f);
+    EXPECT_EQ(dequantize(3, QuantType::U16, 31), 3 * 0x1p-31f);
+    // Scales beyond the float exponent range still saturate or flush (not wrap).
+    EXPECT_EQ(quantize(1.0f, QuantType::U8, 129), 255u);
+    EXPECT_EQ(quantize(-1.0f, QuantType::S16, 200), 0x8000u);
+    EXPECT_EQ(quantize(255.0f, QuantType::U8, -200), 0u);
+    EXPECT_EQ(dequantize(1, QuantType::U8, -129), std::numeric_limits<float>::infinity());
+    EXPECT_EQ(dequantize(1, QuantType::U8, std::numeric_limits<int>::max()), 0.0f);
+    EXPECT_EQ(dequantize(1, QuantType::U8, std::numeric_limits<int>::min()), std::numeric_limits<float>::infinity());
     EXPECT_EQ(quantize(-3.5f, QuantType::Float, 0), std::bit_cast<uint32_t>(-3.5f));
 }
 

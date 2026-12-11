@@ -3,7 +3,9 @@
 // as lifted code makes them.
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "hle/kernel.h"
@@ -312,6 +314,119 @@ TEST_F(HleKernel, ThreadsWokenByAPeriodicEventAreNotHung) {
     });
     EXPECT_FALSE(kernel.failed()) << kernel.stop_reason();
     EXPECT_GE(kernel.now() - 1000, 5 * kTicksPerSecond);
+}
+
+// With a network request outstanding, every guest thread blocked and a 100 Hz periodic
+// event that does 5 ms of frame work. When `anchored`, the event also paces itself and
+// anchors the kernel's real time like redshell_play's VI retrace. Returns the real time
+// 10 periods took.
+using SteadyClock = std::chrono::steady_clock;
+bool g_anchored;
+SteadyClock::time_point g_deadline;
+int g_events;
+
+std::chrono::duration<double> idle_with_host_io(Kernel& kernel, bool anchored) {
+    constexpr int kPeriods = 10;
+    constexpr Ticks kPeriod = kTicksPerSecond / 100;
+    g_anchored = anchored;
+    g_events = 0;
+    g_boot_body = [](PpcContext&, Memory&) {
+        Kernel& kernel = Kernel::get();
+        kernel.begin_host_io();
+        g_deadline = SteadyClock::now();
+        if (g_anchored) kernel.anchor_real_time(g_deadline);
+        kernel.schedule(kernel.now() + kPeriod, [](PpcContext&) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            if (g_anchored) {
+                g_deadline += std::chrono::milliseconds(10);
+                std::this_thread::sleep_until(g_deadline);
+                Kernel::get().anchor_real_time(g_deadline);
+            }
+            if (++g_events == kPeriods) Kernel::get().stop("done", false);
+        }, kPeriod);
+        kernel.block_current(host_wait_key(0x1234));  // the answer never comes
+    };
+    const auto start = SteadyClock::now();
+    kernel.boot(kBoot);
+    kernel.run();
+    const auto real = SteadyClock::now() - start;
+    EXPECT_EQ(g_events, kPeriods);
+    EXPECT_FALSE(kernel.failed()) << kernel.stop_reason();
+    EXPECT_EQ(kernel.now() - 1000, kPeriods * kPeriod);
+    return real;
+}
+
+TEST_F(HleKernel, IdleWithHostIoWaitsInRealTimeBeforeAnAnchor) {
+    // Headless runs, or a periodic event before VI paces: the 10 ms periods pass in real
+    // time, on top of the events' own 5 ms.
+    EXPECT_GE(idle_with_host_io(kernel, false), std::chrono::milliseconds(140));
+}
+
+TEST_F(HleKernel, IdleWithHostIoDoesNotWaitAgainOnTopOfAnchoredFrames) {
+    // Paced runs: the frame work fits inside each 10 ms period instead of adding to it.
+    const auto real = idle_with_host_io(kernel, true);
+    EXPECT_GE(real, std::chrono::milliseconds(95));
+    EXPECT_LT(real, std::chrono::milliseconds(135));
+}
+
+TEST_F(HleKernel, AnchoredIdleWithHostIoFiresATimerAtItsRealTime) {
+    // A one-shot timer due 30 ms in, well before the next 100 ms periodic event.
+    static SteadyClock::time_point fired;
+    static Ticks fired_at;
+    g_boot_body = [](PpcContext&, Memory&) {
+        Kernel& kernel = Kernel::get();
+        kernel.begin_host_io();
+        g_deadline = SteadyClock::now();
+        kernel.anchor_real_time(g_deadline);
+        const Ticks period = kTicksPerSecond / 10;
+        kernel.schedule(kernel.now() + period, [](PpcContext&) {}, period);
+        kernel.schedule(kernel.now() + ticks_from_us(30'000), [](PpcContext&) {
+            fired = SteadyClock::now();
+            fired_at = Kernel::get().now();
+            Kernel::get().stop("done", false);
+        });
+        kernel.block_current(host_wait_key(0x1234));
+    };
+    kernel.boot(kBoot);
+    kernel.run();
+    EXPECT_FALSE(kernel.failed()) << kernel.stop_reason();
+    EXPECT_EQ(fired_at - 1000, ticks_from_us(30'000));
+    EXPECT_GE(fired - g_deadline, std::chrono::milliseconds(29));
+    EXPECT_LT(fired - g_deadline, std::chrono::milliseconds(90));
+}
+
+TEST_F(HleKernel, AnchoredIdleWithHostIoWakesPromptlyForAnAnswer) {
+    // The answer arrives 20 ms in, long before the next 200 ms periodic event.
+    static SteadyClock::time_point woke;
+    static Ticks woke_at;
+    g_events = 0;
+    g_boot_body = [](PpcContext&, Memory&) {
+        Kernel& kernel = Kernel::get();
+        kernel.begin_host_io();
+        g_deadline = SteadyClock::now();
+        kernel.anchor_real_time(g_deadline);
+        const Ticks period = kTicksPerSecond / 5;
+        kernel.schedule(kernel.now() + period, [](PpcContext&) { ++g_events; }, period);
+        kernel.block_current(host_wait_key(0x1234));
+        woke = SteadyClock::now();
+        woke_at = kernel.now();
+        kernel.stop("done", false);
+    };
+    kernel.boot(kBoot);
+    std::thread network([this] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        kernel.post_host_action([] {
+            Kernel::get().end_host_io();
+            Kernel::get().wake_all(host_wait_key(0x1234));
+        });
+    });
+    kernel.run();
+    network.join();
+    EXPECT_FALSE(kernel.failed()) << kernel.stop_reason();
+    EXPECT_EQ(g_events, 0);  // the periodic event is not pulled in early
+    EXPECT_LT(woke - g_deadline, std::chrono::milliseconds(150));
+    EXPECT_GE(woke_at - 1000, ticks_from_us(18'000));  // virtual time kept up with real time
+    EXPECT_LT(woke_at - 1000, kTicksPerSecond / 5);
 }
 
 TEST_F(HleKernel, AnAlarmAtASafePointCannotActAsTheInterruptedThread) {

@@ -86,7 +86,9 @@ bool Memory::is_mapped(uint32_t address, uint32_t size) {
 }
 
 void Memory::gather(uint64_t value, int size) {
-    for (int shift = 8 * (size - 1); shift >= 0; shift -= 8) gather_pipe_->push_back(static_cast<uint8_t>(value >> shift));
+    uint8_t bytes[8];
+    for (int i = 0; i < size; ++i) bytes[i] = static_cast<uint8_t>(value >> (8 * (size - 1 - i)));
+    gather_pipe_->insert(gather_pipe_->end(), bytes, bytes + size);
 }
 
 bool Memory::copy_in(uint32_t address, std::span<const uint8_t> bytes) {

@@ -12,28 +12,9 @@ constexpr int kMaxDisplayListDepth = 8;
 uint16_t be16(const uint8_t* p) { return static_cast<uint16_t>(p[0] << 8 | p[1]); }
 uint32_t be32(const uint8_t* p) { return uint32_t{p[0]} << 24 | uint32_t{p[1]} << 16 | uint32_t{p[2]} << 8 | p[3]; }
 
-enum AttrType : uint8_t { kNone = 0, kDirect = 1, kIndex8 = 2, kIndex16 = 3 };
+using enum VertexAttr::Type;
 
-constexpr uint32_t kComponentSize[8] = {1, 1, 2, 2, 4, 4, 4, 4};  // u8, s8, u16, s16, f32 (5-7 invalid)
-constexpr uint32_t kColorSize[8] = {2, 3, 4, 2, 3, 4, 4, 4};      // 565, 888, 888x, 4444, 6666, 8888
-
-struct Attr {
-    uint8_t type = kNone;
-    uint8_t format = 0;
-    uint8_t count = 0;  // components
-    float scale = 1.0f;
-
-    uint32_t direct_size() const { return count * kComponentSize[format]; }
-    uint32_t index_size() const { return type == kIndex8 ? 1 : 2; }
-};
-
-struct VertexFormat {
-    bool position_matrix = false;
-    bool tex_matrix[8] = {};
-    Attr position, normal, color[2], tex[8];
-    bool normal_index3 = false;
-    uint32_t size = 0;
-};
+constexpr uint32_t kColorSize[8] = {2, 3, 4, 2, 3, 4, 4, 4};  // 565, 888, 888x, 4444, 6666, 8888
 
 float fixed_scale(uint32_t format, uint32_t shift) {
     return format == 4 ? 1.0f : 1.0f / static_cast<float>(1u << std::min(shift, 31u));
@@ -71,7 +52,7 @@ VertexFormat vertex_format(const Registers& r, int vat) {
 
     uint32_t size = f.position_matrix;
     for (bool present : f.tex_matrix) size += present;
-    auto add = [&size](const Attr& attr, uint32_t direct) {
+    auto add = [&size](const VertexAttr& attr, uint32_t direct) {
         if (attr.type == kDirect) size += direct;
         if (attr.type >= kIndex8) size += attr.index_size();
     };
@@ -81,8 +62,8 @@ VertexFormat vertex_format(const Registers& r, int vat) {
     } else {
         add(f.normal, f.normal.direct_size());
     }
-    for (const Attr& color : f.color) add(color, kColorSize[color.format]);
-    for (const Attr& tex : f.tex) add(tex, tex.direct_size());
+    for (const VertexAttr& color : f.color) add(color, kColorSize[color.format]);
+    for (const VertexAttr& tex : f.tex) add(tex, tex.direct_size());
     f.size = size;
     return f;
 }
@@ -97,8 +78,8 @@ float component(const uint8_t* p, uint32_t format) {
     }
 }
 
-void read_components(const uint8_t* p, const Attr& attr, uint32_t count, float* out) {
-    const uint32_t step = kComponentSize[attr.format];
+void read_components(const uint8_t* p, const VertexAttr& attr, uint32_t count, float* out) {
+    const uint32_t step = VertexAttr::kComponentSize[attr.format];
     for (uint32_t i = 0; i < count; ++i) out[i] = component(p + i * step, attr.format) * attr.scale;
 }
 
@@ -136,7 +117,15 @@ void read_color(const uint8_t* p, uint32_t format, uint8_t out[4]) {
 
 }  // namespace
 
-uint32_t CommandProcessor::vertex_size(int vat) const { return vertex_format(regs_, vat).size; }
+uint32_t CommandProcessor::vertex_size(int vat) { return format(vat).size; }
+
+const VertexFormat& CommandProcessor::format(int vat) {
+    if (!(formats_valid_ & (1u << vat))) {
+        formats_[vat] = vertex_format(regs_, vat);
+        formats_valid_ |= 1u << vat;
+    }
+    return formats_[vat];
+}
 
 size_t CommandProcessor::run(std::span<const uint8_t> bytes) {
     size_t offset = 0;
@@ -229,11 +218,11 @@ void CommandProcessor::load_cp(uint8_t reg, uint32_t value) {
     switch (reg & 0xF0) {
         case cp::kMatIndexA: regs_.mat_index_a = value; break;
         case cp::kMatIndexB: regs_.mat_index_b = value; break;
-        case cp::kVcdLo: regs_.vcd_lo = value; break;
-        case cp::kVcdHi: regs_.vcd_hi = value; break;
-        case cp::kVatA: regs_.vat_a[reg & 7] = value; break;
-        case cp::kVatB: regs_.vat_b[reg & 7] = value; break;
-        case cp::kVatC: regs_.vat_c[reg & 7] = value; break;
+        case cp::kVcdLo: regs_.vcd_lo = value; formats_valid_ = 0; break;
+        case cp::kVcdHi: regs_.vcd_hi = value; formats_valid_ = 0; break;
+        case cp::kVatA: regs_.vat_a[reg & 7] = value; formats_valid_ &= ~(1u << (reg & 7)); break;
+        case cp::kVatB: regs_.vat_b[reg & 7] = value; formats_valid_ &= ~(1u << (reg & 7)); break;
+        case cp::kVatC: regs_.vat_c[reg & 7] = value; formats_valid_ &= ~(1u << (reg & 7)); break;
         case cp::kArrayBase: regs_.array_base[reg & 15] = value; break;
         case cp::kArrayStride: regs_.array_stride[reg & 15] = value & 0xFF; break;
         default: break;
@@ -318,7 +307,7 @@ void CommandProcessor::load_bp(uint32_t word) {
 
 void CommandProcessor::draw(uint8_t opcode, const uint8_t* data, uint32_t count) {
     const int vat = opcode & 7;
-    const VertexFormat f = vertex_format(regs_, vat);
+    const VertexFormat& f = format(vat);
     ++stats_.draws;
     stats_.vertices += count;
     if (count == 0 || f.position.type == kNone) return;
@@ -334,7 +323,7 @@ void CommandProcessor::draw(uint8_t opcode, const uint8_t* data, uint32_t count)
 
     // Returns where an attribute's data is (the stream or guest memory) and advances.
     const uint8_t* cursor = data;
-    auto locate = [&](const Attr& attr, int slot, uint32_t direct, uint32_t extra) -> const uint8_t* {
+    auto locate = [&](const VertexAttr& attr, int slot, uint32_t direct, uint32_t extra) -> const uint8_t* {
         if (attr.type == kDirect) {
             const uint8_t* at = cursor;
             cursor += direct;
@@ -363,7 +352,7 @@ void CommandProcessor::draw(uint8_t opcode, const uint8_t* data, uint32_t count)
         if (f.normal.type != kNone) {
             if (f.normal.type >= kIndex8 && f.normal.count == 9 && f.normal_index3) {
                 // Three indices: normal, binormal and tangent each select their own entry.
-                const uint32_t part = 3 * kComponentSize[f.normal.format];
+                const uint32_t part = 3 * VertexAttr::kComponentSize[f.normal.format];
                 for (int k = 0; k < 3; ++k) {
                     if (const uint8_t* p = locate(f.normal, cp::kArrayNormal, part, k * part)) {
                         read_components(p, f.normal, 3, out.normal[k]);

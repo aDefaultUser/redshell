@@ -153,15 +153,45 @@ void Kernel::drain_host_actions() {
 }
 
 void Kernel::wait_for_host() {
+    using Clock = std::chrono::steady_clock;
     Ticks budget = kHostWaitSlice;
     if (!events_.empty()) budget = std::min(budget, events_.begin()->first.when - clock_);
-    const auto start = std::chrono::steady_clock::now();
+    const Ticks target = clock_ + budget;
+    const auto host_work_queued = [this] { return !host_actions_.empty(); };
+
+    if (real_time_anchored_ && target >= real_time_anchor_ticks_) {
+        // Wait until the wall-clock time of `target` on the anchored timeline, which is
+        // already past (no wait) when frame work used up the time. Whole seconds and the
+        // rest convert separately so the arithmetic cannot overflow.
+        const Ticks ahead = target - real_time_anchor_ticks_;
+        const auto deadline = real_time_anchor_wall_ + std::chrono::seconds(ahead / kTicksPerSecond) +
+                              std::chrono::nanoseconds((ahead % kTicksPerSecond) * 1'000'000'000 / kTicksPerSecond);
+        {
+            std::unique_lock lock(host_mutex_);
+            host_wake_.wait_until(lock, deadline, host_work_queued);
+        }
+        const Clock::time_point now = Clock::now();
+        if (now >= deadline) {
+            clock_ = target;
+        } else if (now > real_time_anchor_wall_) {
+            // Woken early by host work: advance to the wall-clock time reached (short of the
+            // deadline, so well within a frame of the anchor).
+            const auto elapsed_us =
+                std::chrono::duration_cast<std::chrono::microseconds>(now - real_time_anchor_wall_).count();
+            const Ticks wall_ticks = real_time_anchor_ticks_ + ticks_from_us(static_cast<uint64_t>(elapsed_us));
+            clock_ = std::clamp(wall_ticks, clock_, target);
+        }
+        note_progress();
+        return;
+    }
+
+    // Not anchored (headless runs, unlocked play, or before VI paces): wait a fresh interval.
+    const auto start = Clock::now();
     {
         std::unique_lock lock(host_mutex_);
-        host_wake_.wait_for(lock, std::chrono::microseconds(budget * 1'000'000 / kTicksPerSecond),
-                            [this] { return !host_actions_.empty(); });
+        host_wake_.wait_for(lock, std::chrono::microseconds(budget * 1'000'000 / kTicksPerSecond), host_work_queued);
     }
-    const auto waited = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
+    const auto waited = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start);
     clock_ += std::min(budget, ticks_from_us(static_cast<uint64_t>(waited.count())));
     note_progress();
 }
@@ -492,7 +522,9 @@ void Kernel::run() {
                 continue;
             }
             if (pending_host_io_ > 0) {
-                // Blocked on the network, not hung: let real time pass until it answers.
+                // Blocked on the network, not hung. Virtual time must not outrun real time, or
+                // the guest's network timeouts expire early: let real time pass until the next
+                // event or an answer.
                 if (!has_due_events()) wait_for_host();
                 deliver_events();
                 last_thread_run_ = clock_;

@@ -5,6 +5,7 @@
 // guest writes through the write-gather pipe, keeps the register state and
 // hands decoded draws and EFB copies to a backend.
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -23,6 +24,29 @@ struct VertexInput {
     float tex[8][2];
     uint8_t position_matrix;
     uint8_t tex_matrix[8];
+};
+
+// How one vertex attribute is stored, from the vertex descriptor and a VAT.
+struct VertexAttr {
+    enum Type : uint8_t { kNone = 0, kDirect = 1, kIndex8 = 2, kIndex16 = 3 };
+    static constexpr uint32_t kComponentSize[8] = {1, 1, 2, 2, 4, 4, 4, 4};  // u8, s8, u16, s16, f32 (5-7 invalid)
+
+    uint8_t type = kNone;
+    uint8_t format = 0;
+    uint8_t count = 0;  // components
+    float scale = 1.0f;
+
+    uint32_t direct_size() const { return count * kComponentSize[format]; }
+    uint32_t index_size() const { return type == kIndex8 ? 1 : 2; }
+};
+
+// The vertex descriptor and one VAT decoded: what a vertex holds and how.
+struct VertexFormat {
+    bool position_matrix = false;
+    bool tex_matrix[8] = {};
+    VertexAttr position, normal, color[2], tex[8];
+    bool normal_index3 = false;
+    uint32_t size = 0;
 };
 
 // Which attributes a draw's vertices carry (from the vertex descriptor).
@@ -77,13 +101,13 @@ public:
     // Executes a display list in guest memory (the 0x40 command).
     void call_display_list(uint32_t address, uint32_t size);
 
-    Registers& regs() { return regs_; }
+    // The vertex descriptor and VATs change only through CP loads (decoded formats are cached).
     const Registers& regs() const { return regs_; }
     const Stats& stats() const { return stats_; }
     void set_backend(Backend* backend) { backend_ = backend; }
 
     // Bytes per vertex for vertex format `vat` under the current descriptor.
-    uint32_t vertex_size(int vat) const;
+    uint32_t vertex_size(int vat);
 
 private:
     // Executes one command; returns its size, or 0 if `bytes` does not hold all of it.
@@ -95,6 +119,9 @@ private:
     void load_xf_indexed(int array, uint32_t word);
     void load_bp(uint32_t word);
     void draw(uint8_t opcode, const uint8_t* data, uint32_t count);
+    // Vertex format `vat`, decoded again only after a CP load changed it (every primitive
+    // command needs it, and they far outnumber those loads).
+    const VertexFormat& format(int vat);
 
     Memory& mem_;
     Backend* backend_;
@@ -102,6 +129,8 @@ private:
     Stats stats_;
     uint32_t bp_mask_ = 0xFFFFFF;
     std::vector<VertexInput> vertices_;
+    std::array<VertexFormat, 8> formats_{};
+    uint8_t formats_valid_ = 0;  // a bit per VAT
 };
 
 }  // namespace redshell::gx

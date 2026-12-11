@@ -418,7 +418,11 @@ int main(int argc, char** argv) {
             return;  // no frame to show or pace
         }
         InputState state = input.state();
-        state.buttons |= scripted_buttons(args.presses, retrace);
+        const InputState scripted = scripted_state(args.presses, retrace);
+        state.buttons |= scripted.buttons;
+        // Axis by axis, so a scripted Up does not drop live steering.
+        if (scripted.stick_x != 0) state.stick_x = scripted.stick_x;
+        if (scripted.stick_y != 0) state.stick_y = scripted.stick_y;
         system.input().host = state;
 
         for (const tools::Screenshot& shot : args.screenshots) {
@@ -498,6 +502,8 @@ int main(int argc, char** argv) {
             } else if (current - deadline > std::chrono::milliseconds(250)) {
                 deadline = current;
             }
+            // Idle waits for network answers count real time from this retrace's deadline.
+            kernel.anchor_real_time(deadline);
         }
         guest_start = Clock::now();
     };
