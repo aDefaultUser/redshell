@@ -257,6 +257,10 @@ protected:
         s.bp(bp::kCopyDest, 0x00100000 >> 5);
         s.bp(bp::kCopyExecute, 6u << 4 | 1u << 11);
     }
+    // Cross a cache sweep (every 64 submissions) after the 600-submission lifetime.
+    void age_textures() {
+        for (int i = 0; i < 600 + 64; ++i) renderer->flush();
+    }
 
     VkHost host;
     Memory mem;
@@ -917,6 +921,54 @@ void show_texture(Stream& s, uint32_t address, uint32_t width, uint32_t height) 
     s.bp(0xC0, 0x8FFF8);  // color: d = texture color
     s.bp(0xC1, 0x8FFC0);  // alpha: d = texture alpha
     quad(s, -1.0f, 1.0f, 0xFFFFFFFF);
+}
+
+TEST_F(GxGpu, IdleTextureCopiesKeepTheirPixelsUntilTheGuestOverwritesThem) {
+    constexpr uint32_t kDest = 0x00100000;
+    Stream make;
+    setup(make);
+    quad(make, -1.0f, 1.0f, 0xFF0000FF);
+    copy_and_clear(make);
+    Stream sample;
+    show_texture(sample, kDest, 64, 64);
+    for (bool readback : {false, true}) {
+        SCOPED_TRACE(readback);
+        if (readback) rebuild(1, {.copy_readback = true});
+        run(make);
+        age_textures();
+        run(sample);
+        EXPECT_EQ(pixel(100, 100), 0xFF0000FFu);
+        EXPECT_EQ(renderer->stats().efb_copy_samples, readback ? 0u : 1u);
+        EXPECT_EQ(renderer->stats().texture_decodes, readback ? 1u : 0u);
+
+        solid_rgba8_tile(mem, kDest, 0, 0, 255, 255);
+        renderer->invalidate_textures();
+        run(sample);
+        EXPECT_EQ(pixel(100, 100), 0x0000FFFFu);
+    }
+}
+
+TEST_F(GxGpu, IdleCopiesWithBrokenMarkersAndOrdinaryTexturesExpire) {
+    constexpr uint32_t kDest = 0x00100000;
+    Stream make;
+    setup(make);
+    copy_and_clear(make);
+    run(make);
+
+    // Restoring the marker after a sweep must not bring back the old GPU image.
+    const uint32_t second = mem.read32(kDest + 4);
+    mem.write32(kDest + 4, second ^ 1u);
+    age_textures();
+    mem.write32(kDest + 4, second);
+    Stream sample;
+    show_texture(sample, kDest, 64, 64);
+    run(sample);
+    EXPECT_EQ(renderer->stats().efb_copy_samples, 0u);
+    EXPECT_EQ(renderer->stats().texture_decodes, 1u);
+
+    age_textures();
+    run(sample);
+    EXPECT_EQ(renderer->stats().texture_decodes, 2u);
 }
 
 // With copy_readback, texture copies write their texels to guest memory as the console

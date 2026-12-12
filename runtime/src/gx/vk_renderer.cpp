@@ -24,7 +24,7 @@ constexpr VkFormat kDepthFormat = VK_FORMAT_D32_SFLOAT;
 // GX treats clockwise triangles (on screen) as front facing; the EFB mapping keeps
 // screen orientation (y down in both), so Vulkan sees the same winding.
 constexpr VkFrontFace kFrontFace = VK_FRONT_FACE_CLOCKWISE;
-// Textures not sampled for this many frames are released.
+// Reconstructible textures not sampled for this many frames are released.
 constexpr uint64_t kTextureLifetime = 600;
 
 bool check(VkResult result, const char* what, std::string* error) {
@@ -805,12 +805,10 @@ void VkRenderer::flush() {
     if (replaying_) return;
     ++frame_counter_;
 
-    // Release textures and EFB copies nobody sampled for a while, and replay copy targets
-    // no replay used.
     if (frame_counter_ % 64 == 0) {
-        auto evict = [this](auto& cache) {
+        auto evict = [this](auto& cache, auto can_evict) {
             for (auto it = cache.begin(); it != cache.end();) {
-                if (frame_counter_ - it->second.used_frame > kTextureLifetime) {
+                if (frame_counter_ - it->second.used_frame > kTextureLifetime && can_evict(it->first, it->second)) {
                     retire(it->second.image);
                     it = cache.erase(it);
                 } else {
@@ -818,9 +816,14 @@ void VkRenderer::flush() {
                 }
             }
         };
-        evict(textures_);
-        evict(efb_copies_);
-        evict(replay_copies_);
+        const auto always = [](const auto&, const auto&) { return true; };
+        evict(textures_, always);
+        evict(replay_copies_, always);
+        evict(efb_copies_, [this](uint32_t address, EfbCopy& copy) {
+            // While the marker survives, only the GPU has the pixels. Written-back
+            // copies can be decoded again, so skip hashing their texels here.
+            return copy.written_back || !copy_intact(copy, address);
+        });
     }
 }
 
