@@ -827,6 +827,17 @@ mod tests {
     #[test]
     fn extracted_discs_are_identified_and_mismatches_need_an_override() {
         const USA_TEXT_END: u32 = 0x8024_4D40;
+        // Each retail disc lifts with its own StaticR layout.
+        for (id, text_end, region) in [
+            ("RMCP01", 0x8024_4DE0, Region::Pal),
+            ("RMCE01", USA_TEXT_END, Region::Usa),
+            ("RMCJ01", 0x8024_4D00, Region::Japan),
+            ("RMCK01", 0x8024_5160, Region::Korea),
+        ] {
+            let disc = synthetic_disc(&format!("retail-{id}"), id.as_bytes(), text_end);
+            assert_eq!(disc_region(&disc, None, false).unwrap(), Some(region), "{id}");
+            std::fs::remove_dir_all(disc).unwrap();
+        }
         let usa = synthetic_disc("usa", b"RMCE01", USA_TEXT_END);
         assert_eq!(disc_region(&usa, None, false).unwrap(), Some(Region::Usa));
         assert_eq!(disc_region(&usa, Some(Region::Japan), false).unwrap(), Some(Region::Japan));

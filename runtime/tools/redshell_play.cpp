@@ -307,6 +307,9 @@ int main(int argc, char** argv) {
         frames_shown =
             args.rate.fps ? "interpolated to " + std::to_string(args.rate.fps) + " FPS" : "interpolated, uncapped";
     }
+    // Only PAL discs offer 50 Hz; NTSC discs always run at 60 Hz.
+    const bool pal_disc = session.system().env().tv_format == 1;
+    if (!pal_disc && !args.options.pal60) std::printf("[play] --50hz is ignored: this disc runs at 60 Hz\n");
     std::printf("[play] %s, %ux%u window, %ux internal resolution (%ux%u EFB), %ux MSAA, %ux AF, copy filter %s, "
                 "EFB readback %s, %s, %s present mode, %s; %s %s; close the window to quit\n",
                 host.device_name().c_str(), args.width, args.height, renderer.scale(), renderer.efb_width(),
@@ -314,7 +317,7 @@ int main(int argc, char** argv) {
                 args.enhancements.copy_filter || renderer.scale() == 1 ? "on" : "off",
                 args.enhancements.copy_readback ? "on" : "off",
                 args.unlocked ? "unlocked" : "paced", present_mode_name(host.present_mode()), frames_shown.c_str(),
-                (session.system().env().tv_format == 0 || args.options.pal60) ? "60 Hz" : "50 Hz", args.options.widescreen ? "16:9" : "4:3");
+                !pal_disc || args.options.pal60 ? "60 Hz" : "50 Hz", args.options.widescreen ? "16:9" : "4:3");
 
     System& system = session.system();
     Kernel& kernel = session.kernel();

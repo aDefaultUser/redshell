@@ -165,6 +165,29 @@ fn read_text(path: &Path) -> Result<String> {
     std::fs::read_to_string(path).map_err(|source| Error::Io { path: path.display().to_string(), source })
 }
 
+/// A function whose RMCP01 address identifies a module's PAL (decomp) symbol file.
+struct PalMarker {
+    name: &'static str,
+    address: u32,
+    /// RMCP01 address of the module's `.text`, which section-relative symbols count from.
+    text: Option<u32>,
+}
+
+const DOL_MARKER: PalMarker = PalMarker { name: "IOS_Open", address: 0x8019_38F8, text: None };
+/// StaticR's `.text` follows its 0xD4-byte header and section table.
+const STATICR_MARKER: PalMarker =
+    PalMarker { name: "_prolog", address: 0x8055_531C, text: Some(crate::manifest::STATICR_PAL_BASE + 0xD4) };
+
+impl PalMarker {
+    /// Where `symbol` is in RMCP01, if this were the module's PAL symbol file.
+    fn pal_address(&self, symbol: &crate::symbols::Symbol) -> Option<u32> {
+        if symbol.address >= 0x8000_0000 {
+            return Some(symbol.address);
+        }
+        self.text.filter(|_| symbol.section == ".text").and_then(|text| text.checked_add(symbol.address))
+    }
+}
+
 /// Conventional names decomp-toolkit gives the sections of a CodeWarrior REL.
 fn rel_section_index(name: &str) -> Option<usize> {
     [".text", ".ctors", ".dtors", ".rodata", ".data", ".bss"].iter().position(|n| *n == name).map(|i| i + 1)
@@ -209,7 +232,7 @@ impl Program {
             dol_info.symbols = program.add_symbols(
                 &read_text(&manifest.resolve(symbols))?,
                 manifest.region,
-                ("IOS_Open", 0x8019_38F8),
+                &DOL_MARKER,
                 |_, addr| Some(addr),
             )?;
         }
@@ -248,13 +271,12 @@ impl Program {
             program.code_pointers.extend(code_targets);
             if let Some(symbols) = &spec.symbols {
                 let text = read_text(&manifest.resolve(symbols))?;
-                info.symbols =
-                    program.add_symbols(&text, manifest.region, ("_prolog", 0x8055_531C), |section, addr| {
-                        if addr >= 0x8000_0000 {
-                            return Some(addr);
-                        }
-                        rel_section_index(section).and_then(|i| rel.section_address(layout, i)).map(|base| base + addr)
-                    })?;
+                info.symbols = program.add_symbols(&text, manifest.region, &STATICR_MARKER, |section, addr| {
+                    if addr >= 0x8000_0000 {
+                        return Some(addr);
+                    }
+                    rel_section_index(section).and_then(|i| rel.section_address(layout, i)).map(|base| base + addr)
+                })?;
             }
             program.rels.push(LoadedRel {
                 name: info.name.clone(),
@@ -381,32 +403,35 @@ impl Program {
         &mut self,
         text: &str,
         region: Option<Region>,
-        anchor: (&str, u32),
+        marker: &PalMarker,
         resolve: impl Fn(&str, u32) -> Option<u32>,
     ) -> Result<usize> {
         let symbols = parse_symbols(text)?;
-        // Recognize the public RMCP01 files independently. Native or section-relative
-        // symbols need no translation, even when only one PAL file was supplied.
+        // Recognize the public RMCP01 files by the marker's PAL address, absolute or
+        // section-relative. Symbols for the disc's own build need no translation.
         let mut translate = None;
-        if let (Some(target), Some(marker)) =
-            (region, symbols.iter().find(|s| s.name == anchor.0 && s.kind == SymbolKind::Function))
+        if let (Some(target), Some(found)) =
+            (region, symbols.iter().find(|s| s.name == marker.name && s.kind == SymbolKind::Function))
         {
-            if marker.address == anchor.1 && target != Region::Pal {
-                translate = Some(target);
-            } else if marker.address >= 0x8000_0000
-                && Region::ALL.into_iter().any(|r| r != target && from_pal(r, anchor.1, None) == Some(marker.address))
+            if marker.pal_address(found) == Some(marker.address) {
+                translate = Some(target).filter(|&r| r != Region::Pal);
+            } else if found.address >= 0x8000_0000
+                && Region::ALL
+                    .into_iter()
+                    .any(|r| r != target && from_pal(r, marker.address, None) == Some(found.address))
             {
                 return Err(Error::Manifest(format!(
                     "{} at {:#010x} belongs to another disc region, expected {target} or PAL symbols",
-                    marker.name, marker.address
+                    found.name, found.address
                 )));
             }
         }
         let mut count = 0;
         for symbol in symbols {
+            // PAL symbols outside the ranges known to match the target build are dropped.
             let address = match translate {
-                Some(region) if symbol.address >= 0x8000_0000 => from_pal(region, symbol.address, symbol.size),
-                _ => resolve(&symbol.section, symbol.address),
+                Some(region) => marker.pal_address(&symbol).and_then(|a| from_pal(region, a, symbol.size)),
+                None => resolve(&symbol.section, symbol.address),
             };
             let Some(address) = address else { continue };
             match symbol.kind {
@@ -731,18 +756,26 @@ mod tests {
             };
             let mut program = Program::from_sections(vec![code], ios);
             let direct = |_: &str, addr| Some(addr);
-            program.add_symbols(dol, Some(region), ("IOS_Open", 0x801938F8), direct).unwrap();
-            program.add_symbols(rel, Some(region), ("_prolog", 0x8055531C), direct).unwrap();
+            program.add_symbols(dol, Some(region), &DOL_MARKER, direct).unwrap();
+            program.add_symbols(rel, Some(region), &STATICR_MARKER, direct).unwrap();
             program.resolve_hle(&handlers).unwrap();
             assert_eq!(program.functions[&ax].name, "__AXGetPBs");
             assert_eq!(program.hle[&ios], "IOS_Open");
             assert_eq!(program.hle[&(ios + 4)], "IOS_Open_2ndInst");
             assert_eq!(program.hle[&prolog], "_prolog");
+            // Section-relative PAL symbols count from RMCP01's StaticR text, not this disc's.
+            let relative = "_prolog = .text:0x44F68; // type:function size:0x4C\n\
+                            lbl = .data:0x10; // type:function size:0x4";
+            let disc_text =
+                |section: &str, offset| (section == ".text").then_some(region.staticr_base() + 0xD4 + offset);
+            let mut from_relative = Program::from_sections(program.sections.clone(), ios);
+            assert_eq!(from_relative.add_symbols(relative, Some(region), &STATICR_MARKER, disc_text).unwrap(), 1);
+            assert_eq!(from_relative.functions[&prolog].name, "_prolog");
             let native = format!("IOS_Open = .text:{ios:#x}; // type:function");
-            assert_eq!(program.add_symbols(&native, Some(region), ("IOS_Open", 0x801938F8), direct).unwrap(), 1);
+            assert_eq!(program.add_symbols(&native, Some(region), &DOL_MARKER, direct).unwrap(), 1);
             assert_eq!(program.functions.len(), 3);
             if region != Region::Pal {
-                assert!(program.add_symbols(&native, Some(Region::Pal), ("IOS_Open", 0x801938F8), direct).is_err());
+                assert!(program.add_symbols(&native, Some(Region::Pal), &DOL_MARKER, direct).is_err());
             }
         }
     }

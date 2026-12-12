@@ -1,7 +1,12 @@
-//! PAL function address ranges from MKW-SP port.py at d2511168 (MIT).
-//! Each row is a half-open PAL range and its destination start.
-//! https://github.com/mkw-sp/mkw-sp/blob/d2511168/port.py
-//! See the accompanying MKW-SP-LICENSE.
+//! PAL code address ranges from MKW-SP port.py at d2511168 (MIT), each a half-open PAL
+//! range and its start in the other build:
+//! https://github.com/mkw-sp/mkw-sp/blob/d2511168/port.py (see the accompanying MKW-SP-LICENSE).
+//!
+//! Only the rows that Pulsar's independent table confirms in full, with the same offset,
+//! are kept: GameSource/versions.txt at 3aeee50b (MIT, Copyright (c) 2023 MelgMKW),
+//! https://github.com/MelgMKW/Pulsar/blob/3aeee50b/GameSource/versions.txt. That leaves out
+//! six small USA rows and two Korean ones (EGG::AsyncDisplay), and no HLE function.
+//! Addresses outside the ranges are never extrapolated.
 
 use crate::region::Region;
 
@@ -46,10 +51,7 @@ const USA: &[Range] = &[
     (0x805BAB40, 0x805BB2B8, 0x805B4F80),
     (0x805BB2B8, 0x805BD2D8, 0x80621034),
     (0x805BD2D8, 0x805BD2E4, 0x805B695C),
-    (0x805BD2E4, 0x805BD39C, 0x80623054),
     (0x805BD39C, 0x805BE600, 0x805B56F8),
-    (0x805BE600, 0x805BE61C, 0x805B6968),
-    (0x805BE66C, 0x805BE7F4, 0x8062310C),
     (0x805BE7F4, 0x805BE84C, 0x805B76D0),
     (0x805BE84C, 0x805BED68, 0x80623294),
     (0x805BED68, 0x805BED74, 0x805B7420),
@@ -70,7 +72,6 @@ const USA: &[Range] = &[
     (0x805D1E84, 0x805D7F78, 0x805C4D68),
     (0x805D7F78, 0x805DBFDC, 0x806284EC),
     (0x805DC034, 0x805DE838, 0x8062C550),
-    (0x805DE838, 0x805DE844, 0x805E4438),
     (0x805DE844, 0x805E0C38, 0x8062ED54),
     (0x805E0C38, 0x805E6B50, 0x805CAE5C),
     (0x805E6B50, 0x805E7460, 0x80631148),
@@ -92,7 +93,6 @@ const USA: &[Range] = &[
     (0x8061F6E8, 0x80620CB4, 0x805EE85C),
     (0x80620D7C, 0x80634F48, 0x805EFEC8),
     (0x80634F48, 0x80637494, 0x806040B0),
-    (0x80637494, 0x80637514, 0x806066A4),
     (0x80637514, 0x80637A30, 0x8064C204),
     (0x80637AC0, 0x8063BCF8, 0x80606720),
     (0x8063BE40, 0x806453E4, 0x8060AA20),
@@ -217,7 +217,6 @@ const USA: &[Range] = &[
     (0x807EFD0C, 0x807F76EC, 0x807E56E4),
     (0x807F76EC, 0x807F7BA4, 0x808428E8),
     (0x807F7BC4, 0x807F890C, 0x807ED0C4),
-    (0x807F8968, 0x807F9280, 0x80842DA0),
     (0x807F9580, 0x807FAB58, 0x808438A0),
     (0x807FAB58, 0x807FEB68, 0x807EDF98),
     (0x807FEB68, 0x807FFAE0, 0x80844E78),
@@ -304,8 +303,6 @@ const KOREA: &[Range] = &[
     (0x8017E650, 0x8017EBC4, 0x8017EAA8),
     (0x8017F674, 0x801E8414, 0x8017F9D0),
     (0x801E8414, 0x8020FD10, 0x801E883C),
-    (0x8020FD18, 0x8020FD8C, 0x80210138),
-    (0x8020FE24, 0x8021008C, 0x802101AC),
     (0x802100A0, 0x80244DE0, 0x80210414),
     (0x805103B4, 0x8051D72C, 0x804FE3D4),
     (0x8051E488, 0x8052A324, 0x8050C4AC),
