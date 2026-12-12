@@ -294,6 +294,44 @@ number of seconds after January 1, 2000 UTC. The clock advances as usual.
 The default uses the host clock at boot. Start each run from a separate
 copy of the same test save and use identical inputs and renderer settings.
 
+### Comparing two recordings
+
+Use `--render --frame-hashes video.tsv --dump-wav test.wav` on each headless
+run. The TSV records the retrace number, width, height and SHA-256 of the
+displayed RGBA8 pixels before interpolation. A row with zero dimensions and
+`-` means the first display copy has yet to arrive. Reading back every frame
+waits for the GPU, so leave this option off when measuring performance.
+
+This example compares the PAL player with the corresponding
+[recovered build](../tools/DECOMPILATION.md#build-and-play-recovered-c).
+Run it from the repository root after building both. Each recording uses
+a fresh directory and a new save.
+
+```sh
+set -eu
+unset REDSHELL_KEYS_BIN REDSHELL_NET_TRACE
+root=$PWD
+runs=$(mktemp -d "$root/build/check.XXXXXX")
+record_run() (
+    mkdir "$runs/$1"
+    cd "$runs/$1"
+    "$root/$2/redshell_boot" --extracted "$root/build/extracted" \
+        --generated "$root/$3" --nand-dir nand --render --60hz --widescreen \
+        --wii-seconds 850000000 --frames 453 --press 185-192:A --press 450-455:A \
+        --frame-hashes video.tsv --dump-wav test.wav >run.log 2>&1
+)
+record_run reference build/cmake build/generated
+record_run candidate build/native/pal/cmake build/native/pal/src
+python3 -B tools/compare_output.py "$runs/reference" "$runs/candidate" --frames 453
+```
+
+The [comparison tool](../tools/compare_output.py) requires consecutive
+retraces starting at one, the requested total and a nonempty stereo WAV
+from each run. It checks the 32 kHz, 16-bit PCM headers and every sample.
+It reports video and audio separately and exits with an error for any
+difference or malformed recording. If two runs differ, repeat the reference
+on the same driver to check whether its output is stable.
+
 ## Build inputs
 
 The [quick start](../README.md#quick-start) lists the Linux dependencies and

@@ -4,18 +4,21 @@
 // renderer offscreen, and --screenshot saves the displayed frame at a retrace.
 // --interpolated-shot saves the frame halfway between the last two the game rendered,
 // as redshell_play's frame interpolation shows it. --af, --msaa and --no-copy-filter
-// turn on redshell_play's picture enhancements (off here, so frames match the console).
+// turn on redshell_play's picture enhancements (off by default here).
 // --efb-readback also writes texture copies to guest memory, for games that read them.
+// --frame-hashes records the dimensions and SHA-256 of the display at every retrace.
 //
 //   redshell_boot --extracted build/extracted --generated build/generated
 //                 [--mod-dir DIR] [--nand-dir build/nand] [--keys-bin keys/keys.bin]
 //                 [--riivolution XML [--riivolution-root DIR] [--riivolution-choice OPTION=CHOICE]...]
 //                 [--frames N] [--wii-seconds N] [--trace]
 //                 [--render] [--scale 1-4] [--af 1-16] [--msaa 1|2|4] [--no-copy-filter] [--efb-readback]
-//                 [--60hz] [--widescreen]
+//                 [--60hz] [--widescreen] [--frame-hashes PATH.tsv]
 //                 [--screenshot FRAME:PATH.png]... [--interpolated-shot FRAME:PATH.png]...
 //                 [--press [P1-4:]FIRST-LAST:BUTTON[+BUTTON]]... [--controller gc|wiimote|both]
 //                 [--players 1-4] [--dump-wav PATH.wav]
+
+#include <openssl/evp.h>
 
 #include <cerrno>
 #include <chrono>
@@ -23,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <string>
@@ -57,7 +61,34 @@ struct Arguments {
     std::vector<tools::Screenshot> interpolated_shots;  // at alpha 0.5
     std::vector<ScriptedPress> presses;
     std::filesystem::path wav;  // --dump-wav: the mixed audio as a 32 kHz stereo WAV
+    std::filesystem::path frame_hashes;
 };
+
+// Record the display before any optional interpolated screenshots. Before the
+// first display copy, retain the retrace with an explicit empty display marker.
+bool record_frame(std::ostream& out, gx::VkRenderer& renderer, uint32_t retrace, std::vector<uint8_t>& rgba) {
+    const uint32_t width = renderer.display_width(), height = renderer.display_height();
+    if (!width || !height) {
+        out << retrace << "\t0\t0\t-\n";
+        return true;
+    }
+    std::string error;
+    if (!renderer.read_display(rgba, &error)) {
+        std::fprintf(stderr, "error: display read at retrace %u: %s\n", retrace, error.c_str());
+        return false;
+    }
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned length = 0;
+    if (EVP_Digest(rgba.data(), rgba.size(), digest, &length, EVP_sha256(), nullptr) != 1 || length != 32) {
+        std::fprintf(stderr, "error: SHA-256 failed at retrace %u\n", retrace);
+        return false;
+    }
+    constexpr char hex[] = "0123456789abcdef";
+    out << retrace << '\t' << width << '\t' << height << '\t';
+    for (unsigned i = 0; i < length; ++i) out << hex[digest[i] >> 4] << hex[digest[i] & 15];
+    out << '\n';
+    return true;
+}
 
 [[noreturn]] void usage(const std::string& message) {
     std::fprintf(
@@ -67,7 +98,7 @@ struct Arguments {
         "                     [--frames N] [--wii-seconds N] [--watchdog SECONDS] [--trace]\n"
         "                     [--render] [--scale 1-4]\n"
         "                     [--af 1-16] [--msaa 1|2|4] [--no-copy-filter] [--efb-readback]\n"
-        "                     [--60hz] [--widescreen] [--screenshot FRAME:PATH.png]...\n"
+        "                     [--60hz] [--widescreen] [--frame-hashes PATH.tsv] [--screenshot FRAME:PATH.png]...\n"
         "                     [--interpolated-shot FRAME:PATH.png]... [--press [P1-4:]FIRST-LAST:BUTTON[+BUTTON]]...\n"
         "                     [--controller gc|wiimote|both] [--players 1-4] [--dump-wav PATH.wav]\n",
         message.c_str());
@@ -160,15 +191,35 @@ Arguments parse(int argc, char** argv) {
             args.options.players = *players + 1;
         } else if (flag == "--dump-wav") {
             args.wav = value();
+        } else if (flag == "--frame-hashes") {
+            args.frame_hashes = value();
+            if (args.frame_hashes.empty()) usage("--frame-hashes needs an output path");
         } else {
             usage("unknown option " + flag);
         }
     }
-    if (args.options.extracted.empty() || args.options.generated.empty()) usage("--extracted and --generated are required");
+    if (args.options.extracted.empty() || args.options.generated.empty())
+        usage("--extracted and --generated are required");
     if ((!args.screenshots.empty() || !args.interpolated_shots.empty()) && !args.render) {
         usage("--screenshot and --interpolated-shot need --render");
     }
     if (args.enhancements.copy_readback && !args.render) usage("--efb-readback needs --render");
+    if (!args.frame_hashes.empty()) {
+        if (!args.render) usage("--frame-hashes needs --render");
+        const auto conflicts = [&](const std::filesystem::path& path) {
+            if (path.empty()) return false;
+            std::error_code error;
+            return std::filesystem::equivalent(args.frame_hashes, path, error) ||
+                   std::filesystem::absolute(args.frame_hashes).lexically_normal() ==
+                       std::filesystem::absolute(path).lexically_normal();
+        };
+        if (conflicts(args.wav)) usage("use separate frame hash and WAV paths");
+        for (const auto* shots : {&args.screenshots, &args.interpolated_shots}) {
+            for (const auto& shot : *shots) {
+                if (conflicts(shot.path)) usage("use separate frame hash and screenshot paths");
+            }
+        }
+    }
     if (const std::string why = tools::check_press_players(args.presses, args.options.players); !why.empty()) {
         usage(why);
     }
@@ -206,6 +257,17 @@ int main(int argc, char** argv) {
     }
 
     System& system = session.system();
+    std::ofstream hashes;
+    std::vector<uint8_t> rgba;
+    bool output_ok = true;
+    if (!args.frame_hashes.empty()) {
+        hashes.open(args.frame_hashes, std::ios::binary);
+        if (!hashes) {
+            std::fprintf(stderr, "error: cannot open --frame-hashes output\n");
+            return 2;
+        }
+        hashes << "retrace\twidth\theight\trgba_sha256\n";
+    }
     WavWriter wav;
     if (!args.wav.empty()) {
         std::string error;
@@ -216,6 +278,7 @@ int main(int argc, char** argv) {
         system.audio().sink = [&wav](std::span<const int16_t> stereo) { wav.write(stereo); };
     }
     system.vi().host_retrace = [&](uint32_t retrace) {
+        if (hashes.is_open() && output_ok) output_ok = record_frame(hashes, *renderer, retrace, rgba);
         for (uint32_t player = 0; player < args.options.players; ++player) {
             system.input().host[player] = scripted_state(args.presses, retrace, player);
         }
@@ -236,12 +299,20 @@ int main(int argc, char** argv) {
         }
     };
 
-    const int status = session.run(args.frames, args.watchdog);
+    int status = session.run(args.frames, args.watchdog);
     const double host_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - host_start).count();
     session.print_summary(host_seconds, renderer.get());
+    if (hashes.is_open()) {
+        hashes.close();  // _Exit skips stream destructors.
+        if (!hashes || !output_ok) {
+            std::fprintf(stderr, "error: incomplete --frame-hashes output\n");
+            status = 1;
+        }
+    }
     if (wav.is_open()) {
         const uint64_t frames = wav.frames();
         const bool written = wav.close();
+        if (!written) status = 1;
         std::printf("WAV: %s, %llu frames (%.2f s at %u Hz, stereo)%s\n", args.wav.string().c_str(),
                     static_cast<unsigned long long>(frames), static_cast<double>(frames) / kAxSampleRate, kAxSampleRate,
                     written ? "" : " - write failed");

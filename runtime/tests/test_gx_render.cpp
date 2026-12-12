@@ -181,8 +181,12 @@ TEST(GxRender, DrawsAVertexColoredQuadIntoTheEfb) {
     copy.bp(bp::kCopyExecute, 1u << 14);
     ASSERT_EQ(processor.run(copy.bytes), copy.bytes.size());
     EXPECT_EQ(renderer.stats().display_copies, 1u);
-    std::vector<uint8_t> frame;
+    const auto submits = renderer.stats().submits;
+    std::vector<uint8_t> frame, repeat;
     ASSERT_TRUE(renderer.read_display(frame, &error)) << error;
+    ASSERT_TRUE(renderer.read_display(repeat, &error)) << error;
+    EXPECT_EQ(frame, repeat);
+    EXPECT_EQ(renderer.stats().submits, submits);
     ASSERT_EQ(renderer.display_width(), kEfbWidth);
     ASSERT_EQ(frame.size(), size_t{renderer.display_width()} * renderer.display_height() * 4);
     EXPECT_EQ(frame[(100 * kEfbWidth + 100) * 4 + 0], 0xFF);

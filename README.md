@@ -94,8 +94,8 @@ The simulation stays near 60 Hz. Append [`--fps 144`](docs/guide.md#windowed-pla
 
 | Race start | Standard FPS | Recovered FPS | Optimized FPS | Optimized modules FPS | Module game Hz |
 |---|---:|---:|---:|---:|---:|
-| PAL | 126.2 | 82.6 | 150.4 | 156.5 | 59.91 |
-| Retro Rewind | 165.0 | 164.4 | 164.0 | 165.3 | 59.91 |
+| PAL | 126.2 | 82.6 | 150.4 | 157.3 | 59.91 |
+| Retro Rewind | 165.0 | 164.4 | 164.0 | 165.4 | 59.90 |
 
 These are 13-second averages on Linux with a Radeon RX 9070 XT, a 1280×720
 window, 2× internal resolution, 1× MSAA, 8× AF and SDL's dummy audio device.
@@ -128,10 +128,16 @@ for the mod.
 ### Native gameplay modules
 
 The [standalone C++20 build](port/CMakeLists.txt) runs local gameplay modules
-without a Wii runtime, disc, lift or graphics driver. Fourteen modules have
-been tested locally, including race starts, checkpoint progression, kart
-movement, collision and Retro Rewind rules. A headless replay matched 2,593
-recorded race updates across the two versions.
+without a Wii runtime, disc, lift or graphics driver. Eighteen modules have
+been tested locally, including controller input, menu transitions, HUD updates,
+race starts, checkpoints, kart movement and Retro Rewind rules. A headless
+replay matched 2,593 recorded race updates across the two versions.
+
+A separate local C++ program draws the opening and title directly from the
+supplied artwork, fonts and message files. It matched every display through
+title confirmation on two scripted runs, one per edition. The program ends
+before the next page. See the [frame and audio checks](PROGRESS.md#display-and-audio-comparisons)
+for the tested settings and remaining visual differences in races.
 
 **The full game still uses static recompilation.** The playable builds call the
 new code through adapters and depend on generated C++ for the remaining

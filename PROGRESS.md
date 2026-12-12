@@ -40,7 +40,8 @@ benchmarks used a Radeon RX 9070 XT, Vulkan mailbox mode, a 1280×720 window,
 | Recovered C++ before register and tail call recovery, about 13 s | 165 | 115.4 | 60.54 | 164.9 | 59.91 |
 | Recovered C++ with all passes and local replacements, 13 s | 165 | 82.6 | 59.92 | 164.4 | 59.93 |
 | Optimized recovered builds with CPU affinity, 13 s | 165 | 150.4 | 59.91 | 164.0 | 59.91 |
-| Optimized module builds with CPU affinity, 13 s | 165 | 156.5 | 59.91 | 165.3 | 59.91 |
+| Optimized builds with 14 modules and CPU affinity, 13 s | 165 | 156.5 | 59.91 | 165.3 | 59.91 |
+| Optimized builds with 18 modules and CPU affinity, 13 s | 165 | 157.3 | 59.91 | 165.4 | 59.90 |
 
 Including boot, menus and loading, the original 165 FPS audio runs averaged **98.8 FPS
 on PAL** and **123.5 FPS on Retro Rewind**. Both used SDL's dummy audio device
@@ -61,11 +62,12 @@ timed runs, the process used the cores sharing the Ryzen 9 9950X3D's 96 MiB L3
 cache. The PAL interval covered retraces 3,870 to 4,650 and the mod interval
 covered 3,485 to 4,265.
 
-The optimized [module builds](#native-gameplay-modules) averaged **103.7 FPS
-on PAL** and **125.1 FPS on Retro Rewind** over the full scripted sessions.
-Both used the same CPU affinity and dropped zero frames on the dummy audio
-device. The race samples measured 2,037 and 2,152 presentations respectively
-in 13.019 seconds. Timing over a short interval can slightly exceed the cap.
+The latest optimized [module builds](#native-gameplay-modules) averaged
+**104.4 FPS on PAL** and **124.8 FPS on Retro Rewind** over the full scripted
+sessions. Both used the same CPU affinity and dropped zero frames on the dummy
+audio device. The race samples measured 2,048 presentations in 13.019 seconds
+and 2,153 in 13.021 seconds. Timing over a short interval can slightly exceed
+the cap.
 
 Two additional PAL race samples used the same 165 FPS cap. Reducing the
 recovered player's resolution and AF to 1× yielded 93.0 FPS. An earlier
@@ -74,18 +76,20 @@ audio frames. These measurements combine changes to compilation and CPU placemen
 
 ## Native gameplay modules
 
-Fourteen local C++20 modules build independently with Clang and GCC. They
+Eighteen local C++20 modules build independently with Clang and GCC. They
 cover parts of race setup and timing, player progress, checkpoints, kart
 movement, AI, collisions, inventory, controls, camera setup and Retro Rewind.
+The four newest modules cover opening input and timing, layout updates,
+menu page transitions and parts of the race HUD.
 The [standalone project](port/CMakeLists.txt) needs only the maintained
 headers and tests. The [playable builds](tools/DECOMPILATION.md#standalone-gameplay-modules)
 connect those functions to the remaining Wii code through adapters.
 
 | Offline profile | PAL | Retro Rewind |
 |---|---:|---:|
-| Entries connected to modules | 92 | 127 |
-| Connected entries called on the test route | 52 | 69 |
-| Calls to those entries | 902,884 | 1,521,326 |
+| Entries connected to modules | 126 | 162 |
+| Connected entries called on the test route | 83 | 100 |
+| Calls to those entries | 1,327,735 | 2,000,188 |
 | All entries called on the test route | 8,238 | 8,939 |
 | Total dispatch entries | 26,896 | 29,839 |
 
@@ -103,14 +107,66 @@ Adding their counts together would count some functions twice.
   systems such as course queries and end-of-lap callbacks. Native CPU
   optimization can change which NaN payload the reference returns when both
   operands are NaNs. Native-target player comparisons used finite inputs.
-- The regular and optimized module builds matched the original lifts on the complete
-  stereo WAV and three sampled frames per version with a fixed Wii clock.
-  The comparison covers boot, menus and the start of an offline race.
+- Each edition passed 180,224 menu page comparisons covering 22 routines.
+  These checks compare state and callback arguments. The layout and HUD tests
+  also use stand-ins for external systems.
 
 **Remaining work.** The game still needs generated functions, guest dispatch,
 the Wii memory model and runtime services. The standalone replay has no
 renderer, audio or playable game loop. A complete port must also own those
-systems and the interactions between them.
+systems and the interactions between them. In the module builds, 12,915 PAL
+and 14,429 Retro Rewind entries still use their original lifted bodies.
+Many other entries still access the Wii memory model through generated code
+or adapters. The module counts do not measure percentage completion.
+
+## Display and audio comparisons
+
+The reference for these tests is RedShell's unmodified local lift of each
+edition. The tests measure changes from that reference. They cannot establish
+equivalence to a retail console.
+
+**Standalone opening and title.** A separate C++20 program reads the supplied
+English archives, draws the original artwork, animates the prompt with the
+original font and handles confirmation. It uses no translated code or
+recorded frames. Each edition matched all 453 retraces through confirmation
+and all 1,310 retraces on a second run that let the opening time out.
+Both Clang and GCC passed at 608×456 widescreen with Mesa Zink on a Radeon
+RX 9070 XT. The default OpenGL driver produced small color differences.
+An additional 52 button schedules matched across 40,262 retraces with Clang.
+These tests include late confirmation during a loading delay. The standalone
+program uses measured loading delays and stops before the next page. Other
+title artwork, languages and aspect ratios remain unverified.
+
+The standalone audio decoder reads the title music and confirmation sound
+from the original sound archive. The four measured input sequences matched
+351,552 stereo sample frames in total. These checks use trigger times and
+volume changes measured on those routes. They cover the beginning of the
+music and the first 48 ms of the confirmation sound. Timing for arbitrary
+live input remains unverified.
+
+**Playable builds.** The [headless comparison](docs/guide.md#comparing-two-recordings)
+checks every retrace and every mixed stereo sample frame. The offline scripts
+run from boot through the start of a race at 1× resolution with a fixed clock.
+Three initial retraces in each recording have no display yet.
+
+| Edition | Retraces | Regular module build, differing retraces | Optimized module build, differing retraces | Stereo frames matched in both |
+|---|---:|---:|---:|---:|
+| PAL | 4,650 | 0 | 0 | 2,371,392 |
+| Retro Rewind | 4,265 | 6 | 8 | 2,164,224 |
+
+The three sampled PNGs matched in every run. The full comparison failed for
+both Retro Rewind builds, first at retraces 3,797 and 3,838 respectively.
+Five additional runs of the same reference executable through retrace 3,911
+also varied. Two frames differed across those repeats, affecting 203 and 57
+pixels with a maximum channel difference of two. The cause remains unresolved.
+The comparison applies no tolerance.
+
+In separate instrumented Retro Rewind runs, all three builds produced
+identical hashes for the CPU-side draw data across 4,246 display copies.
+Those checks covered vertices, uniforms, pipeline settings, texture bindings
+and uploads, and copy commands. They did not cover GPU-resident texture
+contents, final command buffers or driver execution. Some final display
+hashes still differed.
 
 ## Code recovery
 

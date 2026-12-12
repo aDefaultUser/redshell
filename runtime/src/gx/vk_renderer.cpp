@@ -2229,7 +2229,9 @@ void VkRenderer::invalidate_textures() {
 
 bool VkRenderer::read_image(VkImage image, VkImageLayout layout, uint32_t width, uint32_t height,
                             std::vector<uint8_t>& rgba, std::string* error) {
-    flush();
+    // execute_copy submits every display copy. An extra flush here would
+    // advance texture eviction every time a screenshot or hash is requested.
+    if (image != display_.image) flush();
     vkQueueWaitIdle(host_.queue());
     Buffer readback;
     if (!create_buffer(VkDeviceSize{width} * height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, readback, error)) {

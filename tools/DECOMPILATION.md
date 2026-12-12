@@ -82,8 +82,11 @@ For an offline comparison use each build's `redshell_boot` with the matching
 absolute paths, copies of the same test save and identical scripted inputs.
 Unset `REDSHELL_KEYS_BIN` and `REDSHELL_NET_TRACE`. Pass the same
 `--wii-seconds 850000000` to both runs so the game starts at the same time.
-Compare saved frames and mixed WAV files as described in the
-[headless guide](../docs/guide.md#testing-and-headless-boot).
+Capture each retrace with `--render --frame-hashes video.tsv` and each mix
+with `--dump-wav test.wav`. Follow the [comparison example](../docs/guide.md#comparing-two-recordings)
+to test both files together. A matching run establishes agreement with the
+reference for that route and configuration. Keep the source of each
+recording and the exact inputs with the results.
 
 ## Standalone gameplay modules
 
