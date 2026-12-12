@@ -5,11 +5,17 @@ root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 game=${1:-}
 case "$game" in
     pal|retro) shift ;;
-    *) echo "Usage: tools/build-optimized pal|retro [redshell_boot options]" >&2; exit 2 ;;
+    *) echo "Usage: tools/build-optimized pal|retro [--port] [redshell_boot options]" >&2; exit 2 ;;
 esac
 base=$root/build/native/$game
+flag=
+if [ "${1:-}" = --port ]; then
+    shift
+    base=$root/build/port/$game
+    flag=" --port"
+fi
 if [ ! -f "$base/src/.redshell-recovery" ]; then
-    echo "Run tools/build-recovered $game first." >&2
+    echo "Run tools/build-recovered $game$flag first." >&2
     exit 1
 fi
 if [ "$game" = retro ]; then

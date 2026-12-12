@@ -27,6 +27,8 @@ class NativeLaunchTests(unittest.TestCase):
                     ("", build / ("cmake" + suffix), build / ("generated" + suffix)),
                     ("--recovered", base / "cmake", base / "src"),
                     ("--optimized", base / "optimized", base / "src"),
+                    ("--port", build / "port" / game / "cmake", build / "port" / game / "src"),
+                    ("--port --optimized", build / "port" / game / "optimized", build / "port" / game / "src"),
                 ):
                     with self.subTest(game=game, flag=flag):
                         folder.mkdir(parents=True)
@@ -36,13 +38,14 @@ test -z "${REDSHELL_KEYS_BIN+x}${REDSHELL_NET_TRACE+x}" || exit 1
 printf '%s\\n' "$0" "$PWD" "$@"
 """)
                         player.chmod(0o755)
-                        args = [launcher, game] + ([flag] if flag else []) + ["--fps", "144"]
+                        args = [launcher, game, *flag.split(), "--fps", "144"]
                         lines = subprocess.check_output(args, cwd=root, env=env, text=True).splitlines()
                         self.assertEqual(Path(lines[0]), player)
                         self.assertEqual(Path(lines[1]), build / "play" / game)
                         self.assertEqual(lines[lines.index("--generated") + 1], str(generated))
                         self.assertEqual(lines[-2:], ["--fps", "144"])
-                        self.assertNotIn(flag, lines)
+                        for option in flag.split():
+                            self.assertNotIn(option, lines)
                         if game == "retro":
                             self.assertEqual(lines[lines.index("--riivolution") + 1], str(xml))
                             self.assertEqual(lines[lines.index("--controller") + 1], "both")

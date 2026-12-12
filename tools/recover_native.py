@@ -73,6 +73,32 @@ def read_overrides(directory):
     return overrides
 
 
+def read_modules(directory, variant):
+    """Collect a build's adapters separately from its older inline replacements."""
+    if variant not in ("pal", "retro"):
+        raise ValueError("--modules requires --variant pal or retro")
+    adapters = {}
+    for module in sorted(directory.iterdir()):
+        if not module.is_dir():
+            continue
+        for group in ("shared", variant):
+            folder = module / group
+            if not folder.is_dir() or not any(folder.iterdir()):
+                continue
+            if not re.fullmatch(r"[a-z][a-z0-9_]*", module.name):
+                raise ValueError(f"invalid module name: {module}")
+            header = module / f"{module.name}.hpp"
+            if not header.is_file():
+                raise ValueError(f"missing module header: {header}")
+            for address, path in read_overrides(folder).items():
+                if address in adapters:
+                    raise ValueError(f"duplicate module adapters: {adapters[address]} and {path}")
+                adapters[address] = path
+    if not adapters:
+        raise ValueError(f"no module adapters for {variant} in {directory}")
+    return adapters
+
+
 def recover(address, body, override, name, spill):
     if body is None:
         if override:
@@ -112,11 +138,15 @@ def recover(address, body, override, name, spill):
     return "lifted", name, "", body, digest
 
 
-def transform(shard, names, overrides, index):
+def transform(shard, names, overrides, index, modules):
     text = shard.read_text()
     parts = []
     start, line = 0, 1
     matches = list(FUNCTION.finditer(text))
+    headers = sorted({modules[m[1]] for m in matches if m[1] in modules})
+    for module in headers:
+        parts.append(f'#include "{module}/{module}.hpp"\n')
+        line += 1
     spills = native_spills.recover([match.groups() for match in matches], overrides)
     for match in matches:
         address, original = match.groups()
@@ -125,6 +155,8 @@ def transform(shard, names, overrides, index):
         symbol = names[address]
         kind, name, helper, body, digest = recover(
             address, original, overrides.pop(address, None), native_names.display_name(symbol), spills.get(address))
+        if address in modules:
+            kind = "module"
         prefix = text[start:match.start()]
         if kind not in ("host", "lifted") or name != symbol:
             # Only emit a single line even if a symbol file contains punctuation.
@@ -143,7 +175,7 @@ def transform(shard, names, overrides, index):
     return "".join(parts)
 
 
-def generate(source, out, overrides=None, symbols=None):
+def generate(source, out, overrides=None, symbols=None, modules=None, variant=None):
     source, out = source.resolve(), out.resolve()
     if source == out or source in out.parents or out in source.parents:
         raise ValueError("use a separate output directory outside the lift")
@@ -153,6 +185,14 @@ def generate(source, out, overrides=None, symbols=None):
         raise ValueError(f"refusing to overwrite unrelated output: {out}")
     names = read_entries(source, symbols)
     replacements = read_overrides(overrides)
+    module_names = {}
+    if modules is not None:
+        modules = modules.resolve()
+        if modules == out or out in modules.parents or modules in out.parents:
+            raise ValueError("keep maintained modules separate from generated output")
+        adapters = read_modules(modules, variant)
+        module_names = {address: path.parent.parent.name for address, path in adapters.items()}
+        replacements.update(adapters)
     index = {}
     out.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out.parent) as tmp:
@@ -166,8 +206,16 @@ def generate(source, out, overrides=None, symbols=None):
             shutil.copyfile(source / filename, stage / filename)
         # A new lift can leave obsolete shards on disk. Follow the build list.
         cmake = (source / "CMakeLists.txt").read_text()
+        if modules is not None:
+            # Keep the maintained headers live so Ninja tracks edits without regenerating the lift.
+            include = modules.as_posix()
+            if any(token in include for token in ("]===]", ";", "$<", "\n", "\r")):
+                raise ValueError(f"unsupported CMake include path: {modules}")
+            (stage / "CMakeLists.txt").write_text(
+                cmake + f"\ntarget_include_directories(redshell_guest PRIVATE [===[{include}]===])\n"
+                "target_compile_options(redshell_guest PRIVATE -ffp-contract=off)\n")
         for filename in re.findall(r"^\s*(shard_\d+\.cpp)\s*$", cmake, re.M):
-            code = transform(source / filename, names, replacements, index)
+            code = transform(source / filename, names, replacements, index, module_names)
             (stage / filename).write_text(code)
         if index.keys() != names.keys():
             raise ValueError(f"missing definitions for {len(names) - len(index)} dispatch entries")
@@ -175,10 +223,11 @@ def generate(source, out, overrides=None, symbols=None):
             raise ValueError(f"unknown overrides: {', '.join(sorted(replacements))}")
         with (stage / "index.tsv").open("w", newline="") as file:
             writer = csv.writer(file, delimiter="\t", lineterminator="\n")
-            writer.writerow(("address", "kind", "name", "symbol", "source", "line", "helper_line",
-                             "original_sha256"))
+            fields = ("address", "kind", "name", "symbol", "source", "line", "helper_line", "original_sha256")
+            writer.writerow((*fields, "module") if modules else fields)
             for address in sorted(index):
-                writer.writerow((address, *index[address]))
+                row = (address, *index[address])
+                writer.writerow((*row, module_names.get(address, "")) if modules else row)
 
         # Validate the whole tree before publishing. Preserve unchanged mtimes for Ninja.
         out.mkdir(exist_ok=True)
@@ -196,9 +245,11 @@ def main():
     parser.add_argument("--out", required=True, type=Path, help="dedicated source output directory")
     parser.add_argument("--overrides", type=Path, help="directory of trusted, checked local C++ bodies")
     parser.add_argument("--symbols", type=Path, help="optional functions.tsv from export-elf")
+    parser.add_argument("--modules", type=Path, help="maintained C++ modules with checked local adapters")
+    parser.add_argument("--variant", choices=("pal", "retro"), help="which module adapters to select")
     args = parser.parse_args()
     try:
-        counts = generate(args.source, args.out, args.overrides, args.symbols)
+        counts = generate(args.source, args.out, args.overrides, args.symbols, args.modules, args.variant)
     except (OSError, ValueError, KeyError) as error:
         parser.error(str(error))
     print(f"{args.out}: {sum(counts.values())} entries")

@@ -5,9 +5,16 @@ build=$(CDPATH='' cd -- "$(dirname -- "$0")/../build" && pwd)
 game=${1:-retro}
 if [ "$#" -gt 0 ]; then shift; fi
 variant=
+base=$build/native/$game
 case "${1:-}" in
     --recovered) variant=cmake; shift ;;
     --optimized) variant=optimized; shift ;;
+    --port)
+        base=$build/port/$game
+        variant=cmake
+        shift
+        if [ "${1:-}" = --optimized ]; then variant=optimized; shift; fi
+        ;;
 esac
 case "$game" in
     pal) suffix= ;;
@@ -21,14 +28,14 @@ case "$game" in
         fi
         set -- --riivolution "$xml" --controller both "$@"
         ;;
-    *) echo "Usage: tools/play-native [retro|pal] [--recovered|--optimized] [redshell_play options]" >&2; exit 2 ;;
+    *) echo "Usage: tools/play-native [retro|pal] [--recovered|--optimized|--port [--optimized]] [redshell_play options]" >&2; exit 2 ;;
 esac
 
 player=$build/cmake$suffix/redshell_play
 generated=$build/generated$suffix
 if [ -n "$variant" ]; then
-    player=$build/native/$game/$variant/redshell_play
-    generated=$build/native/$game/src
+    player=$base/$variant/redshell_play
+    generated=$base/src
 fi
 if [ ! -x "$player" ]; then
     echo "Build $player first. See README.md." >&2

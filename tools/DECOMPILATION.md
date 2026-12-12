@@ -85,6 +85,66 @@ Unset `REDSHELL_KEYS_BIN` and `REDSHELL_NET_TRACE`. Pass the same
 Compare saved frames and mixed WAV files as described in the
 [headless guide](../docs/guide.md#testing-and-headless-boot).
 
+## Standalone gameplay modules
+
+This workflow is for developers maintaining local gameplay source. The
+repository ships the build tools and synthetic tests. The game-specific
+headers, adapters and recordings stay on the machine where they were
+recovered. Back up your private source before cleaning `build/`.
+
+Create one directory per module under `build/port/modules/`. For example,
+a module named `timing` has these files.
+
+| Path under `timing/` | Purpose |
+|---|---|
+| `timing.hpp` | Self-contained C++20 types and inline functions that operate on ordinary values. |
+| `test.cpp` | A standalone test program with `main()`. Use checks that run in Release builds. |
+| `shared/ADDRESS.inc` | Optional adapter for an identical original function in both builds. |
+| `pal/ADDRESS.inc`, `retro/ADDRESS.inc` | Adapters specific to the selected version. |
+
+Build and run the tests without configuring the Wii runtime or generating
+game code. Use `-DREDSHELL_MODULES_DIR=/absolute/path/to/modules` to test a
+separate copy with only the headers and tests. To build your own standalone
+executable, also pass `-DREDSHELL_PORT_MAIN=/absolute/path/to/main.cpp`.
+That program can include headers such as `"timing/timing.hpp"`.
+
+```sh
+cmake -S port -B build/port/standalone -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/port/standalone
+ctest --test-dir build/port/standalone --output-on-failure
+```
+
+### Use modules in a playable build
+
+Each adapter follows the [checked replacement format](#check-a-local-replacement).
+Pick an eight-digit uppercase address from the matching lift's index. Read
+the inputs, call the portable function and restore the observable register,
+flag and memory effects. The generator includes the module header before the
+affected functions. It rejects duplicate adapters, stale hashes, unknown
+addresses and replacements of host handlers. It checks hashes separately
+for each version you build. Compare shared adapters against both originals.
+
+```sh
+./tools/build-recovered pal --port
+./tools/play-native pal --port
+./tools/build-recovered retro --port
+./tools/play-native retro --port
+```
+
+Keep `--port` immediately after the version. Add `--overrides DIR` and
+`--symbols FILE` to the build command if you use those inputs. Module
+adapters take priority over earlier inline replacements at the same address.
+Each player has its own `build/port/<version>/src/index.tsv`. Rows with
+`kind=module` name the module in the final column. Rebuild after changing
+an adapter. CMake tracks included headers directly.
+
+For a profiled build, run `./tools/build-optimized pal --port` after
+building the module player and launch with
+`./tools/play-native pal --port --optimized`. Substitute `retro` for the mod.
+The [training options](../docs/guide.md#profile-guided-optimization) also apply.
+The player still uses guest dispatch for its other systems. See the
+[standalone and integrated checks](../PROGRESS.md#native-gameplay-modules).
+
 ## Inspect specific functions in REA
 
 From the repository root, export a big-endian PowerPC ELF32 image of the game

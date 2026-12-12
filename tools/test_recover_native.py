@@ -3,6 +3,8 @@
 import csv
 import hashlib
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -118,6 +120,108 @@ class RecoverNativeTests(unittest.TestCase):
         text = (self.out / self.shard.name).read_text()
         self.assertIn("ctx.r[3] = native_jump_00001018(ctx.r[3]);\n" + jump, text)
         self.assertEqual(text.count(jump), 1)
+
+    def module(self, name="sample", group="shared", value=7):
+        directory = self.source.parent / "local modules" / name
+        directory.joinpath(group).mkdir(parents=True, exist_ok=True)
+        (directory / f"{name}.hpp").write_text(
+            f"namespace {name} {{ constexpr unsigned scale(unsigned x) {{ return 2*x; }} }}\n")
+        (directory / "test.cpp").write_text(
+            f'#include "{name}.hpp"\nint main() {{ return {name}::scale(3) != 6; }}\n')
+        (directory / "bridge.inl").write_text(f"ctx.r[3] = {name}::scale(value);\n")
+        path = directory / group / "00001000.inc"
+        digest = hashlib.sha256(LEAF.encode()).hexdigest()
+        path.write_text(f"// original-sha256: {digest}\n// DoubleInput\n"
+                        f'constexpr unsigned value = {value};\n#include "{name}/bridge.inl"\n')
+        return directory
+
+    def test_module_selection_and_fallback(self):
+        module = self.module(group="pal")
+        self.module(group="retro", value=9)
+        digest = hashlib.sha256(LEAF.encode()).hexdigest()
+        (self.overrides / "00001000.inc").write_text(
+            f"// original-sha256: {digest}\n// Legacy\nctx.r[3] = 1;\n")
+        for game, value in (("pal", 7), ("retro", 9)):
+            counts = generate(self.source, self.out, self.overrides, modules=module.parent, variant=game)
+            self.assertEqual(counts["module"], 1)
+            entry = self.index()["00001000"]
+            self.assertEqual((entry["kind"], entry["module"]), ("module", "sample"))
+            lines = (self.out / self.shard.name).read_text().splitlines()
+            self.assertEqual(lines.count('#include "sample/sample.hpp"'), 1)
+            self.assertIn(f"constexpr unsigned value = {value};", lines[int(entry["line"])])
+            for address, row in self.index().items():
+                self.assertTrue(lines[int(row["line"]) - 1].startswith(f"void fn_{address}("))
+        generate(self.source, self.out, self.overrides)
+        self.assertEqual(self.index()["00001000"]["name"], "Legacy")
+        self.assertNotIn("sample.hpp", (self.out / self.shard.name).read_text())
+        self.assertEqual((self.out / "CMakeLists.txt").read_text(), (self.source / "CMakeLists.txt").read_text())
+
+    def test_module_errors_leave_previous_tree_intact(self):
+        module = self.module()
+
+        def run(variant="pal"):
+            generate(self.source, self.out, modules=module.parent, variant=variant)
+
+        run()
+        before = (self.out / self.shard.name).read_bytes()
+        with self.assertRaisesRegex(ValueError, "variant"):
+            run(None)
+        self.module(group="pal")
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            run()
+        run("retro")
+        self.module(name="conflict")
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            run("retro")
+        shutil.rmtree(module.parent / "conflict")
+        (module / "shared/00001000.inc").write_text("// original-sha256: wrong\n")
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            run("retro")
+        (module / "sample.hpp").unlink()
+        with self.assertRaisesRegex(ValueError, "missing module header"):
+            run("retro")
+        self.assertEqual((self.out / self.shard.name).read_bytes(), before)
+
+    def test_modules_require_a_matching_non_host_entry(self):
+        module = self.module(group="retro")
+        with self.assertRaisesRegex(ValueError, "no module adapters"):
+            generate(self.source, self.out, modules=module.parent, variant="pal")
+        adapter = module / "retro/00001000.inc"
+        for address, error in (("00001014", "host"), ("00001020", "unknown")):
+            adapter = adapter.rename(adapter.with_name(address + ".inc"))
+            with self.assertRaisesRegex(ValueError, error):
+                generate(self.source, self.out, modules=module.parent, variant="retro")
+            self.assertFalse(self.out.exists())
+
+    @unittest.skipUnless(shutil.which("cmake") and shutil.which("c++"), "needs CMake and C++")
+    def test_build_standalone_and_with_adapter(self):
+        module = self.module()
+        root = self.source.parent
+
+        def build(project, name, *options):
+            folder = root / name
+            for args in (["cmake", "-S", project, "-B", folder, *options],
+                         ["cmake", "--build", folder],
+                         ["ctest", "--test-dir", folder, "--no-tests=error", "--output-on-failure"]):
+                result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout)
+
+        project = Path(__file__).resolve().parents[1] / "port"
+        main = root / "standalone.cpp"
+        main.write_text('#include "sample/sample.hpp"\nint main() { return sample::scale(7) != 14; }\n')
+        build(project, "isolated", f"-DREDSHELL_MODULES_DIR={module.parent}", f"-DREDSHELL_PORT_MAIN={main}")
+        subprocess.run([root / "isolated/redshell_port"], check=True)
+        self.shard.write_text("#include <cstdint>\nstruct PpcContext { uint32_t r[4]; };\n"
+                              "struct Memory {};\n" + SHARD.split("void fn_00001008")[0] +
+                              "int main() { PpcContext c{}; Memory m; fn_00001000(c, m); return c.r[3] != 14; }\n")
+        (self.source / "lift_report.txt").write_text("# entries\n00001000 00001008 2 read\n")
+        (self.source / "dispatch_table.cpp").write_text("{0x00001000u, &fn_00001000}\n")
+        (self.source / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.25)\nproject(check LANGUAGES CXX)\n"
+            "enable_testing()\nadd_executable(redshell_guest\n    shard_0000.cpp\n)\n"
+            "add_test(NAME bridge COMMAND redshell_guest)\n")
+        generate(self.source, self.out, modules=module.parent, variant="pal")
+        build(self.out, "integrated")
 
     def test_reject_invalid_override(self):
         for name, error in [("00001014.inc", "host"), ("00001020.inc", "unknown"),

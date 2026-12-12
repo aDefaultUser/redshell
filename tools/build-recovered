@@ -6,10 +6,15 @@ game=${1:-}
 case "$game" in
     pal) suffix= ;;
     retro) suffix=-rr ;;
-    *) echo "Usage: tools/build-recovered pal|retro [--overrides DIR] [--symbols FILE]" >&2; exit 2 ;;
+    *) echo "Usage: tools/build-recovered pal|retro [--port] [--overrides DIR] [--symbols FILE]" >&2; exit 2 ;;
 esac
 shift
 base=$root/build/native/$game
+if [ "${1:-}" = --port ]; then
+    shift
+    base=$root/build/port/$game
+    set -- "$@" --modules "$root/build/port/modules" --variant "$game"
+fi
 python3 -B "$root/tools/recover_native.py" "$root/build/generated$suffix" "$@" --out "$base/src"
 cmake -S "$root" -B "$base/cmake" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_CXX_COMPILER=clang++ -DREDSHELL_GENERATED_DIR="$base/src" -DREDSHELL_BUILD_TESTS=OFF

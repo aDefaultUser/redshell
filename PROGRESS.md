@@ -40,6 +40,7 @@ benchmarks used a Radeon RX 9070 XT, Vulkan mailbox mode, a 1280×720 window,
 | Recovered C++ before register and tail call recovery, about 13 s | 165 | 115.4 | 60.54 | 164.9 | 59.91 |
 | Recovered C++ with all passes and local replacements, 13 s | 165 | 82.6 | 59.92 | 164.4 | 59.93 |
 | Optimized recovered builds with CPU affinity, 13 s | 165 | 150.4 | 59.91 | 164.0 | 59.91 |
+| Optimized module builds with CPU affinity, 13 s | 165 | 156.5 | 59.91 | 165.3 | 59.91 |
 
 Including boot, menus and loading, the original 165 FPS audio runs averaged **98.8 FPS
 on PAL** and **123.5 FPS on Retro Rewind**. Both used SDL's dummy audio device
@@ -60,10 +61,56 @@ timed runs, the process used the cores sharing the Ryzen 9 9950X3D's 96 MiB L3
 cache. The PAL interval covered retraces 3,870 to 4,650 and the mod interval
 covered 3,485 to 4,265.
 
+The optimized [module builds](#native-gameplay-modules) averaged **103.7 FPS
+on PAL** and **125.1 FPS on Retro Rewind** over the full scripted sessions.
+Both used the same CPU affinity and dropped zero frames on the dummy audio
+device. The race samples measured 2,037 and 2,152 presentations respectively
+in 13.019 seconds. Timing over a short interval can slightly exceed the cap.
+
 Two additional PAL race samples used the same 165 FPS cap. Reducing the
 recovered player's resolution and AF to 1× yielded 93.0 FPS. An earlier
 profile-guided build at 2× with 8× AF averaged 101.1 FPS. Neither dropped
 audio frames. These measurements combine changes to compilation and CPU placement.
+
+## Native gameplay modules
+
+Fourteen local C++20 modules build independently with Clang and GCC. They
+cover parts of race setup and timing, player progress, checkpoints, kart
+movement, AI, collisions, inventory, controls, camera setup and Retro Rewind.
+The [standalone project](port/CMakeLists.txt) needs only the maintained
+headers and tests. The [playable builds](tools/DECOMPILATION.md#standalone-gameplay-modules)
+connect those functions to the remaining Wii code through adapters.
+
+| Offline profile | PAL | Retro Rewind |
+|---|---:|---:|
+| Entries connected to modules | 92 | 127 |
+| Connected entries called on the test route | 52 | 69 |
+| Calls to those entries | 902,884 | 1,521,326 |
+| All entries called on the test route | 8,238 | 8,939 |
+| Total dispatch entries | 26,896 | 29,839 |
+
+These counts measure entry points. Some call the same underlying function.
+The offline profile did not exercise the seven controller adapters. The
+module builds also use local replacements from the recovery work below.
+Adding their counts together would count some functions twice.
+
+- A separate executable replayed 1,284 PAL and 1,309 Retro Rewind session
+  updates, including a demo restart, countdown and start in each. It checked
+  31,116 hop updates and 31,116 boost updates for twelve karts. Other systems
+  still supply readiness, player input and changes between physics updates.
+- The player update matched 1,048,576 synthetic frames per version. The
+  checkpoint tests passed 65,536 cases per version. Tests stubbed other
+  systems such as course queries and end-of-lap callbacks. Native CPU
+  optimization can change which NaN payload the reference returns when both
+  operands are NaNs. Native-target player comparisons used finite inputs.
+- The regular and optimized module builds matched the original lifts on the complete
+  stereo WAV and three sampled frames per version with a fixed Wii clock.
+  The comparison covers boot, menus and the start of an offline race.
+
+**Remaining work.** The game still needs generated functions, guest dispatch,
+the Wii memory model and runtime services. The standalone replay has no
+renderer, audio or playable game loop. A complete port must also own those
+systems and the interactions between them.
 
 ## Code recovery
 
@@ -158,7 +205,7 @@ review. Some diagnostics cover virtual calls or indirect tail calls.
 - **EFB readback** wrote 21 of 21 texture copies to guest RAM at 2× with 2× MSAA.
   [Renderer tests](runtime/tests/test_gx_render.cpp) check that interpolated
   frames leave guest memory untouched.
-- **Linux** passed 27 Python tests, 98 Rust tests and Clippy. All 302 [runtime tests](runtime/tests)
+- **Linux** passed 31 Python tests, 98 Rust tests and Clippy. All 302 [runtime tests](runtime/tests)
   passed with Vulkan validation in each of the base, Retro Rewind and WFC builds.
 - **Windows x64 under Wine** passed 297 tests. Three symlink tests and the
   Windows Vulkan validation test were skipped.
