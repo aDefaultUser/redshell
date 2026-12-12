@@ -38,7 +38,7 @@ private:
     // The saved stack pointer while suspended, or the native fiber handle on Windows.
     void* context_ = nullptr;
     std::function<void()> body_;
-    void* stack_ = nullptr;
+    [[maybe_unused]] void* stack_ = nullptr;  // the mapped stack and guard page (POSIX)
     size_t stack_bytes_ = 0;
     Fiber* resumer_ = nullptr;
     // Windows: this root fiber converted its thread, and converts it back when destroyed.

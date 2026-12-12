@@ -2,11 +2,15 @@
 // the WAV writer that --dump-wav uses.
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <span>
 #include <vector>
 
 #include "hle/ax_mixer.h"
@@ -316,6 +320,120 @@ TEST_F(AxMixer, RemoteSendsUseSeparateChannelsAndFilters) {
     EXPECT_EQ(remote[1].front(), 0);
     EXPECT_EQ(remote[2].back(), 0);
     EXPECT_EQ(remote[3].back(), 250);
+}
+
+TEST_F(AxMixer, ProLogicTwoSendsFourChannelAuxBuffersAndSkipsAuxC) {
+    constexpr uint32_t kAuxBSend = 0x80112000, kAuxCSend = 0x80114000, kChannel = 4 * kAxFrameSamples;
+    for (int i = 0; i < 100; ++i) pcm16(i, 1000);
+    const uint32_t pb = voice(0, axpb::kFormatPcm16, kData / 2, kData / 2 + 99);
+    mem.write16(pb + axpb::kMix + 9 * 4, 0x8000);   // aux A surround: aux A rear left
+    mem.write16(pb + axpb::kMix + 7 * 4, 0x4000);   // aux C right: aux A rear right
+    mem.write16(pb + axpb::kMix + 11 * 4, 0x2000);  // aux C surround: aux B rear right
+    mem.write16(pb + axpb::kMix + 6 * 4, 0x8000);   // aux C left: main rear right
+    frame.dpl2 = true;
+    frame.aux[0].send = kAuxSend;
+    frame.aux[1].send = kAuxBSend;
+    frame.aux[2].send = kAuxCSend;  // stale: Pro Logic II lists have no aux C command
+    mix();
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(kAuxSend + 2 * kChannel)), 1000);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(kAuxSend + 3 * kChannel)), 500);
+    EXPECT_EQ(static_cast<int32_t>(mem.read32(kAuxBSend + 3 * kChannel)), 250);
+    for (uint32_t channel = 0; channel < 4; ++channel) EXPECT_EQ(mem.read32(kAuxCSend + channel * kChannel), 0u);
+    EXPECT_EQ(out[0], 1000);        // L only
+    EXPECT_EQ(out[1], 1000 + 707);  // R plus the rear right at equal power
+}
+
+TEST(RemoteSpeakerStream, DecodesHighNibbleFirstAcrossPackets) {
+    // Each nibble adds or subtracts (4: step, 2: step/2, 1: step/4) + step/8 from the
+    // predictor, then scales the step by its magnitude (x0.9 for 0-3, up to x2.4 for 7).
+    const uint8_t stream[] = {0x7F, 0x08, 0x4A, 0x5B};
+    const int16_t expected[] = {236, -334, -243, -324, 336, -102, 764, -118};
+    RemoteSpeaker speaker;
+    speaker.receive(std::span(stream).first(1));  // packets split mid-stream keep their state
+    speaker.receive(std::span(stream).subspan(1, 2));
+    speaker.receive(std::span(stream).subspan(3));
+    ASSERT_EQ(speaker.queue.size(), std::size(expected));
+    EXPECT_TRUE(std::equal(std::begin(expected), std::end(expected), speaker.queue.begin()));
+    EXPECT_EQ(speaker.decoder.predictor, -118);
+    EXPECT_EQ(speaker.decoder.step, 905);
+
+    speaker.reset();  // a new stream decodes from the initial state again
+    EXPECT_TRUE(speaker.queue.empty());
+    EXPECT_EQ(speaker.decoder.predictor, 0);
+    EXPECT_EQ(speaker.decoder.step, 127);
+    speaker.receive(std::span(stream).first(1));
+    EXPECT_EQ(speaker.queue, (std::deque<int16_t>{236, -334}));
+    EXPECT_EQ(speaker.decoder.step, 729);
+}
+
+TEST(RemoteSpeakerStream, ClampsTheStepAndThePredictor) {
+    RemoteAdpcm small;
+    EXPECT_EQ(small.decode(0x0), 15);  // 127 * 0.9 would fall below the minimum step
+    EXPECT_EQ(small.step, 127);
+    EXPECT_EQ(small.decode(0x0), 30);
+    EXPECT_EQ(small.decode(0x8), 15);
+    EXPECT_EQ(small.step, 127);
+
+    RemoteAdpcm large;
+    const int16_t rising[] = {236, 806, 2172, 5449, 13309, 32159, 32767, 32767};
+    for (const int16_t sample : rising) EXPECT_EQ(large.decode(0x7), sample);
+    EXPECT_EQ(large.step, 24576);  // 24113 * 2.4 stops at the maximum
+    EXPECT_EQ(large.decode(0xF), -13313);
+    EXPECT_EQ(large.decode(0xF), -32768);
+    EXPECT_EQ(large.step, 24576);
+}
+
+TEST(RemoteSpeakerStream, PlaysOnePacketBehindAtThirtyTwoKilohertz) {
+    std::array<RemoteSpeaker, kAxRemoteChannels> speakers;
+    RemoteSpeaker& speaker = speakers[2];
+    speaker.on = speaker.playing = true;
+    speakers[1].queue.assign(40, 5000);  // not playing: never heard, never drained
+    int16_t stereo[2 * kAxFrameSamples] = {};
+    speaker.queue.assign(39, 1000);
+    mix_remote_speakers(speakers, 127, stereo);
+    EXPECT_EQ(speaker.queue.size(), 39u);  // one packet primes the speaker
+    EXPECT_EQ(stereo[0], 0);
+
+    speaker.queue.push_back(1000);
+    std::fill(std::begin(stereo), std::end(stereo), int16_t{100});
+    mix_remote_speakers(speakers, 127, stereo);
+    EXPECT_EQ(speaker.queue.size(), 40u - kAxRemoteFrameSamples);
+    EXPECT_EQ(stereo[0], 100);        // ramps up from the silence before the stream
+    EXPECT_EQ(stereo[2], 100 + 187);  // 18/96 of the way to the first sample
+    EXPECT_EQ(stereo[2 * 6], 1100);   // then holds it, centred
+    EXPECT_EQ(stereo[2 * 6 + 1], 1100);
+    EXPECT_EQ(speaker.last, 1000);
+    EXPECT_EQ(speakers[1].queue.size(), 40u);
+
+    speaker.muted = true;  // muted: the stream still drains
+    std::fill(std::begin(stereo), std::end(stereo), int16_t{0});
+    mix_remote_speakers(speakers, 127, stereo);
+    EXPECT_EQ(speaker.queue.size(), 4u);
+    EXPECT_EQ(stereo[2 * 50], 0);
+
+    speaker.muted = false;  // runs dry: plays what is left, then waits for a packet
+    mix_remote_speakers(speakers, 64, stereo);
+    EXPECT_TRUE(speaker.queue.empty());
+    EXPECT_FALSE(speaker.primed);
+    EXPECT_EQ(stereo[2 * 6], 1000 * 64 / 127);
+    EXPECT_EQ(stereo[2 * 95], 0);
+}
+
+TEST(AxCommandList, RoutesTheRemoteBuffersAndMasterVolumeOfAFullList) {
+    // A constructed list: two earlier commands with address arguments, the remote output's
+    // four buffers, the stereo output with its master volume, END.
+    Memory mem;
+    constexpr uint32_t kList = 0x80200000, kRemote = 0x80240000;
+    const uint16_t list[] = {0x0000, 0x8021, 0x0000, 0x0004, 0x8022, 0x0000, 0x000D, 0x8024, 0x0000, 0x8024, 0x0100,
+                             0x8024, 0x0200, 0x8024, 0x0300, 0x000B, 0x5A00, 0x8025, 0x0400, 0x8025, 0x0000, 0x000E};
+    for (uint32_t i = 0; i < std::size(list); ++i) mem.write16(kList + 2 * i, list[i]);
+    const AxOutput output = ax_output(mem, kList);
+    EXPECT_EQ(output.buffer, 0x80250000u);
+    EXPECT_EQ(output.master_volume, 0x5A00);
+    EXPECT_FALSE(output.dpl2);
+    for (uint32_t channel = 0; channel < kAxRemoteChannels; ++channel) {
+        EXPECT_EQ(output.remote[channel], kRemote + 0x100 * channel) << channel;
+    }
 }
 
 TEST(AxCommandList, RemoteOutputBeforeStereoChecksEachBuffer) {
