@@ -133,15 +133,15 @@ been tested locally, including controller input, menu transitions, HUD updates,
 race starts, checkpoints, kart movement and Retro Rewind rules. A headless
 replay matched 2,593 recorded race updates across the two versions.
 
-A separate local C++20 program draws the menus directly from the supplied
-disc and mod files. It runs no translated code and reads no reference
-recordings. Clang and GCC builds each matched all 1,580 fixed-clock display
-retraces per edition, from the opening through engine class selection.
-Driver, vehicle and later screens are still in progress, so it cannot run
-a race yet. Course loading and track rendering have only been checked in
-isolation. See the [frame and audio checks](PROGRESS.md#display-and-audio-comparisons)
-for the tested routes and remaining visual differences in races.
-The frame rates above measure only the launcher builds.
+A separate local C++20 player runs from the menus through a first Grand
+Prix race using only the supplied disc and mod files. It runs no translated
+code and reads no reference recordings. The race has eleven moving CPU
+opponents, contacts, course objects, racers and the HUD. This player is
+independent of the module replay above. See the
+[player results](PROGRESS.md#standalone-native-player) for tested courses,
+build comparisons and offscreen frame rates, and the
+[frame and audio checks](PROGRESS.md#display-and-audio-comparisons) for
+remaining differences. The frame rates above measure only the launcher builds.
 
 **The full game still uses static recompilation.** The playable builds call the
 new code through adapters and depend on generated C++ for the remaining

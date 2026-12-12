@@ -16,6 +16,7 @@ online race remain unverified. See the [README](README.md) for setup and control
 | USA, Japan and Korea | Synthetic tests only | Tests cover region detection, disc mismatches, PAL symbol translation, console settings and payload selection. Retail discs and Pulsar heap placement remain unverified outside PAL. |
 | Windows x64 | Wine only | The MinGW-w64 build reached an offline PAL mod race with interpolation and 65 seconds of WAV audio. Native Windows remains untested. |
 | macOS | Assembly only | The x86-64 and arm64 fibers cross-assembled. The full build and MoltenVK renderer still need testing on a Mac. |
+| Standalone native player | Local tests only | A private C++20 player ran PAL and Retro Rewind from boot through a first Grand Prix race on Linux. See the [player results](#standalone-native-player). |
 
 The PAL, offline mod and sign-in runs used 60 Hz widescreen, 3× internal
 resolution, 2× MSAA, 16× anisotropic filtering and uncapped interpolation.
@@ -29,8 +30,8 @@ determine how many frames reach the screen.
 
 The [native launcher](tools/play-native) defaults to a 165 FPS cap. These
 measurements cover only the launcher builds, which run translated PowerPC
-code on the Wii runtime. The standalone menu program has no frame rate
-results. The Linux benchmarks used a Radeon RX 9070 XT, Vulkan mailbox mode, a 1280×720 window,
+code on the Wii runtime. The [standalone player](#standalone-native-player)
+has its own offscreen results. The Linux benchmarks used a Radeon RX 9070 XT, Vulkan mailbox mode, a 1280×720 window,
 2× internal resolution, 1× MSAA and 8× anisotropic filtering.
 
 | Sample | Cap | PAL presented FPS | PAL game Hz | Retro Rewind presented FPS | Retro Rewind game Hz |
@@ -114,12 +115,49 @@ Adding their counts together would count some functions twice.
   also use stand-ins for external systems.
 
 **Remaining work.** The game still needs generated functions, guest dispatch,
-the Wii memory model and runtime services. The standalone replay has no
+the Wii memory model and runtime services. The module replay has no
 renderer, audio or playable game loop. A complete port must also own those
 systems and the interactions between them. In the module builds, 12,915 PAL
 and 14,429 Retro Rewind entries still use their original lifted bodies.
 Many other entries still access the Wii memory model through generated code
 or adapters. The module counts do not measure percentage completion.
+
+## Standalone native player
+
+A separate local C++20 player runs from boot through a first Grand Prix race
+in both editions. It reads only the supplied disc and mod files, runs no
+translated code and reads no reference recordings. The race has eleven
+moving CPU opponents, kart contacts, the course and its objects, racers and
+the HUD. This player does not use the module replay above. The public
+launcher still depends on static recompilation.
+
+These results come from a frozen build of December 12, 2026 on Linux. It
+rendered offscreen through Mesa Zink on RADV with a Radeon RX 9070 XT and
+used SDL's dummy audio device. They do not establish a full decompilation
+or parity with the original game.
+
+- **Courses.** All 32 PAL and 362 Retro Rewind course selections reached
+  racing with sampled draws. The Retro Rewind selections include 316 base
+  tracks and 46 variants. These checks did not complete 394 races. The
+  loader flagged some racer light types and light sets as unverified.
+- **Driven races.** An external test driver sent pad inputs through the
+  simulation on each of the eight first-cup courses with CPU traffic. Analog
+  and digital controls each finished six courses. On the other two PAL
+  courses the kart missed a jump and fell below the track. Each course ran
+  on its own, so this was not a continuous cup. Every drive repeated
+  identically from its recorded inputs.
+- **Build comparison.** The first course's digital inputs were replayed
+  through the player from boot to the finish. This produced 11,216 PAL and
+  12,186 Retro Rewind display hashes plus stereo WAV files. Clang Release,
+  GCC Release and a Clang build with AddressSanitizer and
+  UndefinedBehaviorSanitizer produced identical outputs. Leak checking was
+  off. The GCC build ran in isolation without game executables, network
+  access, saves, traces or sources. This compares the builds with each other.
+- **Frame pacing.** Five-second samples of 300 game ticks during racing
+  measured 165.03 offscreen presentations per second at the 165 FPS cap in
+  both editions. At the 240 FPS cap PAL measured 240.14 and Retro Rewind
+  240.15. The simulation ran at 59.94 Hz with interpolation and missed no
+  presentation slots. These samples do not measure a physical monitor.
 
 ## Display and audio comparisons
 
@@ -138,7 +176,6 @@ saved message and notice. Retro Rewind starts from a saved profile. Both
 continue through the top menu, Single Player, Grand Prix and the class
 movies. Fresh profiles exist only for the session. Offline input and the
 Options and license settings pages were also verified in both editions.
-Driver and vehicle selection, later screens and races are still in progress.
 Other languages and aspect ratios remain unverified.
 
 The standalone audio code decodes music, streams and menu cues from the
@@ -153,7 +190,14 @@ delays, live device timing and later menus remain unverified.
 Grand Prix selections across both editions. A track and sky renderer matched five
 frames per edition exactly under Zink over RADV. These frames contain only
 the track and sky, without karts, racers, objects, effects or the HUD. They
-are not race screenshots, and the menu program does not use these parts yet.
+are not race screenshots.
+
+**Standalone player routes.** An earlier build of the
+[standalone player](#standalone-native-player) ran 28 scripted routes
+against the reference. Sixteen matched exactly in both video and audio.
+The others differ later in their runs, including vehicle previews, the
+course flyover and live racing. Both Time Trials routes stopped in the
+menus, before entering a race.
 
 **Playable builds.** The [headless comparison](docs/guide.md#comparing-two-recordings)
 checks every retrace and every mixed stereo sample frame. The offline scripts
