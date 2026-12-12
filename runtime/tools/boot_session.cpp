@@ -110,7 +110,7 @@ Session::Session() : mem_(std::make_unique<Memory>()) { mem_->map_hardware_scrat
 
 Session::~Session() = default;
 
-bool Session::load(const System::Options& requested) {
+bool Session::load(const System::Options& requested, std::optional<uint32_t> wii_seconds) {
     const GuestLayout& layout = guest::guest_layout();
     guest::register_functions();
 
@@ -173,8 +173,8 @@ bool Session::load(const System::Options& requested) {
     }
     hle::set_trace(options.trace);
 
-    kernel_ = std::make_unique<Kernel>(*mem_, Kernel::Config{env.interrupt_stack_top, env.interrupt_context,
-                                                             wall_clock_ticks()});
+    const Ticks start = wii_seconds ? static_cast<Ticks>(*wii_seconds) * kTicksPerSecond : wall_clock_ticks();
+    kernel_ = std::make_unique<Kernel>(*mem_, Kernel::Config{env.interrupt_stack_top, env.interrupt_context, start});
     try {
         system_ = std::make_unique<System>(*mem_, layout, std::move(image), env, options);
     } catch (const std::exception& error) {

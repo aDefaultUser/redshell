@@ -1,10 +1,89 @@
-# Reading a local PAL build
+# Recovering and running local C++
 
 Run `redshell lift` as described in the [build guide](../README.md#quick-start)
 for the base game or [Retro Rewind](../README.md#retro-rewind-and-other-pulsar-mods).
 Use the same extracted files, symbol files and mod version throughout. Generated
 ELFs, source trees and evidence contain game data. Keep them under `build/` and
 out of Git.
+
+## Build and play recovered C++
+
+After lifting the game, use Python 3.10+ and the standard Linux build tools.
+The automatic passes run directly on the generated C++ without Ghidra. Use
+the pair of commands for the version you lifted.
+
+```sh
+./tools/build-recovered pal
+./tools/play-native pal --recovered
+
+./tools/build-recovered retro
+./tools/play-native retro --recovered
+```
+
+The [build script](build-recovered) reads `build/generated` or
+`build/generated-rr`, builds a separate player under
+`build/native/<version>/cmake` and checks every dispatch entry. It uses six
+build jobs by default. Set `CMAKE_BUILD_PARALLEL_LEVEL` to change that.
+Omit `--recovered` at launch to select the original player. Both players
+share the save directory for that version unless you supply `--nand-dir`.
+
+Open `build/native/<version>/src/index.tsv`. The `source` and `line` columns
+locate each dispatch entry in C++. The `helper_line` column points to a
+standalone calculation where available. The `kind` column describes the
+code that runs.
+
+| Kind | Implementation |
+|---|---|
+| `manual` | A trusted local C++ replacement checked against the original body hash. |
+| `helper` | A function with ordinary integer parameters and a memory argument if needed. A wrapper passes inputs and restores results and scratch registers. |
+| `expression` | Integer expressions that still access CPU flags through the register context. |
+| `tail` | Recovered argument calculations followed by the original tail call. |
+| `registers` | A complete compiler save or restore sequence reduced to a register transfer or loop. |
+| `structured` | Conditionals and loops recovered from local jumps. Statements still reference guest state. |
+| `lifted` | The original generated C++ body. |
+| `host` | A runtime handler. The original function remains available under its `orig_` symbol. |
+
+The index retains the original symbol alongside its readable name. To include
+the inferred mod hook names, pass `--symbols build/rea/retro/functions.tsv`
+after [exporting the matching image](#inspect-specific-functions-in-rea).
+The build checks that the symbol addresses match the dispatch table.
+
+### Check a local replacement
+
+Keep hand-written bodies outside `src/`. Regeneration replaces files in that
+directory. For each replacement, create a file named with the eight uppercase
+hex digits from the index followed by `.inc`. Begin it with two lines like
+these, replacing the placeholder with the row's `original_sha256`.
+
+```cpp
+// original-sha256: <64 lowercase hex digits>
+// DescriptiveFunctionName
+```
+
+Follow those lines with the statements inside the function. The available
+parameters are `PpcContext& ctx` and `Memory& mem`. Check memory access order,
+condition flags, scratch registers and tail calls against the original lift.
+The hash binds the replacement to the original body. It cannot verify the
+replacement's behavior. Only compile trusted files.
+
+```sh
+./tools/build-recovered pal --overrides build/native/overrides/pal
+./tools/build-recovered retro --overrides build/native/overrides/retro
+```
+
+Pass `--overrides` on each rebuild that should include those replacements.
+Omitting it restores automatic recovery. The generator rejects missing entry
+points, stale hashes, unknown replacements and attempts to replace host
+handlers. The public repository contains only the recovery tools and
+synthetic tests. See the [local test results](../PROGRESS.md#code-recovery).
+
+For an offline comparison use each build's `redshell_boot` with the matching
+`--generated` directory. Run from separate empty working directories with
+absolute paths, copies of the same test save and identical scripted inputs.
+Unset `REDSHELL_KEYS_BIN` and `REDSHELL_NET_TRACE`. Pass the same
+`--wii-seconds 850000000` to both runs so the game starts at the same time.
+Compare saved frames and mixed WAV files as described in the
+[headless guide](../docs/guide.md#testing-and-headless-boot).
 
 ## Inspect specific functions in REA
 

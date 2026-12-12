@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -38,7 +39,7 @@ public:
     ~Session();
 
     // Loads the image and boot environment and binds the HLE; prints errors.
-    bool load(const hle::System::Options& options);
+    bool load(const hle::System::Options& options, std::optional<uint32_t> wii_seconds = std::nullopt);
     // Routes the write-gather pipe to a GX command processor driving `backend`.
     void attach_gpu(gx::Backend* backend);
 

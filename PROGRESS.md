@@ -1,114 +1,150 @@
-# RedShell progress
+# RedShell progress and support
 
-This file tracks what RedShell can do today, what has been tested and what is left.
-Checked items are built and covered by the test suites or by runs of the real game.
-See the [README](README.md) for how to build and run it.
+**PAL Mario Kart Wii (`RMCP01`) and Retro Rewind v6.13.5 run offline on Linux.**
+Retro WFC sign-in succeeded in an earlier run. Public matchmaking and a completed
+online race remain unverified. See the [README](README.md) for setup and controls.
 
-| Stage | Focus | Status | Items |
-|---|---|---|---|
-| 1 | Lifter | Done | `██████████` 6/6 |
-| 2 | Headless boot | Done | `██████████` 6/6 |
-| 3 | Vulkan GX renderer and input | Done | `██████████` 6/6 |
-| 4 | Audio, movies and races | Done | `██████████` 6/6 |
-| 5 | High-res rendering and frame interpolation | Done | `██████████` 6/6 |
-| 6 | Retro Rewind and Retro WFC | Done | `██████████` 8/8 |
-| 7 | Multiplayer, accuracy and portability | In progress | `██████░░░░` 5/9 |
+## Support matrix
 
-## Stage 1: Lifter
-
-- [x] Wii disc parsing and partition decryption with the common key, with wrong keys detected
-- [x] FST extraction and Yaz0 decompression
-- [x] `main.dol` loading, and `StaticR.rel` linked at its real address with its relocations applied
-- [x] Full Broadway decoder, including paired-single and quantized load/store instructions
-- [x] Function and switch table discovery, with decomp symbols applied when given
-- [x] C++20 code generator: one function per guest function, the original disassembly as comments, and guaranteed tail calls for calls that leave a function
-
-## Stage 2: Headless boot
-
-- [x] Guest memory model with MEM1 and MEM2 mappings, and a dispatch table for lifted code
-- [x] Cooperative OS kernel: guest threads on host fibers, Wii priority rules, alarms, mutexes and message queues, and virtual time that skips ahead when every thread waits
-- [x] HLE boundary: imported functions become trampolines while the lifted original stays callable
-- [x] DVD reads from the extracted disc, and a sandboxed NAND folder with `rksys.dat` saves
-- [x] IOS, VI retrace and AX HLE
-- [x] `redshell_boot` boots `RMCP01` from `__start` into the game's scene loop, with hang and deadlock detection
-
-## Stage 3: Vulkan GX renderer and input
-
-- [x] GX command processor fed by the game's own write-gather pipe packets
-- [x] Vertex transform, lighting and texture coordinate generation (XF)
-- [x] TEV stages in a Vulkan uber-shader
-- [x] Texture decoding for the GX formats, with TLUTs
-- [x] EFB copies to GPU textures and to the displayed frame
-- [x] SDL3 window with keyboard, gamepad and `--press` scripted input, feeding a GameCube controller and a Wii Remote
-
-## Stage 4: Audio, movies and races
-
-- [x] Software AX mixer: ADPCM, PCM16 and PCM8 voices, resampling, envelopes and the aux effect buses
-- [x] Audio out through SDL3 at 32 kHz, or to a WAV file with `--dump-wav`
-- [x] One-shot voices stop at their loop address, so the final lap music starts
-- [x] THP movie playback through locked cache DMA, with movie audio through AI DMA
-- [x] Character and vehicle select, and full 3D races
-- [x] Race depth of field, bloom and fog
-
-## Stage 5: High-res rendering and frame interpolation
-
-- [x] Internal resolution from 1x to 4x of the 640x528 EFB, with GX state kept in native coordinates
-- [x] PAL60 and 16:9 console settings, and a window aspect that follows them
-- [x] MSAA (1x, 2x or 4x) with every EFB copy resolved from the multisampled EFB
-- [x] Anisotropic filtering up to 16x, and a crisp display copy that folds the deflicker filter
-- [x] Uncapped or fixed-rate presents with 3D motion interpolated between game frames
-- [x] Interpolation hardening: item box and wheel pairing, replayed copies and clears, and presents during emulation that never wait for the GPU
-
-## Stage 6: Retro Rewind and Retro WFC
-
-- [x] Offline Kamek v2 lifting, with `Code.pul` placed at the PAL heap address Retro Rewind's integrity checks expect
-- [x] Recognition of hand-written hooks that return through a rewritten LR or CTR, listed in `lift_report.txt`
-- [x] Riivolution XML: memory patches at lift time, and file and folder patches as an FST/VFS overlay at run time
-- [x] WWFC payload lifting, with the server's download checked against the lifted payload by size and SHA-256
-- [x] `/dev/es` signing with the console key from `keys.bin`, and a stable console identity per NAND sandbox
-- [x] Async IOS networking on host sockets, with Retro WFC sign-in
-- [x] Wii Wheel steering from a gamepad's left stick through the emulated accelerometer, with the d-pad kept separate for tricks
-- [x] Full-speed 60 Hz pacing, including while network requests are outstanding
-
-## Stage 7: Multiplayer, accuracy and portability
-
-- [ ] Verify public Retro WFC matchmaking. Local peers can exchange datagrams through the address reported by IOS. Tests cover disconnects, refused connections, truncated datagrams and timeouts.
-- [ ] Complete a public Retro WFC race. No sessions in this test pass signed into a public server.
-- [x] Preserve EFB color and depth outside the display clear so Retro Rewind can interpolate races, including split-screen.
-- [x] Apply AX biquads, surround downmix and master volume. Mix up to four streamed Wii Remote speakers into stereo.
-- [x] Write texture copies to guest memory with `--efb-readback`. Interpolated frames leave guest memory alone.
-- [x] Support one to four local players. Scripted two-player and four-player Wii Remote races reached split-screen. Physical hotplug and controller LEDs still need a hardware check.
-- [ ] Verify USA, Japanese and Korean retail discs. Synthetic tests cover region detection, disc mismatches, PAL symbol translation, console settings and payload selection. Non-PAL Pulsar heap placement is unverified.
-- [ ] Verify native Windows and macOS builds. The x64 Windows build runs under Wine. Both macOS fiber implementations assemble for their target.
-- [x] Use Broadway estimate tables for `frsqrte` and `fres`, truncate single stores and check exact result bits against test vectors. No new hardware captures were made.
-
-## Local decompilation and native play
-
-- [x] Export the linked PowerPC ELF for REA, including the mod's branch targets.
-  REA resolved eight PAL and eleven Retro Rewind sample procedures.
-- [x] Generate C listings and native C++ links for all 26,896 PAL entries and
-  29,839 Retro Rewind entries. The mod build includes the patched base game,
-  2,806 Kamek functions and 576 inferred hook labels. Both exports reproduced
-  on a second run. See the [local guide](tools/DECOMPILATION.md).
-- [x] Test the native launcher in local PAL and Retro Rewind races above
-  100 presented FPS on average. The simulation remains near 60 Hz.
-- [ ] Validate inferred function signatures and indirect branches. The PAL
-  and Retro Rewind listings contain 519 and 731 indirect jump diagnostics
-  respectively. Some cover indirect tail calls. A decompiled body alone
-  does not establish equivalent behavior.
-
-## Verified configurations
-
-| Configuration | Settings and hardware | Result |
+| Configuration | Status | Evidence and limits |
 |---|---|---|
-| Vanilla PAL `RMCP01` | 3x internal resolution, 2x MSAA, 16x AF, 60 Hz widescreen, uncapped interpolated presents | Menus, movies and races at full speed |
-| Retro Rewind v6.13.5, offline | Same settings, `--controller both` | Boots, saves settings and races custom tracks at a native 60 FPS |
-| Retro Rewind v6.13.5 with Retro WFC | Same settings, lifted `RMCPD00` payload, console `keys.bin` | Signs in to Retro WFC |
-| PS5 DualSense as a Wii Wheel | `--controller wiimote` or `both` | Left stick steers in proportion, d-pad tricks stay separate |
-| PAL Retro Rewind offline | 4,730 retraces with WAV capture and five interpolation samples | Race rendered, all five samples moved, 90.47 seconds of stereo audio |
-| PAL Retro Rewind enhanced | 3x, 2x MSAA, 16x AF, widescreen, 60 Hz | All four sampled frames interpolated |
-| PAL Retro Rewind readback | 2x, 2x MSAA, `--efb-readback` | 21 of 21 texture copies written to guest RAM |
-| PAL Retro Rewind split-screen | Two scripted Wii Remotes on the WFC build offline and four on the standard mod build | Both reached an active race and interpolated |
-| Linux native race starts | RX 9070 XT, 1280×720, 2×, 1× MSAA, 8× AF, 165 FPS cap, muted | 12 seconds each, 144.0 presented FPS on PAL and 155.3 on Retro Rewind. Each produced 59.91 game frames per second. |
-| Linux automated tests | Cargo, Clippy and CTest with Vulkan validation | 98 Rust tests passed and 302 C++ tests passed in each of the vanilla, Retro Rewind and WFC builds |
-| Windows x64 cross-build | MinGW-w64 under Wine | 297 tests passed. Three symlink tests and the Windows Vulkan validation test were skipped. The PAL mod reached an offline race with interpolation and 65 seconds of WAV audio. |
+| PAL retail disc | Playable offline | Menus, movies, character and vehicle selection, and 3D races ran at full speed. |
+| Retro Rewind on PAL | Playable offline | Booted with `--controller both`, saved settings and raced custom tracks. |
+| Local multiplayer | Scripted races | Two Wii Remotes on the WFC build offline and four on the standard mod build reached split-screen races with interpolation. Input supports 1–4 players. Physical hotplug and player LEDs remain unverified. |
+| Wii Wheel | Tested on DualSense | The left stick tilted the emulated accelerometer for proportional steering. D-pad tricks stayed separate. |
+| Retro WFC | Sign-in only | Used the lifted PAL `RMCPD00` payload and console keys. [Local peer tests](runtime/tests/test_net.cpp) cover UDP exchange at the reported address, disconnects, refusals, truncation and timeouts. |
+| USA, Japan and Korea | Synthetic tests only | Tests cover region detection, disc mismatches, PAL symbol translation, console settings and payload selection. Retail discs and Pulsar heap placement remain unverified outside PAL. |
+| Windows x64 | Wine only | The MinGW-w64 build reached an offline PAL mod race with interpolation and 65 seconds of WAV audio. Native Windows remains untested. |
+| macOS | Assembly only | The x86-64 and arm64 fibers cross-assembled. The full build and MoltenVK renderer still need testing on a Mac. |
+
+The PAL, offline mod and sign-in runs used 60 Hz widescreen, 3× internal
+resolution, 2× MSAA, 16× anisotropic filtering and uncapped interpolation.
+
+## Native frame rates
+
+**Game Hz** measures simulation frames per second. **Presented FPS** counts
+successful Vulkan presentations, including interpolated 3D motion. The extra
+frames leave game and audio timing unchanged. The compositor and monitor
+determine how many frames reach the screen.
+
+The [native launcher](tools/play-native) defaults to a 165 FPS cap. The Linux
+benchmarks used a Radeon RX 9070 XT, Vulkan mailbox mode, a 1280×720 window,
+2× internal resolution, 1× MSAA and 8× anisotropic filtering.
+
+| Sample | Cap | PAL presented FPS | PAL game Hz | Retro Rewind presented FPS | Retro Rewind game Hz |
+|---|---:|---:|---:|---:|---:|
+| Race start, audio processing, 13 s | 165 | 126.2 | 59.90 | 165.0 | 59.93 |
+| Race start, muted, 12 s | 165 | 144.0 | 59.91 | 155.3 | 59.91 |
+| Later in the race, muted, 20.9 s | 165 | 165.0 | 59.92 | 165.0 | 59.91 |
+| Separate race start, audio processing, 13 s | 240 | 100.5 | 59.90 | 235.6 | 59.91 |
+| Recovered C++ before register and tail call recovery, about 13 s | 165 | 115.4 | 60.54 | 164.9 | 59.91 |
+| Recovered C++ with all passes and local replacements, 13 s | 165 | 82.6 | 59.92 | 164.4 | 59.93 |
+
+Including boot, menus and loading, the original 165 FPS audio runs averaged **98.8 FPS
+on PAL** and **123.5 FPS on Retro Rewind**. Both used SDL's dummy audio device
+and reported zero dropped audio frames. Only the summary was retained for PAL
+at the 240 FPS cap. Race starts can be CPU-bound. The scripted drivers hit
+barriers, and these averages cover neither full laps nor minimum frame rates.
+
+The latest recovered builds averaged **83.5** and **115.5** presented FPS
+across the whole sessions with zero audio frames dropped. The earlier
+recovered runs dropped 5,184 and 1,440 frames on SDL's dummy audio device.
+Race conditions and host load varied across runs. These samples do not
+isolate the effect of recovery or establish a 100 FPS minimum.
+
+## Code recovery
+
+**Both [recovered players](tools/DECOMPILATION.md#build-and-play-recovered-c)
+run offline.** The native executables still rely on generated C++ and the
+Wii register and memory model. The table counts dispatch entries once per
+build. Functions shared by PAL and the mod appear in both columns.
+
+| Code that runs | PAL automatic | Retro automatic | PAL with local replacements | Retro with local replacements |
+|---|---:|---:|---:|---:|
+| Handwritten C++ | 0 | 0 | 303 | 400 |
+| Integer helpers with ordinary arguments | 3,047 | 3,260 | 3,026 | 3,236 |
+| Integer expressions with CPU flags | 41 | 48 | 37 | 44 |
+| Tail call argument calculations | 1,005 | 1,222 | 1,005 | 1,221 |
+| Register saves and restores | 34 | 34 | 34 | 34 |
+| Structured branches and loops | 9,387 | 10,346 | 9,226 | 10,125 |
+| Original lifted C++ | 13,060 | 14,607 | 12,943 | 14,457 |
+| Host handlers | 322 | 322 | 322 | 322 |
+| **Total** | **26,896** | **29,839** | **26,896** | **29,839** |
+
+The public tools reproduce the automatic columns from local inputs. The
+other columns include 299 shared replacements, four PAL-specific versions
+and 101 mod-specific versions. Handwritten bodies take precedence over
+automatic recovery. All game-derived sources and test captures stay local.
+
+### Verification
+
+- All 45 local comparison suites passed. The integer helpers passed 181,632
+  trials, tail call preparations passed 48,768 and the register routines
+  passed 34,816 per build. Candidates with floating-point NaN differences
+  were left out.
+- A separate 2,884 checks passed against the linked players. These cover
+  course selection, HUD player IDs and two mod hooks. The asynchronous
+  resource loader was stubbed for that comparison.
+- Fixed-clock headless runs compared each player with its unmodified lift.
+  The PAL session ran for 4,650 retraces and the mod for 4,265. The test used
+  `--wii-seconds 850000000`, identical inputs and copies of each test save.
+  Each pair matched the full WAV file and three sampled PNGs byte for byte.
+  Other routes and unsampled frames remain unverified.
+- Separate instrumented runs reached 8,238 PAL and 8,939 Retro Rewind entry
+  points. These included 124 and 158 handwritten functions respectively.
+  The compiler save and restore routines made 34.6 million calls on PAL and
+  29.5 million on Retro Rewind after combining adjacent register transfers.
+  The same routes previously made 151.5 million and 120.4 million calls
+  through those routines.
+
+### Analysis coverage
+
+The [local export tools](tools/DECOMPILATION.md)
+produce linked PowerPC ELFs and inferred C listings for inspection. A second
+run reproduced both indexes and listings byte for byte. Each entry links to
+its generated C++ location. The builds share much of the base game.
+
+| Build | Main | StaticR | Kamek | Indexed entries | REA spot checks | Indirect jump diagnostics |
+|---|---:|---:|---:|---:|---:|---:|
+| PAL | 9,593 | 17,303 | 0 | 26,896 | 8 | 519 in 482 bodies |
+| Retro Rewind | 9,607 | 17,426 | 2,806 | 29,839 | 11 | 731 in 693 bodies |
+
+The mod index includes 617 entries overlapping patches and 576 inferred hook
+labels. Signatures, indirect branches and register side effects still need
+review. Some diagnostics cover virtual calls or indirect tail calls.
+
+## Milestones
+
+| Stage | Delivered |
+|---|---|
+| 1. Lifter | Disc decryption and wrong-key detection, FST and Yaz0 extraction, DOL loading, REL relocation, Broadway decoding including paired singles and quantized loads/stores. Function and switch discovery, symbol mapping and one C++20 function per guest function with guaranteed tail calls across boundaries. |
+| 2. Headless boot | PAL boots from `__start` to the scene loop with MEM1/MEM2, dispatch, HLE trampolines that retain the lifted originals, [cooperative fibers and virtual time](runtime/tests/test_hle_kernel.cpp), DVD, sandboxed NAND saves, IOS, VI, AX and hang/deadlock detection. |
+| 3. Graphics and input | Vulkan handles GX packets, vertex transforms, lighting, texture coordinates, TEV, texture palettes and EFB copies. SDL3 and scripts drive [GameCube and Wii Remote input](runtime/tests/test_input.cpp). |
+| 4. Audio and movies | [AX mixing](runtime/tests/test_audio.cpp) covers ADPCM, PCM16/8, resampling, envelopes, biquads, effects, master gain and one-shot stops for final-lap music. THP uses locked cache and AI DMA. SDL3 and WAV output run at 32 kHz. |
+| 5. Rendering and interpolation | 1×–4× scaling from 640×528, PAL60, widescreen, 1×/2×/4× MSAA, up to 16× AF, sharp display copies, depth of field, bloom and fog. Fixed or uncapped interpolation [pairs item boxes and wheels](runtime/tests/test_gx_interpolator.cpp) and replays copies and clears. |
+| 6. Mods and networking | Kamek v2, LR/CTR hooks, Riivolution memory patches and file overlays, WWFC payload size and SHA-256 checks, per-NAND identity, console signing and asynchronous IOS sockets with 60 Hz pacing. |
+| 7. Multiplayer, accuracy and portability (in progress) | Split-screen preserves EFB color and depth outside the clear. [Broadway tests](runtime/tests/test_fpu.cpp) check exact `fres` and `frsqrte` estimate bits and single-store truncation. Public races, retail regions and native ports remain open. |
+
+### Accuracy limits
+
+- GPU draw-done and sync interrupts fire immediately. CPU reads of EFB texture
+  copies require `--efb-readback`, which waits for the GPU on each copy.
+- The first frame needing preserved EFB contents can appear at game rate.
+  HUD, lighting and texture matrices stay at game rate. Draws with more than
+  ten position matrices skip interpolation.
+- Surround and up to four remote speakers share an approximate stereo mix.
+  Loud scenes can clip.
+- Floating-point exception flags and direct console comparisons remain incomplete.
+
+### Recorded checks
+
+- **Retro Rewind offline** ran for 4,730 retraces with 90.47 seconds of stereo WAV
+  audio. All five sampled frames showed motion. At 3× with 2× MSAA, 16× AF and
+  60 Hz widescreen, all four additional samples interpolated.
+- **EFB readback** wrote 21 of 21 texture copies to guest RAM at 2× with 2× MSAA.
+  [Renderer tests](runtime/tests/test_gx_render.cpp) check that interpolated
+  frames leave guest memory untouched.
+- **Linux** passed 26 Python tests, 98 Rust tests and Clippy. All 302 [runtime tests](runtime/tests)
+  passed with Vulkan validation in each of the base, Retro Rewind and WFC builds.
+- **Windows x64 under Wine** passed 297 tests. Three symlink tests and the
+  Windows Vulkan validation test were skipped.

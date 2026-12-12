@@ -1,0 +1,18 @@
+#!/bin/sh
+# Keep the original lift and its player available for differential tests.
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+game=${1:-}
+case "$game" in
+    pal) suffix= ;;
+    retro) suffix=-rr ;;
+    *) echo "Usage: tools/build-recovered pal|retro [--overrides DIR] [--symbols FILE]" >&2; exit 2 ;;
+esac
+shift
+base=$root/build/native/$game
+python3 -B "$root/tools/recover_native.py" "$root/build/generated$suffix" "$@" --out "$base/src"
+cmake -S "$root" -B "$base/cmake" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CXX_COMPILER=clang++ -DREDSHELL_GENERATED_DIR="$base/src" -DREDSHELL_BUILD_TESTS=OFF
+cmake --build "$base/cmake" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-6}" \
+    --target redshell_guest_check redshell_boot redshell_play
+"$base/cmake/redshell_guest_check"

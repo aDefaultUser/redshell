@@ -10,7 +10,7 @@
 //   redshell_boot --extracted build/extracted --generated build/generated
 //                 [--mod-dir DIR] [--nand-dir build/nand] [--keys-bin keys/keys.bin]
 //                 [--riivolution XML [--riivolution-root DIR] [--riivolution-choice OPTION=CHOICE]...]
-//                 [--frames N] [--trace]
+//                 [--frames N] [--wii-seconds N] [--trace]
 //                 [--render] [--scale 1-4] [--af 1-16] [--msaa 1|2|4] [--no-copy-filter] [--efb-readback]
 //                 [--60hz] [--widescreen]
 //                 [--screenshot FRAME:PATH.png]... [--interpolated-shot FRAME:PATH.png]...
@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -43,6 +44,7 @@ namespace {
 struct Arguments {
     System::Options options;
     uint32_t frames = 180;
+    std::optional<uint32_t> wii_seconds;
     unsigned watchdog = 30;
     bool render = false;
     uint32_t scale = 1;
@@ -58,7 +60,8 @@ struct Arguments {
         stderr,
         "%s\nusage: redshell_boot --extracted DIR --generated DIR [--mod-dir DIR] [--nand-dir DIR] [--keys-bin PATH]\n"
         "                     [--riivolution XML [--riivolution-root DIR] [--riivolution-choice OPTION=CHOICE]...]\n"
-        "                     [--frames N] [--watchdog SECONDS] [--trace] [--render] [--scale 1-4]\n"
+        "                     [--frames N] [--wii-seconds N] [--watchdog SECONDS] [--trace]\n"
+        "                     [--render] [--scale 1-4]\n"
         "                     [--af 1-16] [--msaa 1|2|4] [--no-copy-filter] [--efb-readback]\n"
         "                     [--60hz] [--widescreen] [--screenshot FRAME:PATH.png]...\n"
         "                     [--interpolated-shot FRAME:PATH.png]... [--press [P1-4:]FIRST-LAST:BUTTON[+BUTTON]]...\n"
@@ -108,6 +111,8 @@ Arguments parse(int argc, char** argv) {
             args.options.keys_bin = value();
         } else if (flag == "--frames") {
             args.frames = parse_count(flag, value(), 1);
+        } else if (flag == "--wii-seconds") {
+            args.wii_seconds = parse_count(flag, value(), 0);
         } else if (flag == "--watchdog") {
             args.watchdog = parse_count(flag, value(), 0);
         } else if (flag == "--trace") {
@@ -174,7 +179,7 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
 
     tools::Session session;
-    if (!session.load(args.options)) return 2;
+    if (!session.load(args.options, args.wii_seconds)) return 2;
 
     VkHost host;
     std::unique_ptr<gx::VkRenderer> renderer;

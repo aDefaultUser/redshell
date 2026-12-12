@@ -4,6 +4,11 @@ set -eu
 build=$(CDPATH='' cd -- "$(dirname -- "$0")/../build" && pwd)
 game=${1:-retro}
 if [ "$#" -gt 0 ]; then shift; fi
+recovered=false
+if [ "${1:-}" = --recovered ]; then
+    recovered=true
+    shift
+fi
 case "$game" in
     pal) suffix= ;;
     retro)
@@ -16,10 +21,15 @@ case "$game" in
         fi
         set -- --riivolution "$xml" --controller both "$@"
         ;;
-    *) echo "Usage: tools/play-native [retro|pal] [redshell_play options]" >&2; exit 2 ;;
+    *) echo "Usage: tools/play-native [retro|pal] [--recovered] [redshell_play options]" >&2; exit 2 ;;
 esac
 
 player=$build/cmake$suffix/redshell_play
+generated=$build/generated$suffix
+if [ "$recovered" = true ]; then
+    player=$build/native/$game/cmake/redshell_play
+    generated=$build/native/$game/src
+fi
 if [ ! -x "$player" ]; then
     echo "Build $player first. See README.md." >&2
     exit 1
@@ -27,5 +37,5 @@ fi
 unset REDSHELL_KEYS_BIN REDSHELL_NET_TRACE
 mkdir -p "$build/play/$game"
 cd "$build/play/$game"
-exec "$player" --extracted "$build/extracted" --generated "$build/generated$suffix" \
+exec "$player" --extracted "$build/extracted" --generated "$generated" \
     --nand-dir nand --60hz --size 1280x720 --scale 2 --msaa 1 --af 8 --fps 165 "$@"
