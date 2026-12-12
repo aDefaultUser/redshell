@@ -4,11 +4,11 @@ set -eu
 build=$(CDPATH='' cd -- "$(dirname -- "$0")/../build" && pwd)
 game=${1:-retro}
 if [ "$#" -gt 0 ]; then shift; fi
-recovered=false
-if [ "${1:-}" = --recovered ]; then
-    recovered=true
-    shift
-fi
+variant=
+case "${1:-}" in
+    --recovered) variant=cmake; shift ;;
+    --optimized) variant=optimized; shift ;;
+esac
 case "$game" in
     pal) suffix= ;;
     retro)
@@ -21,13 +21,13 @@ case "$game" in
         fi
         set -- --riivolution "$xml" --controller both "$@"
         ;;
-    *) echo "Usage: tools/play-native [retro|pal] [--recovered] [redshell_play options]" >&2; exit 2 ;;
+    *) echo "Usage: tools/play-native [retro|pal] [--recovered|--optimized] [redshell_play options]" >&2; exit 2 ;;
 esac
 
 player=$build/cmake$suffix/redshell_play
 generated=$build/generated$suffix
-if [ "$recovered" = true ]; then
-    player=$build/native/$game/cmake/redshell_play
+if [ -n "$variant" ]; then
+    player=$build/native/$game/$variant/redshell_play
     generated=$build/native/$game/src
 fi
 if [ ! -x "$player" ]; then

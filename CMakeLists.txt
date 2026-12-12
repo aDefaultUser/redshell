@@ -8,6 +8,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(REDSHELL_BUILD_TESTS "Build the runtime unit tests" ON)
 set(REDSHELL_GENERATED_DIR "" CACHE PATH "Output directory of `redshell lift` to build and link")
+set(REDSHELL_GUEST_PROFILE "" CACHE FILEPATH "Optional Clang profile from a headless game session")
 
 # Supported hosts: Linux (GCC/Clang), Windows x64 (Clang or MinGW-w64, Windows 10 1803+
 # for placeholder memory mappings) and macOS (Apple Clang; Vulkan through MoltenVK).
@@ -179,6 +180,12 @@ if(REDSHELL_GENERATED_DIR)
     target_include_directories(redshell_session PUBLIC runtime/tools)
     target_link_libraries(redshell_session PUBLIC redshell_guest redshell_hle redshell_host)
     target_compile_options(redshell_session PRIVATE ${REDSHELL_WARNINGS})
+    if(REDSHELL_GUEST_PROFILE)
+        # The window, renderer and separate tool entry points lack matching headless profiles.
+        foreach(target redshell_guest redshell_hle redshell_session)
+            target_compile_options(${target} PRIVATE "-fprofile-instr-use=${REDSHELL_GUEST_PROFILE}")
+        endforeach()
+    endif()
     foreach(tool redshell_boot redshell_play)
         add_executable(${tool} runtime/tools/${tool}.cpp)
         target_link_libraries(${tool} PRIVATE redshell_session)

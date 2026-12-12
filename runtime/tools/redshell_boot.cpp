@@ -36,6 +36,10 @@
 #include "redshell/vk_host.h"
 #include "redshell/wav.h"
 
+#ifdef REDSHELL_WRITE_PROFILE
+extern "C" int __llvm_profile_write_file();
+#endif
+
 using namespace redshell;
 using namespace redshell::hle;
 
@@ -244,6 +248,10 @@ int main(int argc, char** argv) {
     }
     std::printf("Exit code: %d\n", status);
     std::fflush(stdout);
+#ifdef REDSHELL_WRITE_PROFILE
+    // _Exit skips LLVM's normal exit handler.
+    if (__llvm_profile_write_file() != 0) std::_Exit(1);
+#endif
     // Guest threads still parked on their fibers are not unwound; leave without running destructors.
     std::_Exit(status);
 }

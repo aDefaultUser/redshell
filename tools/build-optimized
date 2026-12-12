@@ -1,0 +1,46 @@
+#!/bin/sh
+# Train a local Clang build with a headless session, then build a separate player.
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+game=${1:-}
+case "$game" in
+    pal|retro) shift ;;
+    *) echo "Usage: tools/build-optimized pal|retro [redshell_boot options]" >&2; exit 2 ;;
+esac
+base=$root/build/native/$game
+if [ ! -f "$base/src/.redshell-recovery" ]; then
+    echo "Run tools/build-recovered $game first." >&2
+    exit 1
+fi
+if [ "$game" = retro ]; then
+    xml=${REDSHELL_RETRO_XML:-"$root/build/retrorewind/riivolution/RetroRewind6.xml"}
+    case "$xml" in /*) ;; *) xml=$PWD/$xml ;; esac
+    if [ ! -f "$xml" ]; then
+        echo "Set REDSHELL_RETRO_XML to your RetroRewind6.xml path." >&2
+        exit 1
+    fi
+    set -- --riivolution "$xml" --controller both "$@"
+fi
+command -v llvm-profdata >/dev/null || { echo "Install llvm-profdata for your Clang version." >&2; exit 1; }
+jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-6}
+configure_player() {
+    cmake -S "$root" -B "$base/$1" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_CXX_COMPILER=clang++ -DREDSHELL_GENERATED_DIR="$base/src" \
+        -DREDSHELL_BUILD_TESTS=OFF "-DCMAKE_CXX_FLAGS=$2" "-DREDSHELL_GUEST_PROFILE=${3:-}"
+}
+
+configure_player profile "-fprofile-instr-generate -DREDSHELL_WRITE_PROFILE=1"
+cmake --build "$base/profile" --parallel "$jobs" --target redshell_boot
+run=$(mktemp -d "$base/profile/run.XXXXXX")
+unset REDSHELL_KEYS_BIN REDSHELL_NET_TRACE
+(
+    cd "$run"
+    LLVM_PROFILE_FILE=guest.profraw "$base/profile/redshell_boot" \
+        --extracted "$root/build/extracted" --generated "$base/src" \
+        --nand-dir nand --60hz --widescreen --wii-seconds 850000000 --frames 1500 "$@"
+)
+llvm-profdata merge "$run/guest.profraw" -o "$run/guest.profdata"
+# Keep the training data as a build input. A new profile path invalidates old objects.
+configure_player optimized "-march=native -ffp-contract=off" "$run/guest.profdata"
+cmake --build "$base/optimized" --parallel "$jobs" --target redshell_guest_check redshell_boot redshell_play
+"$base/optimized/redshell_guest_check"

@@ -39,6 +39,7 @@ benchmarks used a Radeon RX 9070 XT, Vulkan mailbox mode, a 1280×720 window,
 | Separate race start, audio processing, 13 s | 240 | 100.5 | 59.90 | 235.6 | 59.91 |
 | Recovered C++ before register and tail call recovery, about 13 s | 165 | 115.4 | 60.54 | 164.9 | 59.91 |
 | Recovered C++ with all passes and local replacements, 13 s | 165 | 82.6 | 59.92 | 164.4 | 59.93 |
+| Optimized recovered builds with CPU affinity, 13 s | 165 | 150.4 | 59.91 | 164.0 | 59.91 |
 
 Including boot, menus and loading, the original 165 FPS audio runs averaged **98.8 FPS
 on PAL** and **123.5 FPS on Retro Rewind**. Both used SDL's dummy audio device
@@ -46,11 +47,23 @@ and reported zero dropped audio frames. Only the summary was retained for PAL
 at the 240 FPS cap. Race starts can be CPU-bound. The scripted drivers hit
 barriers, and these averages cover neither full laps nor minimum frame rates.
 
-The latest recovered builds averaged **83.5** and **115.5** presented FPS
+The recovered builds before CPU optimization averaged **83.5** and **115.5** presented FPS
 across the whole sessions with zero audio frames dropped. The earlier
 recovered runs dropped 5,184 and 1,440 frames on SDL's dummy audio device.
 Race conditions and host load varied across runs. These samples do not
 isolate the effect of recovery or establish a 100 FPS minimum.
+
+The [optimized builds](docs/guide.md#profile-guided-optimization) averaged
+**98.8 FPS on PAL** and **121.7 FPS on Retro Rewind** including boot and menus.
+Both dropped zero audio frames. Training used scripted offline races. For the
+timed runs, the process used the cores sharing the Ryzen 9 9950X3D's 96 MiB L3
+cache. The PAL interval covered retraces 3,870 to 4,650 and the mod interval
+covered 3,485 to 4,265.
+
+Two additional PAL race samples used the same 165 FPS cap. Reducing the
+recovered player's resolution and AF to 1× yielded 93.0 FPS. An earlier
+profile-guided build at 2× with 8× AF averaged 101.1 FPS. Neither dropped
+audio frames. These measurements combine changes to compilation and CPU placement.
 
 ## Code recovery
 
@@ -85,7 +98,8 @@ automatic recovery. All game-derived sources and test captures stay local.
 - A separate 2,884 checks passed against the linked players. These cover
   course selection, HUD player IDs and two mod hooks. The asynchronous
   resource loader was stubbed for that comparison.
-- Fixed-clock headless runs compared each player with its unmodified lift.
+- Fixed-clock headless runs compared the automatic, locally extended and
+  profile-guided players with their unmodified lifts.
   The PAL session ran for 4,650 retraces and the mod for 4,265. The test used
   `--wii-seconds 850000000`, identical inputs and copies of each test save.
   Each pair matched the full WAV file and three sampled PNGs byte for byte.
@@ -144,7 +158,7 @@ review. Some diagnostics cover virtual calls or indirect tail calls.
 - **EFB readback** wrote 21 of 21 texture copies to guest RAM at 2× with 2× MSAA.
   [Renderer tests](runtime/tests/test_gx_render.cpp) check that interpolated
   frames leave guest memory untouched.
-- **Linux** passed 26 Python tests, 98 Rust tests and Clippy. All 302 [runtime tests](runtime/tests)
+- **Linux** passed 27 Python tests, 98 Rust tests and Clippy. All 302 [runtime tests](runtime/tests)
   passed with Vulkan validation in each of the base, Retro Rewind and WFC builds.
 - **Windows x64 under Wine** passed 297 tests. Three symlink tests and the
   Windows Vulkan validation test were skipped.

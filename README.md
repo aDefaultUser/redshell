@@ -92,17 +92,18 @@ The launcher targets 165 FPS by interpolating 3D motion between game frames.
 The simulation stays near 60 Hz. Append [`--fps 144`](docs/guide.md#windowed-player) to change the cap or
 `--fps native` to show only game frames.
 
-| Standard build, race start | Presented FPS | Game frames per second |
-|---|---:|---:|
-| PAL | 126.2 | 59.90 |
-| Retro Rewind | 165.0 | 59.93 |
+| Race start | Standard FPS | Recovered FPS | Optimized FPS | Optimized game Hz |
+|---|---:|---:|---:|---:|
+| PAL | 126.2 | 82.6 | 150.4 | 59.91 |
+| Retro Rewind | 165.0 | 164.4 | 164.0 | 59.91 |
 
 These are 13-second averages on Linux with a Radeon RX 9070 XT, a 1280×720
 window, 2× internal resolution, 1× MSAA, 8× AF and SDL's dummy audio device.
 Presented FPS counts frames submitted successfully to Vulkan. Your monitor
 and compositor determine how many you see. Performance varies by race.
-The latest recovered builds averaged 82.6 FPS on PAL and 164.4 FPS on Retro
-Rewind over similar intervals. See the [full results](PROGRESS.md#native-frame-rates)
+The recovered and optimized runs included local replacements. The optimized
+runs used [profile-guided optimization](docs/guide.md#profile-guided-optimization)
+and CPU affinity on a Ryzen 9 9950X3D. See the [full results](PROGRESS.md#native-frame-rates)
 or [measure a run](docs/guide.md#measuring-performance).
 
 ## Local decompilation
@@ -119,6 +120,10 @@ Use Python 3.10+ and choose the version you lifted.
 ./tools/build-recovered retro
 ./tools/play-native retro --recovered
 ```
+
+For a CPU-specific build, run `./tools/build-optimized pal` after recovery
+and launch with `./tools/play-native pal --optimized`. Substitute `retro`
+for the mod.
 
 **Source recovery is partial.** Both players still use the Wii register
 context and memory model. Unrecovered functions use the original generated

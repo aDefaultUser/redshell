@@ -24,7 +24,7 @@ defaults. For instance, `./tools/play-native pal --fps 144` changes the cap
 and `./tools/play-native retro --fps native` turns off interpolation.
 After [building recovered C++](../tools/DECOMPILATION.md#build-and-play-recovered-c),
 put `--recovered` directly after `pal` or `retro` to select that player.
-Both players for a given version use the same save directory by default.
+All players for a given version use the same save directory by default.
 
 | Setting | Launcher | Direct `redshell_play` |
 |---|---|---|
@@ -61,6 +61,36 @@ The [race benchmarks](../PROGRESS.md#native-frame-rates) cover short scripted
 intervals. The original 13-second runs used SDL's dummy audio device and
 dropped no audio frames. Including boot, menus and loading lowered their session averages
 to 98.8 presented FPS for PAL and 123.5 for Retro Rewind.
+
+### Profile-guided optimization
+
+Clang can use execution counts from a headless run to optimize the
+[recovered sources](../tools/DECOMPILATION.md#build-and-play-recovered-c)
+for the CPU on this machine. Install a matching version of `llvm-profdata`
+and Clang's profiling runtime. After `tools/build-recovered`, run the pair
+for the version you want.
+
+```sh
+./tools/build-optimized pal
+./tools/play-native pal --optimized
+
+./tools/build-optimized retro
+./tools/play-native retro --optimized
+```
+
+The [build script](../tools/build-optimized) compiles an instrumented
+`redshell_boot`, runs it for 1,500 retraces and uses the profile to build
+a separate player under `build/native/<version>/optimized`. The default
+session samples startup. To profile a race, append the same `--frames`,
+`--press` and controller options you use for a [headless run](#headless-player).
+The script starts in a fresh directory under `build/native/<version>/profile`
+with its own saves. Use absolute paths for extra inputs. If you supply
+`--nand-dir`, use a disposable test copy.
+
+Keep the profile with the build. Repeat training after changing the recovery
+inputs or the mod. The build applies execution counts to game code, Wii
+system handlers and shared boot code. Speed depends on the training route,
+machine and scene.
 
 ## Controls
 
