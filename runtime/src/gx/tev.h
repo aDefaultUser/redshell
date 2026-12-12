@@ -61,6 +61,10 @@ enum ConvertMode : int32_t {
     kConvertZ16L = 12,  // Z16L: intensity the low byte, alpha the middle byte
 };
 
+// Applies `mode` to an RGBA8 texel of an EFB copy as the TEV shader does when it samples
+// the copy: the texel the copy stands for.
+void convert_copy_texel(int32_t mode, uint8_t rgba[4]);
+
 void build_draw_uniforms(const Registers& regs, DrawUniforms& out);
 
 struct PipelineState {

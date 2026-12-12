@@ -18,55 +18,40 @@ constexpr uint64_t kDefaultNaN = 0x7FF8000000000000;
 // Value placed in the upper word of an FPR by fctiw/mffs.
 constexpr uint64_t kIntegerResultHigh = 0xFFF8000000000000;
 
-// Fixed-point scale of the estimate tables (result mantissa in Q.kTableBits).
-constexpr int kTableBits = 26;
-
-struct Segment {
-    int64_t base;  // estimate at the start of the segment, Q.kTableBits
-    int64_t step;  // decrease per unit of the interpolation fraction
+// Broadway's estimate tables. The values were measured on hardware and published
+// by the Dolphin project (Source/Core/Common/FloatUtils.cpp), whose hwtests suite
+// (cputest/reciprocal.cpp) checks every input with a zero low word against a real
+// console. Only the measured data is used here.
+struct EstimateSegment {
+    uint32_t base;  // estimate fraction at the start of the segment
+    uint32_t step;  // decrease per unit of the interpolation fraction
 };
 
-// Builds a 32-segment linear approximation of `f` over the inputs
-// [start(i), start(i) + width(i)). Each segment interpolates the chord and is
-// lowered by half the chord's maximum error, which centres the error band.
-template <typename F, typename Start, typename Width>
-std::array<Segment, 32> build_table(F f, Start start, Width width_of_segment, int fraction_bits) {
-    std::array<Segment, 32> table{};
-    const double scale = std::ldexp(1.0, kTableBits);
-    const double steps = std::ldexp(1.0, fraction_bits);
-    for (int i = 0; i < 32; ++i) {
-        const double lo = start(i), hi = lo + width_of_segment(i);
-        const double f_lo = f(lo), f_hi = f(hi);
-        double chord_error = 0.0;
-        for (int k = 1; k < 64; ++k) {
-            const double t = lo + (hi - lo) * k / 64.0;
-            const double chord = f_lo + (f_hi - f_lo) * k / 64.0;
-            chord_error = std::max(chord_error, chord - f(t));
-        }
-        table[i].base = std::llround((f_lo - chord_error / 2) * scale);
-        table[i].step = std::llround((f_lo - f_hi) * scale / steps);
-    }
-    return table;
-}
+// frsqrte: entries 0-15 cover inputs with an odd exponent and 16-31 an even one,
+// each indexed by the top 4 fraction bits and interpolated over the next 11. The
+// estimate is the top 26 fraction bits of the result.
+constexpr std::array<EstimateSegment, 32> kRsqrtSegments = {{
+    {0x1A7E800, 0x568}, {0x17CB800, 0x4F3}, {0x1552800, 0x48D}, {0x130C000, 0x435}, {0x10F2000, 0x3E7},
+    {0x0EFF000, 0x3A2}, {0x0D2E000, 0x365}, {0x0B7C000, 0x32E}, {0x09E5000, 0x2FC}, {0x0867000, 0x2D0},
+    {0x06FF000, 0x2A8}, {0x05AB800, 0x283}, {0x046A000, 0x261}, {0x0339800, 0x243}, {0x0218800, 0x226},
+    {0x0105800, 0x20B}, {0x3FFA000, 0x7A4}, {0x3C29000, 0x700}, {0x38AA000, 0x670}, {0x3572000, 0x5F2},
+    {0x3279000, 0x584}, {0x2FB7000, 0x524}, {0x2D26000, 0x4CC}, {0x2AC0000, 0x47E}, {0x2881000, 0x43A},
+    {0x2665000, 0x3FA}, {0x2468000, 0x3C2}, {0x2287000, 0x38E}, {0x20C1000, 0x35E}, {0x1F12000, 0x332},
+    {0x1D79000, 0x30A}, {0x1BF4000, 0x2E6},
+}};
 
-// frsqrte: segment index = exponent parity * 16 + top 4 mantissa bits.
-// Inputs are normalized to [1, 4): [1, 2) for even exponents, [2, 4) for odd.
-const std::array<Segment, 32>& rsqrt_table() {
-    static const auto table = build_table([](double x) { return 1.0 / std::sqrt(x); },
-                                          [](int i) { return (i < 16 ? 1.0 : 2.0) * (1.0 + (i % 16) / 16.0); },
-                                          [](int i) { return (i < 16 ? 1.0 : 2.0) / 16.0; }, 11);
-    return table;
-}
-
-// fres: segment index = top 5 mantissa bits over [1, 2).
-const std::array<Segment, 32>& recip_table() {
-    static const auto table = build_table([](double x) { return 1.0 / x; }, [](int i) { return 1.0 + i / 32.0; },
-                                          [](int) { return 1.0 / 32.0; }, 10);
-    return table;
-}
+// fres: indexed by the top 5 fraction bits and interpolated over the next 10 with a
+// half step rounded down. The estimate is the 23-bit single-precision fraction.
+constexpr std::array<EstimateSegment, 32> kRecipSegments = {{
+    {0x7FF800, 0x3E1}, {0x783800, 0x3A7}, {0x70EA00, 0x371}, {0x6A0800, 0x340}, {0x638800, 0x313}, {0x5D6200, 0x2EA},
+    {0x579000, 0x2C4}, {0x520800, 0x2A0}, {0x4CC800, 0x27F}, {0x47CA00, 0x261}, {0x430800, 0x245}, {0x3E8000, 0x22A},
+    {0x3A2C00, 0x212}, {0x360800, 0x1FB}, {0x321400, 0x1E5}, {0x2E4A00, 0x1D1}, {0x2AA800, 0x1BE}, {0x272C00, 0x1AC},
+    {0x23D600, 0x19B}, {0x209E00, 0x18B}, {0x1D8800, 0x17C}, {0x1A9000, 0x16E}, {0x17AE00, 0x15B}, {0x14F800, 0x15B},
+    {0x124400, 0x143}, {0x0FBE00, 0x143}, {0x0D3800, 0x12D}, {0x0ADE00, 0x12D}, {0x088400, 0x11A}, {0x065000, 0x11A},
+    {0x041C00, 0x108}, {0x020C00, 0x106},
+}};
 
 struct Unpacked {
-    bool negative;
     int exponent;       // unbiased
     uint64_t mantissa;  // 52 fraction bits of a normalized value
 };
@@ -79,7 +64,7 @@ Unpacked unpack_finite_nonzero(uint64_t bits) {
         mantissa = (mantissa << shift) & kMantissaMask;
         exponent = 1 - shift;
     }
-    return {(bits & kSignBit) != 0, exponent - 1023, mantissa};
+    return {exponent - 1023, mantissa};
 }
 
 double quiet(uint64_t bits) { return std::bit_cast<double>(bits | kQuietBit); }
@@ -182,6 +167,16 @@ void write_raw(Memory& mem, uint32_t ea, uint32_t size, uint32_t raw) {
     }
 }
 
+// psq_st converts like stfs except that values below the single normal range
+// flush to a signed zero instead of being denormalized.
+float psq_store_single(double value) {
+    const uint64_t bits = std::bit_cast<uint64_t>(value);
+    const uint32_t biased_exponent = static_cast<uint32_t>((bits >> 52) & 0x7FF);
+    if (biased_exponent <= 896 && (bits & ~kSignBit) != 0)
+        return std::bit_cast<float>(uint32_t(bits >> 32) & 0x80000000u);
+    return std::bit_cast<float>(single_store_bits(value));
+}
+
 }  // namespace
 
 void psq_load(PpcContext& ctx, Memory& mem, uint32_t ea, uint32_t frd, bool w, uint32_t gqr_index) {
@@ -199,8 +194,8 @@ void psq_store(PpcContext& ctx, Memory& mem, uint32_t ea, uint32_t frs, bool w, 
     const QuantType type = gqr_store_type(gqr);
     const int scale = gqr_store_scale(gqr);
     const uint32_t size = quant_size(type);
-    write_raw(mem, ea, size, quantize(static_cast<float>(ctx.f[frs].ps0), type, scale));
-    if (!w) write_raw(mem, ea + size, size, quantize(static_cast<float>(ctx.f[frs].ps1), type, scale));
+    write_raw(mem, ea, size, quantize(psq_store_single(ctx.f[frs].ps0), type, scale));
+    if (!w) write_raw(mem, ea + size, size, quantize(psq_store_single(ctx.f[frs].ps1), type, scale));
 }
 
 double frsqrte(double value) {
@@ -212,12 +207,13 @@ double frsqrte(double value) {
     if (magnitude == 0x7FF0000000000000) return 0.0;
 
     const Unpacked x = unpack_finite_nonzero(bits);
-    const int odd = x.exponent & 1;
-    const auto& segment = rsqrt_table()[odd * 16 + static_cast<int>(x.mantissa >> 48)];
-    const int64_t fraction = static_cast<int64_t>((x.mantissa >> 37) & 0x7FF);
-    const int64_t estimate = segment.base - segment.step * fraction;
-    // 1/sqrt(m * 2^e) = estimate * 2^-((e - odd) / 2), with m in [1, 4).
-    return std::ldexp(static_cast<double>(estimate), -kTableBits - (x.exponent - odd) / 2);
+    const EstimateSegment& segment = kRsqrtSegments[(x.exponent & 1 ? 0 : 16) + (x.mantissa >> 48)];
+    const uint64_t fraction = segment.base - segment.step * ((x.mantissa >> 37) & 0x7FF);
+    // 1/sqrt(m * 2^e) = 1/sqrt(m * 2^(e & 1)) * 2^-(e >> 1). The first factor lies in
+    // (1/2, 1] and is encoded as 1.fraction * 2^-1; the arithmetic shift floors odd
+    // negative exponents.
+    const uint64_t exponent = static_cast<uint64_t>(1022 - (x.exponent >> 1));
+    return std::bit_cast<double>((exponent << 52) | (fraction << 26));
 }
 
 double fres(double value) {
@@ -227,13 +223,21 @@ double fres(double value) {
     if (magnitude > 0x7FF0000000000000) return quiet(bits);
     if (magnitude == 0x7FF0000000000000) return std::copysign(0.0, value);
 
-    const Unpacked x = unpack_finite_nonzero(bits);
-    const auto& segment = recip_table()[static_cast<int>(x.mantissa >> 47)];
-    const int64_t fraction = static_cast<int64_t>((x.mantissa >> 37) & 0x3FF);
-    const int64_t estimate = segment.base - segment.step * fraction;
-    const double magnitude_result = std::ldexp(static_cast<double>(estimate), -kTableBits - x.exponent);
-    return round_single(x.negative ? -magnitude_result : magnitude_result);
+    // Beyond the single range the estimate saturates: below 2^-128 (denormals
+    // included) to the largest single, from 2^126 up to zero.
+    const uint32_t biased_exponent = static_cast<uint32_t>(magnitude >> 52);
+    if (biased_exponent < 895) return std::copysign(double{std::numeric_limits<float>::max()}, value);
+    if (biased_exponent >= 1149) return std::copysign(0.0, value);
+
+    const uint64_t mantissa = bits & kMantissaMask;
+    const EstimateSegment& segment = kRecipSegments[mantissa >> 47];
+    const uint64_t fraction = segment.base - (segment.step * ((mantissa >> 37) & 0x3FF) + 1) / 2;
+    // The result exponent is -(e + 1) for an input exponent e: 2045 - biased.
+    const uint64_t exponent = 2045 - biased_exponent;
+    return std::bit_cast<double>((bits & kSignBit) | (exponent << 52) | (fraction << 29));
 }
+
+double ps_rsqrte(double value) { return std::bit_cast<float>(single_store_bits(frsqrte(value))); }
 
 uint8_t fcmp(PpcContext& ctx, double a, double b) {
     const uint8_t field = std::isnan(a) || std::isnan(b) ? CR_SO : a < b ? CR_LT : a > b ? CR_GT : CR_EQ;

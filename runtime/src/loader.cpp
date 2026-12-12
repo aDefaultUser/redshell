@@ -47,6 +47,20 @@ uint32_t be32(const std::vector<uint8_t>& bytes, size_t offset) {
            bytes[offset + 3];
 }
 
+// Whether the DOL header lists `section` with the same file offset, address and size. The
+// lifted code only matches the DOL it came from; another region's DOL lays out differently.
+bool dol_lists(const std::vector<uint8_t>& dol, const GuestSection& section) {
+    constexpr size_t kSections = 7 + 11;  // text, then data
+    if (dol.size() < 0x100) return false;
+    for (size_t i = 0; i < kSections; ++i) {
+        if (be32(dol, 4 * i) == section.file_offset && be32(dol, 0x48 + 4 * i) == section.address &&
+            be32(dol, 0x90 + 4 * i) == section.size) {
+            return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace
 
 LoadedImage load_guest_image(Memory& mem, const GuestLayout& layout, const std::filesystem::path& dol_path,
@@ -58,6 +72,11 @@ LoadedImage load_guest_image(Memory& mem, const GuestLayout& layout, const std::
         std::fill_n(mem.host(layout.bss_address), layout.bss_size, uint8_t{0});
     }
     for (const GuestSection& section : layout.dol_sections) {
+        if (!dol_lists(dol, section)) {
+            throw std::runtime_error(dol_path.string() + " is not the DOL that was lifted (no section at " +
+                                     hex(section.address) +
+                                     " of that size); lift the extracted disc you boot, which may be another region");
+        }
         if (uint64_t{section.file_offset} + section.size > dol.size()) {
             throw std::runtime_error(dol_path.string() + " is shorter than the lifted DOL (section at " +
                                      hex(section.address) + ")");

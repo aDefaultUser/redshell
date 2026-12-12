@@ -1,11 +1,13 @@
 // GX texture decoding: tile layouts and texel formats, checked against the
-// formats' bit layouts on small hand-built textures.
+// formats' bit layouts on small hand-built textures; and the encoding of EFB copies
+// written back to guest memory.
 #include <gtest/gtest.h>
 
 #include <array>
 #include <cstdint>
 #include <vector>
 
+#include "gx/tev.h"
 #include "gx/texture.h"
 
 using namespace redshell::gx;
@@ -136,4 +138,94 @@ TEST(GxTexture, PaletteFormatsLookUpTheTlut) {
     c14[0] = 0xC0;  // the top two bits are not part of the index
     c14[1] = 0x02;
     EXPECT_EQ(pixel(decode(texfmt::kC14X2, 4, 4, c14, tlut, tlutfmt::kRGB565), 4, 0, 0), (Rgba{0, 0, 255, 255}));
+}
+
+TEST(GxTexture, CopyFormatsMapToTheirTextureLayouts) {
+    const std::array<uint32_t, 16> expected = {
+        texfmt::kI4,  texfmt::kI8,  texfmt::kIA4, texfmt::kIA8, texfmt::kRGB565, texfmt::kRGB5A3,
+        texfmt::kRGBA8, texfmt::kI8, texfmt::kI8, texfmt::kI8, texfmt::kI8,     texfmt::kIA8,
+        texfmt::kIA8, UINT32_MAX,   UINT32_MAX,   UINT32_MAX};
+    for (uint32_t format = 0; format < 16; ++format) {
+        EXPECT_EQ(copy_texture_format(format), expected[format]) << "copy format " << format;
+    }
+    std::vector<uint8_t> out(32);
+    const std::vector<uint8_t> texel(4 * 8 * 8);
+    EXPECT_FALSE(encode_texture(texfmt::kCMPR, 8, 8, texel.data(), out.data()));
+    EXPECT_FALSE(encode_texture(texfmt::kC8, 8, 4, texel.data(), out.data()));
+}
+
+// Every layout decodes back what it encoded, for texels it can represent exactly, across
+// partial tiles (whose missing texels encode as zero).
+TEST(GxTexture, EncodedCopiesDecodeToTheSameTexels) {
+    struct Case {
+        uint32_t format;
+        Rgba a, b;  // a checkerboard of two representable texels
+    };
+    const Case cases[] = {
+        {texfmt::kI4, {0x77, 0x77, 0x77, 0x77}, {0xFF, 0xFF, 0xFF, 0xFF}},
+        {texfmt::kI8, {0x12, 0x12, 0x12, 0x12}, {0xED, 0xED, 0xED, 0xED}},
+        {texfmt::kIA4, {0x33, 0x33, 0x33, 0xCC}, {0xFF, 0xFF, 0xFF, 0x00}},
+        {texfmt::kIA8, {0x12, 0x12, 0x12, 0x34}, {0xAB, 0xAB, 0xAB, 0xCD}},
+        {texfmt::kRGB565, {0xFF, 0x00, 0x84, 0xFF}, {0x08, 0x82, 0xFF, 0xFF}},
+        {texfmt::kRGB5A3, {0xFF, 0x00, 0x84, 0xFF}, {0x11, 0x22, 0x33, 0x92}},  // opaque RGB555, ARGB3444
+        {texfmt::kRGBA8, {0x12, 0x34, 0x56, 0x78}, {0x9A, 0xBC, 0xDE, 0xF0}},
+    };
+    constexpr uint32_t kWidth = 13, kHeight = 9;
+    for (const Case& c : cases) {
+        std::vector<uint8_t> image(kWidth * kHeight * 4);
+        for (uint32_t y = 0; y < kHeight; ++y) {
+            for (uint32_t x = 0; x < kWidth; ++x) {
+                const Rgba& t = (x + y) % 2 ? c.b : c.a;
+                std::copy(t.begin(), t.end(), image.begin() + (y * kWidth + x) * 4);
+            }
+        }
+        std::vector<uint8_t> tiles(texture_byte_size(c.format, kWidth, kHeight), 0xCD);
+        ASSERT_TRUE(encode_texture(c.format, kWidth, kHeight, image.data(), tiles.data())) << c.format;
+        EXPECT_EQ(decode(c.format, kWidth, kHeight, tiles), image) << "format " << c.format;
+        // A tile row's texels past the right edge, decoded as a wider texture, are zero
+        // (which RGB565 reads as opaque black).
+        const TextureTile tile = texture_tile(c.format);
+        const uint32_t padded = (kWidth + tile.width - 1) / tile.width * tile.width;
+        const auto wide = decode(c.format, padded, tile.height, tiles);
+        const Rgba zero = c.format == texfmt::kRGB565 ? Rgba{0, 0, 0, 255} : Rgba{0, 0, 0, 0};
+        EXPECT_EQ(pixel(wide, padded, padded - 1, 0), zero) << "format " << c.format;
+    }
+}
+
+TEST(GxTexture, EncodersQuantizeLikeTheFormats) {
+    const std::vector<uint8_t> texel = {0x40, 0x80, 0xC0, 0xA0};
+    std::vector<uint8_t> out(64);
+    ASSERT_TRUE(encode_texture(texfmt::kRGB565, 1, 1, texel.data(), out.data()));
+    EXPECT_EQ(out[0] << 8 | out[1], 0x4418);  // 01000 100000 11000
+    ASSERT_TRUE(encode_texture(texfmt::kRGB5A3, 1, 1, texel.data(), out.data()));
+    EXPECT_EQ(out[0] << 8 | out[1], 0x548C);  // alpha 5 of 7, then 4-bit r, g, b
+    ASSERT_TRUE(encode_texture(texfmt::kIA4, 1, 1, texel.data(), out.data()));
+    EXPECT_EQ(out[0], 0xA4);
+    ASSERT_TRUE(encode_texture(texfmt::kI4, 1, 1, texel.data(), out.data()));
+    EXPECT_EQ(out[0], 0x40);  // the first texel is the high nibble
+}
+
+// A copy's texels as the TEV shader samples them (see convert() in shaders.cpp).
+TEST(GxTexture, CopyTexelConversionsMatchTheShader) {
+    auto convert = [](int32_t mode, Rgba t) {
+        convert_copy_texel(mode, t.data());
+        return t;
+    };
+    const Rgba c = {0x40, 0x80, 0xC0, 0xA0};
+    // Y = 0.257 r + 0.504 g + 0.098 b + 16 = 115.776
+    EXPECT_EQ(convert(kConvertIntensity, c), (Rgba{116, 116, 116, 116}));
+    EXPECT_EQ(convert(kConvertIntensityAlpha, c), (Rgba{116, 116, 116, 0xA0}));
+    EXPECT_EQ(convert(kConvertIntensity, (Rgba{255, 255, 255, 0})), (Rgba{235, 235, 235, 235}));  // video white
+    EXPECT_EQ(convert(kConvertNone, c), c);
+    EXPECT_EQ(convert(kConvertOpaque, c), (Rgba{0x40, 0x80, 0xC0, 0xFF}));
+    EXPECT_EQ(convert(kConvertRed, c), (Rgba{0x40, 0x40, 0x40, 0x40}));
+    EXPECT_EQ(convert(kConvertRedAlpha, c), (Rgba{0x40, 0x40, 0x40, 0xA0}));
+    EXPECT_EQ(convert(kConvertAlpha, c), (Rgba{0xA0, 0xA0, 0xA0, 0xA0}));
+    EXPECT_EQ(convert(kConvertGreen, c), (Rgba{0x80, 0x80, 0x80, 0x80}));
+    EXPECT_EQ(convert(kConvertBlue, c), (Rgba{0xC0, 0xC0, 0xC0, 0xC0}));
+    EXPECT_EQ(convert(kConvertRG, c), (Rgba{0x40, 0x40, 0x40, 0x80}));
+    EXPECT_EQ(convert(kConvertGB, c), (Rgba{0x80, 0x80, 0x80, 0xC0}));
+    const Rgba z = {0x12, 0x34, 0x56, 0xFF};  // depth 0x123456
+    EXPECT_EQ(convert(kConvertZ16, z), (Rgba{0x34, 0x34, 0x34, 0x12}));
+    EXPECT_EQ(convert(kConvertZ16L, z), (Rgba{0x56, 0x56, 0x56, 0x34}));
 }

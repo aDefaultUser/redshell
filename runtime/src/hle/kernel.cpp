@@ -192,7 +192,10 @@ void Kernel::wait_for_host() {
         host_wake_.wait_for(lock, std::chrono::microseconds(budget * 1'000'000 / kTicksPerSecond), host_work_queued);
     }
     const auto waited = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start);
-    clock_ += std::min(budget, ticks_from_us(static_cast<uint64_t>(waited.count())));
+    // A coarse host timer can oversleep the polling slice. Account for real time
+    // without stepping past the next guest interrupt.
+    clock_ += ticks_from_us(static_cast<uint64_t>(waited.count()));
+    if (!events_.empty()) clock_ = std::min(clock_, events_.begin()->first.when);
     note_progress();
 }
 

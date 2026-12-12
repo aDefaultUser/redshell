@@ -444,15 +444,22 @@ void es_get_data_dir(PpcContext& ctx, Memory& mem) {
 // ---------------------------------------------------------------- SC (SYSCONF)
 
 void sc_init(PpcContext&, Memory&) { System::get().milestone("SCInit"); }
-void sc_language(PpcContext& ctx, Memory&) { return_u32(ctx, 1); }       // English
+// The console's region settings; a European English console without a system.
+void sc_language(PpcContext& ctx, Memory&) {
+    return_u32(ctx, System::active() ? System::get().identity().language : kLanguageEnglish);
+}
+void sc_product_area(PpcContext& ctx, Memory&) {
+    return_s32(ctx, System::active() ? product_area(System::get().identity().area) : product_area("EUR"));
+}
+void sc_game_region(PpcContext& ctx, Memory&) {
+    return_s32(ctx, System::active() ? product_game_region(System::get().identity().game) : product_game_region("EU"));
+}
 
 // Settings from System::Options; the console defaults (50 Hz, 4:3) without a system.
 bool option(bool System::Options::*setting) { return System::active() && System::get().options().*setting; }
 void sc_aspect_ratio(PpcContext& ctx, Memory&) { return_u32(ctx, option(&System::Options::widescreen)); }  // 1: 16:9
 void sc_eurgb60(PpcContext& ctx, Memory&) { return_u32(ctx, option(&System::Options::pal60)); }  // 1: 60 Hz
 void sc_sound_mode(PpcContext& ctx, Memory&) { return_u32(ctx, 1); }     // stereo
-void sc_product_area(PpcContext& ctx, Memory&) { return_s32(ctx, 2); }   // Europe
-void sc_game_region(PpcContext& ctx, Memory&) { return_s32(ctx, 2); }    // Europe
 void sc_screen_saver(PpcContext& ctx, Memory&) { return_u32(ctx, 1); }
 void sc_dpd_sensibility(PpcContext& ctx, Memory&) { return_u32(ctx, 3); }
 void sc_motor_mode(PpcContext& ctx, Memory&) { return_u32(ctx, 1); }

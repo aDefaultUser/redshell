@@ -6,6 +6,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -42,16 +43,31 @@ std::vector<uint8_t> words(std::initializer_list<uint32_t> values) {
     return out;
 }
 
-TEST_F(LoaderTest, CopiesSectionsInsideAClearedBssAndAppliesPatches) {
+// A DOL whose header lists `sections` (text first, then data) and whose body holds `body`.
+std::vector<uint8_t> make_dol(std::span<const GuestSection> sections, const std::vector<uint8_t>& body) {
     std::vector<uint8_t> dol(0x100, 0);
-    const auto text = words({0x38600001, 0x4E800020});  // li r3, 1; blr
+    const auto put = [&dol](size_t at, uint32_t value) {
+        for (int i = 0; i < 4; ++i) dol[at + i] = static_cast<uint8_t>(value >> (24 - 8 * i));
+    };
+    size_t text = 0, data = 7;
+    for (const GuestSection& section : sections) {
+        const size_t slot = section.code ? text++ : data++;
+        put(4 * slot, section.file_offset);
+        put(0x48 + 4 * slot, section.address);
+        put(0x90 + 4 * slot, section.size);
+    }
+    dol.insert(dol.end(), body.begin(), body.end());
+    return dol;
+}
+
+TEST_F(LoaderTest, CopiesSectionsInsideAClearedBssAndAppliesPatches) {
+    std::vector<uint8_t> body = words({0x38600001, 0x4E800020});  // li r3, 1; blr
     const auto data = words({0xCAFEF00D, 0x12345678});
-    dol.insert(dol.end(), text.begin(), text.end());
-    dol.insert(dol.end(), data.begin(), data.end());
-    write(dir / "main.dol", dol);
+    body.insert(body.end(), data.begin(), data.end());
 
     // The BSS range spans the data section, like .sdata inside a real DOL's BSS.
     static constexpr GuestSection kSections[] = {{0x100, 0x80004000, 8, true}, {0x108, 0x80005010, 8, false}};
+    write(dir / "main.dol", make_dol(kSections, body));
     // A word, and a byte patch at an odd address.
     static constexpr GuestPatch kPatches[] = {{0x80004004, 0x60000000, 4}, {0x80005015, 0xAB, 1}};
     // Low-memory patches wait for the boot environment.
@@ -70,6 +86,28 @@ TEST_F(LoaderTest, CopiesSectionsInsideAClearedBssAndAppliesPatches) {
     EXPECT_EQ(mem.read8(0x80001200), 0u);
     apply_boot_patches(mem, layout);
     EXPECT_EQ(mem.read8(0x80001200), 1u);
+}
+
+TEST_F(LoaderTest, RejectsADolLaidOutDifferentlyFromTheLiftedOne) {
+    // RMCP01 and RMCE01 both start their main text at 0x800072C0 but end it elsewhere:
+    // a disc of another region than the lifted one must not boot that code.
+    static constexpr GuestSection kLifted[] = {{0x100, 0x800072C0, 0x10, true}};
+    static constexpr GuestSection kOtherRegion[] = {{0x100, 0x800072C0, 0x0C, true}};
+    const GuestLayout layout{0x80004000, kLifted, 0, 0, {}, {}, {}, {}};
+    write(dir / "main.dol", make_dol(kOtherRegion, std::vector<uint8_t>(0x10, 0)));
+    try {
+        load_guest_image(mem, layout, dir / "main.dol", dir);
+        ADD_FAILURE() << "another region's DOL loaded";
+    } catch (const std::runtime_error& error) {
+        EXPECT_NE(std::string(error.what()).find("is not the DOL that was lifted"), std::string::npos) << error.what();
+    }
+    EXPECT_EQ(mem.read32(0x800072C0), 0u);  // nothing was copied
+
+    write(dir / "main.dol", std::vector<uint8_t>(0x10, 0));  // no header at all
+    EXPECT_THROW(load_guest_image(mem, layout, dir / "main.dol", dir), std::runtime_error);
+    write(dir / "main.dol", make_dol(kLifted, words({1, 2, 3, 4})));
+    load_guest_image(mem, layout, dir / "main.dol", dir);
+    EXPECT_EQ(mem.read32(0x800072CC), 4u);
 }
 
 TEST_F(LoaderTest, KamekImagesAreReadAndItsPatchesSkipped) {

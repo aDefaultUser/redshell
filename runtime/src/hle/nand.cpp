@@ -1,12 +1,19 @@
 #include "hle/nand.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <climits>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <system_error>
 
@@ -18,6 +25,213 @@
 namespace redshell::hle {
 
 namespace fs = std::filesystem;
+
+std::string escape_windows_name(std::string_view guest) {
+    // Device names are reserved with any extension ("NUL.dat") and trailing spaces.
+    static constexpr std::array<std::string_view, 26> kDevices{
+        "CON",  "PRN",  "AUX",  "NUL",  "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6",
+        "COM7", "COM8", "COM9", "LPT0", "LPT1",   "LPT2",    "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"};
+    std::string device(guest.substr(0, guest.find('.')));
+    while (!device.empty() && device.back() == ' ') device.pop_back();
+    for (char& c : device) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    const bool reserved = std::ranges::find(kDevices, device) != kDevices.end();
+
+    std::string host;
+    for (size_t i = 0; i < guest.size(); ++i) {
+        const auto c = static_cast<unsigned char>(guest[i]);
+        const bool last = i + 1 == guest.size();
+        if (c < 0x20 || c >= 0x7F || std::strchr("<>:\"\\|?*%", c) != nullptr || (last && (c == '.' || c == ' ')) ||
+            (i == 0 && reserved)) {
+            char escaped[4];
+            std::snprintf(escaped, sizeof(escaped), "%%%02X", c);
+            host += escaped;
+        } else {
+            host += static_cast<char>(c);
+        }
+    }
+    return host;
+}
+
+std::optional<std::string> unescape_windows_name(std::string_view host) {
+    std::string guest;
+    for (size_t i = 0; i < host.size(); ++i) {
+        if (host[i] != '%') {
+            guest += host[i];
+            continue;
+        }
+        unsigned value = 0;
+        for (size_t digit = i + 1; digit <= i + 2; ++digit) {
+            const char c = digit < host.size() ? host[digit] : '\0';
+            if (!std::isdigit(static_cast<unsigned char>(c)) && (c < 'A' || c > 'F')) return std::nullopt;
+            value = value << 4 | static_cast<unsigned>(c <= '9' ? c - '0' : c - 'A' + 10);
+        }
+        if (value == 0) return std::nullopt;
+        guest += static_cast<char>(value);
+        i += 2;
+    }
+    // Only the canonical spelling names a guest entry, so the mapping is one to one.
+    if (guest.empty() || escape_windows_name(guest) != host) return std::nullopt;
+    return guest;
+}
+
+namespace {
+
+// The components of a normalized absolute guest path. Only '/' separates them: a '\'
+// or a drive-like "C:" is part of a guest name, never host path syntax.
+std::vector<std::string_view> guest_components(std::string_view absolute) {
+    std::vector<std::string_view> parts;
+    size_t start = 0;
+    while (start < absolute.size()) {
+        const size_t end = std::min(absolute.find('/', start), absolute.size());
+        if (end > start) parts.push_back(absolute.substr(start, end - start));
+        start = end + 1;
+    }
+    return parts;
+}
+
+std::string guest_parent(const std::string& absolute) {
+    const size_t slash = absolute.rfind('/');
+    return slash == 0 || slash == std::string::npos ? "/" : absolute.substr(0, slash);
+}
+
+std::string guest_filename(const std::string& absolute) { return absolute.substr(absolute.rfind('/') + 1); }
+
+// Host primitives. An open file is kept as an intptr_t: a POSIX descriptor or a Windows HANDLE.
+#ifdef _WIN32
+
+fs::path host_component(std::string_view guest) { return fs::path(escape_windows_name(guest)); }
+
+std::optional<std::string> guest_component(const fs::path& host) {
+    std::string narrow;
+    for (const wchar_t c : host.native()) {
+        if (c >= 0x80) return std::nullopt;
+        narrow += static_cast<char>(c);
+    }
+    return unescape_windows_name(narrow);
+}
+
+// Every reparse point (symbolic links, junctions, mount points, ...) counts as a link.
+fs::file_type entry_type(const fs::path& path) {
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? fs::file_type::not_found
+                                                                               : fs::file_type::unknown;
+    }
+    if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) return fs::file_type::symlink;
+    if (attributes & FILE_ATTRIBUTE_DIRECTORY) return fs::file_type::directory;
+    return attributes & FILE_ATTRIBUTE_DEVICE ? fs::file_type::character : fs::file_type::regular;
+}
+
+// Opens a regular file without following a reparse point in its last component.
+intptr_t open_file(const fs::path& path, uint8_t access, bool create_new) {
+    const DWORD desired = (access & Nand::kAccessRead ? GENERIC_READ : 0) | (access & Nand::kAccessWrite ? GENERIC_WRITE : 0);
+    // Sharing delete access lets the guest rename or delete a file that is still open.
+    HANDLE file = CreateFileW(path.c_str(), desired, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                              create_new ? CREATE_NEW : OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return -1;
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(file, &info) || GetFileType(file) != FILE_TYPE_DISK ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {
+        CloseHandle(file);
+        return -1;
+    }
+    return reinterpret_cast<intptr_t>(file);
+}
+
+HANDLE handle(intptr_t file) { return reinterpret_cast<HANDLE>(file); }
+
+void close_file(intptr_t file) { CloseHandle(handle(file)); }
+
+int64_t read_file(intptr_t file, std::span<uint8_t> out) {
+    DWORD count = 0;
+    if (!ReadFile(handle(file), out.data(), static_cast<DWORD>(out.size()), &count, nullptr)) return -1;
+    return count;
+}
+
+int64_t write_file(intptr_t file, std::span<const uint8_t> data) {
+    DWORD count = 0;
+    if (!WriteFile(handle(file), data.data(), static_cast<DWORD>(data.size()), &count, nullptr)) return -1;
+    return count;
+}
+
+int64_t seek_file(intptr_t file, int64_t offset, int whence) {
+    LARGE_INTEGER distance{}, position{};
+    distance.QuadPart = offset;
+    const DWORD method = whence == 0 ? FILE_BEGIN : whence == 1 ? FILE_CURRENT : FILE_END;
+    if (!SetFilePointerEx(handle(file), distance, &position, method)) return -1;
+    return position.QuadPart;
+}
+
+int64_t file_size(intptr_t file) {
+    LARGE_INTEGER size{};
+    return GetFileSizeEx(handle(file), &size) ? size.QuadPart : -1;
+}
+
+// Like fs::remove_all, but a reparse point is removed itself, never descended into:
+// a junction below the sandbox must not lead the deletion outside it.
+bool remove_tree(const fs::path& path) {
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) return false;
+    const bool directory = attributes & FILE_ATTRIBUTE_DIRECTORY;
+    if (directory && !(attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        std::vector<fs::path> children;
+        std::error_code error;
+        for (fs::directory_iterator it(path, error), end; !error && it != end; it.increment(error)) {
+            children.push_back(it->path());
+        }
+        if (error || !std::ranges::all_of(children, &remove_tree)) return false;
+    }
+    if (attributes & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(path.c_str(), attributes & ~FILE_ATTRIBUTE_READONLY);
+    return directory ? RemoveDirectoryW(path.c_str()) : DeleteFileW(path.c_str());
+}
+
+#else
+
+fs::path host_component(std::string_view guest) { return fs::path(guest); }
+
+std::optional<std::string> guest_component(const fs::path& host) { return host.string(); }
+
+fs::file_type entry_type(const fs::path& path) {
+    std::error_code error;
+    const fs::file_type type = fs::symlink_status(path, error).type();
+    return error && type != fs::file_type::not_found ? fs::file_type::unknown : type;
+}
+
+intptr_t open_file(const fs::path& path, uint8_t access, bool create_new) {
+    const int mode = access == 3 ? O_RDWR : access == Nand::kAccessWrite ? O_WRONLY : O_RDONLY;
+    const int flags = mode | O_CLOEXEC | O_NOFOLLOW | (create_new ? O_CREAT | O_EXCL : 0);
+    return ::open(path.c_str(), flags, 0644);
+}
+
+void close_file(intptr_t file) { ::close(static_cast<int>(file)); }
+
+int64_t read_file(intptr_t file, std::span<uint8_t> out) { return ::read(static_cast<int>(file), out.data(), out.size()); }
+
+int64_t write_file(intptr_t file, std::span<const uint8_t> data) {
+    return ::write(static_cast<int>(file), data.data(), data.size());
+}
+
+int64_t seek_file(intptr_t file, int64_t offset, int whence) {
+    return ::lseek(static_cast<int>(file), static_cast<off_t>(offset), whence == 0 ? SEEK_SET : whence == 1 ? SEEK_CUR : SEEK_END);
+}
+
+int64_t file_size(intptr_t file) {
+    struct stat st {};
+    return ::fstat(static_cast<int>(file), &st) == 0 ? static_cast<int64_t>(st.st_size) : -1;
+}
+
+// fs::remove_all removes symbolic links themselves and never follows them.
+bool remove_tree(const fs::path& path) {
+    std::error_code error;
+    fs::remove_all(path, error);
+    return !error;
+}
+
+#endif
+
+}  // namespace
 
 Nand::Nand(fs::path root, uint32_t game_code) : root_(std::move(root)) {
     char home[64];
@@ -31,7 +245,7 @@ Nand::Nand(fs::path root, uint32_t game_code) : root_(std::move(root)) {
 }
 
 Nand::~Nand() {
-    for (const auto& [fd, file] : files_) ::close(file.host_fd);
+    for (const auto& [fd, file] : files_) close_file(file.host_file);
 }
 
 int32_t Nand::change_dir(std::string_view path) {
@@ -63,18 +277,20 @@ std::optional<std::string> Nand::absolute(std::string_view path) const {
     return out.empty() ? "/" : out;
 }
 
-fs::path Nand::host_path(const std::string& absolute) const { return root_ / absolute.substr(1); }
+fs::path Nand::host_path(const std::string& absolute) const {
+    fs::path path = root_;
+    for (const std::string_view part : guest_components(absolute)) path /= host_component(part);
+    return path;
+}
 
 fs::file_type Nand::host_type(const std::string& absolute) const {
     // Every component below the root is checked, so a linked directory cannot lead out.
     fs::path at = root_;
     fs::file_type type = fs::file_type::directory;
-    for (const fs::path& part : fs::path(absolute.substr(1))) {
+    for (const std::string_view part : guest_components(absolute)) {
         if (type != fs::file_type::directory) return fs::file_type::not_found;
-        at /= part;
-        std::error_code error;
-        type = fs::symlink_status(at, error).type();
-        if (error && type != fs::file_type::not_found) return fs::file_type::unknown;
+        at /= host_component(part);
+        type = entry_type(at);
         if (type == fs::file_type::symlink) return type;
     }
     return type;
@@ -86,12 +302,11 @@ int32_t Nand::open(std::string_view path, uint8_t access) {
     const fs::file_type kind = host_type(*guest);
     if (kind == fs::file_type::symlink) return kAccess;
     if (kind != fs::file_type::regular) return kNoExists;
-    const int flags = access == 3 ? O_RDWR : access == kAccessWrite ? O_WRONLY : O_RDONLY;
-    const int host_fd = ::open(host_path(*guest).c_str(), flags | O_CLOEXEC | O_NOFOLLOW);
-    if (host_fd < 0) return kAccess;
+    const intptr_t host_file = open_file(host_path(*guest), access, false);
+    if (host_file < 0) return kAccess;
     if (next_fd_ <= 0) next_fd_ = 1;
     const int32_t fd = next_fd_++;
-    files_[fd] = OpenFile{host_fd, *guest, access};
+    files_[fd] = OpenFile{host_file, *guest, access};
     if (std::find(stats_.opened.begin(), stats_.opened.end(), *guest) == stats_.opened.end()) {
         stats_.opened.push_back(*guest);
     }
@@ -101,7 +316,7 @@ int32_t Nand::open(std::string_view path, uint8_t access) {
 int32_t Nand::close(int32_t fd) {
     const auto it = files_.find(fd);
     if (it == files_.end()) return kInvalid;
-    ::close(it->second.host_fd);
+    close_file(it->second.host_file);
     files_.erase(it);
     return kOk;
 }
@@ -110,7 +325,7 @@ int32_t Nand::read(int32_t fd, std::span<uint8_t> out) {
     const auto it = files_.find(fd);
     if (it == files_.end()) return kInvalid;
     if (!(it->second.access & kAccessRead)) return kAccess;
-    const ssize_t count = ::read(it->second.host_fd, out.data(), out.size());
+    const int64_t count = read_file(it->second.host_file, out);
     if (count < 0) return kUnknown;
     stats_.bytes_read += static_cast<uint64_t>(count);
     return static_cast<int32_t>(count);
@@ -120,7 +335,7 @@ int32_t Nand::write(int32_t fd, std::span<const uint8_t> data) {
     const auto it = files_.find(fd);
     if (it == files_.end()) return kInvalid;
     if (!(it->second.access & kAccessWrite)) return kAccess;
-    const ssize_t count = ::write(it->second.host_fd, data.data(), data.size());
+    const int64_t count = write_file(it->second.host_file, data);
     if (count < 0) return kUnknown;
     stats_.bytes_written += static_cast<uint64_t>(count);
     return static_cast<int32_t>(count);
@@ -129,18 +344,17 @@ int32_t Nand::write(int32_t fd, std::span<const uint8_t> data) {
 int32_t Nand::seek(int32_t fd, int32_t offset, int32_t whence) {
     const auto it = files_.find(fd);
     if (it == files_.end() || whence < 0 || whence > 2) return kInvalid;
-    const int host_whence = whence == 0 ? SEEK_SET : whence == 1 ? SEEK_CUR : SEEK_END;
-    const off_t position = ::lseek(it->second.host_fd, offset, host_whence);
+    const int64_t position = seek_file(it->second.host_file, offset, whence);
     return position < 0 || position > INT32_MAX ? kInvalid : static_cast<int32_t>(position);
 }
 
 int32_t Nand::length(int32_t fd, uint32_t* length) const {
     const auto it = files_.find(fd);
     if (it == files_.end()) return kInvalid;
-    // The descriptor, not the path: the file may have been renamed while open.
-    struct stat st {};
-    if (::fstat(it->second.host_fd, &st) != 0 || st.st_size > UINT32_MAX) return kUnknown;
-    *length = static_cast<uint32_t>(st.st_size);
+    // The open file, not the path: it may have been renamed while open.
+    const int64_t size = file_size(it->second.host_file);
+    if (size < 0 || size > UINT32_MAX) return kUnknown;
+    *length = static_cast<uint32_t>(size);
     return kOk;
 }
 
@@ -150,10 +364,10 @@ int32_t Nand::create(std::string_view path) {
     const fs::file_type kind = host_type(*guest);
     if (kind == fs::file_type::symlink) return kAccess;
     if (kind != fs::file_type::not_found) return kExists;
-    if (host_type(fs::path(*guest).parent_path().string()) != fs::file_type::directory) return kNoExists;
-    const int fd = ::open(host_path(*guest).c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0644);
-    if (fd < 0) return kAccess;
-    ::close(fd);
+    if (host_type(guest_parent(*guest)) != fs::file_type::directory) return kNoExists;
+    const intptr_t host_file = open_file(host_path(*guest), kAccessWrite, true);
+    if (host_file < 0) return kAccess;
+    close_file(host_file);
     stats_.created.push_back(*guest);
     return kOk;
 }
@@ -164,7 +378,7 @@ int32_t Nand::create_dir(std::string_view path) {
     const fs::file_type kind = host_type(*guest);
     if (kind == fs::file_type::symlink) return kAccess;
     if (kind != fs::file_type::not_found) return kExists;
-    if (host_type(fs::path(*guest).parent_path().string()) != fs::file_type::directory) return kNoExists;
+    if (host_type(guest_parent(*guest)) != fs::file_type::directory) return kNoExists;
     std::error_code error;
     fs::create_directory(host_path(*guest), error);
     if (error) return kAccess;
@@ -178,9 +392,7 @@ int32_t Nand::remove(std::string_view path) {
     const fs::file_type kind = host_type(*guest);
     if (kind == fs::file_type::symlink) return kAccess;
     if (kind == fs::file_type::not_found) return kNoExists;
-    std::error_code error;
-    fs::remove_all(host_path(*guest), error);
-    return error ? kAccess : kOk;
+    return remove_tree(host_path(*guest)) ? kOk : kAccess;
 }
 
 int32_t Nand::rename_host(const std::string& from, const std::string& to) {
@@ -194,7 +406,7 @@ int32_t Nand::rename_host(const std::string& from, const std::string& to) {
     const fs::file_type to_kind = host_type(to);
     if (to_kind == fs::file_type::symlink) return kAccess;
     if (to_kind != fs::file_type::not_found) return kExists;
-    if (host_type(fs::path(to).parent_path().string()) != fs::file_type::directory) return kNoExists;
+    if (host_type(guest_parent(to)) != fs::file_type::directory) return kNoExists;
     std::error_code error;
     fs::rename(host_path(from), host_path(to), error);
     return error ? kAccess : kOk;
@@ -207,7 +419,7 @@ int32_t Nand::move(std::string_view path, std::string_view destination_dir) {
     const fs::file_type dir_kind = host_type(*to_dir);
     if (dir_kind == fs::file_type::symlink) return kAccess;
     if (dir_kind != fs::file_type::directory) return kNoExists;
-    const std::string name = fs::path(*from).filename().string();
+    const std::string name = guest_filename(*from);
     const std::string to = *to_dir == "/" ? "/" + name : *to_dir + "/" + name;
     if (to.size() >= kMaxPath) return kInvalid;
     return rename_host(*from, to);
@@ -241,11 +453,12 @@ int32_t Nand::read_dir(std::string_view path, std::vector<std::string>* names) c
     std::error_code error;
     for (fs::directory_iterator it(host_path(*guest), error), end; !error && it != end; it.increment(error)) {
         // Like every other lookup, entries that are links (or anything but files and
-        // directories) do not exist inside the sandbox.
-        const fs::file_type type = it->symlink_status(error).type();
-        if (type == fs::file_type::regular || type == fs::file_type::directory) {
-            names->push_back(it->path().filename().string());
-        }
+        // directories), or whose host names no guest name maps to, do not exist inside
+        // the sandbox.
+        const fs::file_type type = entry_type(it->path());
+        if (type == fs::file_type::unknown) return kUnknown;
+        if (type != fs::file_type::regular && type != fs::file_type::directory) continue;
+        if (auto name = guest_component(it->path().filename())) names->push_back(std::move(*name));
     }
     if (error) return kUnknown;
     std::sort(names->begin(), names->end());

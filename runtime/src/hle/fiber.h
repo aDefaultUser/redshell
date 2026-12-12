@@ -1,10 +1,9 @@
 #pragma once
 
-// Cooperative host fibers (POSIX ucontext). Each guest OSThread runs on its own
-// fiber, so a thread that blocks inside an HLE call keeps its host call chain
-// (the lifted guest frames) intact until it is resumed.
-
-#include <ucontext.h>
+// Cooperative host fibers. Each guest OSThread runs on its own fiber, so a thread that
+// blocks inside an HLE call keeps its host call chain (the lifted guest frames) intact
+// until it is resumed. Windows uses native fibers; elsewhere a small stack switch saves
+// the callee-saved registers and the floating-point control state (x86-64 and AArch64).
 
 #include <cstddef>
 #include <exception>
@@ -34,13 +33,16 @@ public:
     std::exception_ptr take_exception() { return std::exchange(exception_, nullptr); }
 
 private:
-    static void entry(int low, int high);
+    static void run(Fiber* self);
 
-    ucontext_t context_{};
+    // The saved stack pointer while suspended, or the native fiber handle on Windows.
+    void* context_ = nullptr;
     std::function<void()> body_;
     void* stack_ = nullptr;
     size_t stack_bytes_ = 0;
     Fiber* resumer_ = nullptr;
+    // Windows: this root fiber converted its thread, and converts it back when destroyed.
+    [[maybe_unused]] bool converted_thread_ = false;
     bool finished_ = false;
     std::exception_ptr exception_;
 };

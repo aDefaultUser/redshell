@@ -5,15 +5,17 @@
 // --interpolated-shot saves the frame halfway between the last two the game rendered,
 // as redshell_play's frame interpolation shows it. --af, --msaa and --no-copy-filter
 // turn on redshell_play's picture enhancements (off here, so frames match the console).
+// --efb-readback also writes texture copies to guest memory, for games that read them.
 //
 //   redshell_boot --extracted build/extracted --generated build/generated
 //                 [--mod-dir DIR] [--nand-dir build/nand] [--keys-bin keys/keys.bin]
 //                 [--riivolution XML [--riivolution-root DIR] [--riivolution-choice OPTION=CHOICE]...]
 //                 [--frames N] [--trace]
-//                 [--render] [--scale 1-4] [--af 1-16] [--msaa 1|2|4] [--no-copy-filter]
+//                 [--render] [--scale 1-4] [--af 1-16] [--msaa 1|2|4] [--no-copy-filter] [--efb-readback]
 //                 [--60hz] [--widescreen]
 //                 [--screenshot FRAME:PATH.png]... [--interpolated-shot FRAME:PATH.png]...
-//                 [--press FIRST-LAST:BUTTON]... [--controller gc|wiimote|both] [--dump-wav PATH.wav]
+//                 [--press [P1-4:]FIRST-LAST:BUTTON[+BUTTON]]... [--controller gc|wiimote|both]
+//                 [--players 1-4] [--dump-wav PATH.wav]
 
 #include <cerrno>
 #include <chrono>
@@ -57,10 +59,10 @@ struct Arguments {
         "%s\nusage: redshell_boot --extracted DIR --generated DIR [--mod-dir DIR] [--nand-dir DIR] [--keys-bin PATH]\n"
         "                     [--riivolution XML [--riivolution-root DIR] [--riivolution-choice OPTION=CHOICE]...]\n"
         "                     [--frames N] [--watchdog SECONDS] [--trace] [--render] [--scale 1-4]\n"
-        "                     [--af 1-16] [--msaa 1|2|4] [--no-copy-filter]\n"
+        "                     [--af 1-16] [--msaa 1|2|4] [--no-copy-filter] [--efb-readback]\n"
         "                     [--60hz] [--widescreen] [--screenshot FRAME:PATH.png]...\n"
-        "                     [--interpolated-shot FRAME:PATH.png]... [--press FIRST-LAST:BUTTON[+BUTTON]]...\n"
-        "                     [--controller gc|wiimote|both] [--dump-wav PATH.wav]\n",
+        "                     [--interpolated-shot FRAME:PATH.png]... [--press [P1-4:]FIRST-LAST:BUTTON[+BUTTON]]...\n"
+        "                     [--controller gc|wiimote|both] [--players 1-4] [--dump-wav PATH.wav]\n",
         message.c_str());
     std::exit(2);
 }
@@ -125,6 +127,8 @@ Arguments parse(int argc, char** argv) {
             }
         } else if (flag == "--no-copy-filter") {
             args.enhancements.copy_filter = false;
+        } else if (flag == "--efb-readback") {
+            args.enhancements.copy_readback = true;
         } else if (flag == "--60hz") {
             args.options.pal60 = true;
         } else if (flag == "--widescreen") {
@@ -141,6 +145,10 @@ Arguments parse(int argc, char** argv) {
             const auto mode = parse_controller_mode(value());
             if (!mode) usage("--controller must be gc, wiimote or both");
             args.options.controllers = *mode;
+        } else if (flag == "--players") {
+            const auto players = parse_player(value());
+            if (!players) usage("--players must be 1 to 4");
+            args.options.players = *players + 1;
         } else if (flag == "--dump-wav") {
             args.wav = value();
         } else {
@@ -150,6 +158,10 @@ Arguments parse(int argc, char** argv) {
     if (args.options.extracted.empty() || args.options.generated.empty()) usage("--extracted and --generated are required");
     if ((!args.screenshots.empty() || !args.interpolated_shots.empty()) && !args.render) {
         usage("--screenshot and --interpolated-shot need --render");
+    }
+    if (args.enhancements.copy_readback && !args.render) usage("--efb-readback needs --render");
+    if (const std::string why = tools::check_press_players(args.presses, args.options.players); !why.empty()) {
+        usage(why);
     }
     return args;
 }
@@ -195,7 +207,9 @@ int main(int argc, char** argv) {
         system.audio().sink = [&wav](std::span<const int16_t> stereo) { wav.write(stereo); };
     }
     system.vi().host_retrace = [&](uint32_t retrace) {
-        system.input().host = scripted_state(args.presses, retrace);
+        for (uint32_t player = 0; player < args.options.players; ++player) {
+            system.input().host[player] = scripted_state(args.presses, retrace, player);
+        }
         for (const tools::Screenshot& shot : args.screenshots) {
             if (shot.frame == retrace && renderer) tools::save_screenshot(*renderer, shot.path, retrace);
         }
@@ -219,7 +233,7 @@ int main(int argc, char** argv) {
     if (wav.is_open()) {
         const uint64_t frames = wav.frames();
         const bool written = wav.close();
-        std::printf("WAV: %s, %llu frames (%.2f s at %u Hz, stereo)%s\n", args.wav.c_str(),
+        std::printf("WAV: %s, %llu frames (%.2f s at %u Hz, stereo)%s\n", args.wav.string().c_str(),
                     static_cast<unsigned long long>(frames), static_cast<double>(frames) / kAxSampleRate, kAxSampleRate,
                     written ? "" : " - write failed");
     }

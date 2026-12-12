@@ -50,10 +50,18 @@ System::System(Memory& mem, const GuestLayout& layout, LoadedImage image, const 
       options_(std::move(options)),
       dvd_(make_vfs(options_), read_fst(options_)),
       nand_(options_.nand_dir, env.title_id_low),
-      identity_(load_console_identity(options_.nand_dir)),
+      identity_(load_console_identity(options_.nand_dir, env.game_id.size() > 3 ? env.game_id[3] : 'P')),
       es_(load_keys(options_.keys_bin)) {
     if (g_system != nullptr) throw std::logic_error("only one System may exist at a time");
-    wii_number_ = seed_wc24_files(options_.nand_dir, es_.has_keys() ? es_.keys()->ng_id : identity_.device_id);
+    if (identity_.region_mismatch) {
+        log("the NAND's setting.txt is for a %s console, not %s; keeping its settings", identity_.area.c_str(),
+            env.game_id.c_str());
+    }
+    const int32_t area = product_area(identity_.area);
+    // The Wii number carries a three-bit area. Keep the PAL default for unknown settings.
+    const uint8_t wc24_area = area >= 0 && area < 8 ? static_cast<uint8_t>(area) : 2;
+    const uint32_t device_id = es_.has_keys() ? es_.keys()->ng_id : identity_.device_id;
+    wii_number_ = seed_wc24_files(options_.nand_dir, device_id, wc24_area);
     // What the IPL leaves in low memory: setting.txt for SC and the Wii number for NWC24.
     mem_.copy_in(kSettingTxtAddress, encode_setting_txt(identity_));
     mem_.write32(kLowNwc24UserId, static_cast<uint32_t>(wii_number_ >> 32));
@@ -61,6 +69,7 @@ System::System(Memory& mem, const GuestLayout& layout, LoadedImage image, const 
     net_ = std::make_unique<Net>(mem_, identity_.mac);
     vi_.tv_format = env.tv_format;
     input_.mode = options_.controllers;
+    input_.players = std::clamp(options_.players, 1u, kMaxPlayers);
     g_system = this;
     if (layout_.wwfc != nullptr) set_dispatch_fallback(&wwfc_handoff);
 }

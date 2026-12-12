@@ -5,23 +5,6 @@
 namespace redshell::gx {
 namespace {
 
-struct Tile {
-    uint32_t width, height, bytes;
-};
-
-Tile tile_of(uint32_t format) {
-    switch (format) {
-        case texfmt::kI4:
-        case texfmt::kC4:
-        case texfmt::kCMPR: return {8, 8, 32};
-        case texfmt::kI8:
-        case texfmt::kIA4:
-        case texfmt::kC8: return {8, 4, 32};
-        case texfmt::kRGBA8: return {4, 4, 64};
-        default: return {4, 4, 32};  // IA8, RGB565, RGB5A3, C14X2
-    }
-}
-
 uint16_t be16(const uint8_t* p) { return static_cast<uint16_t>(p[0] << 8 | p[1]); }
 
 void put(uint8_t* p, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
@@ -78,6 +61,19 @@ void decode_cmpr_block(const uint8_t* src, uint8_t* dst, uint32_t stride, uint32
 
 }  // namespace
 
+TextureTile texture_tile(uint32_t format) {
+    switch (format) {
+        case texfmt::kI4:
+        case texfmt::kC4:
+        case texfmt::kCMPR: return {8, 8, 32};
+        case texfmt::kI8:
+        case texfmt::kIA4:
+        case texfmt::kC8: return {8, 4, 32};
+        case texfmt::kRGBA8: return {4, 4, 64};
+        default: return {4, 4, 32};  // IA8, RGB565, RGB5A3, C14X2
+    }
+}
+
 bool is_valid_texture_format(uint32_t format) {
     return format <= texfmt::kRGBA8 || format == texfmt::kC4 || format == texfmt::kC8 || format == texfmt::kC14X2 ||
            format == texfmt::kCMPR;
@@ -97,13 +93,13 @@ uint32_t palette_entries(uint32_t format) {
 }
 
 uint32_t texture_byte_size(uint32_t format, uint32_t width, uint32_t height) {
-    const Tile tile = tile_of(format);
+    const TextureTile tile = texture_tile(format);
     return ((width + tile.width - 1) / tile.width) * ((height + tile.height - 1) / tile.height) * tile.bytes;
 }
 
 void decode_texture(uint32_t format, uint32_t width, uint32_t height, const uint8_t* src, const uint8_t* tlut,
                     uint32_t tlut_format, uint8_t* dst) {
-    const Tile tile = tile_of(format);
+    const TextureTile tile = texture_tile(format);
     const uint32_t stride = width * 4;
     const uint32_t tiles_x = (width + tile.width - 1) / tile.width;
     const uint32_t tiles_y = (height + tile.height - 1) / tile.height;
@@ -165,6 +161,86 @@ void decode_texture(uint32_t format, uint32_t width, uint32_t height, const uint
             }
         }
     }
+}
+
+uint32_t copy_texture_format(uint32_t copy_format) {
+    switch (copy_format) {
+        case 0: return texfmt::kI4;  // I4, R4, Z4
+        case 1:                      // I8, Z8
+        case 7:                      // A8
+        case 8:                      // R8, Z8
+        case 9:                      // G8, Z8M
+        case 10: return texfmt::kI8;  // B8, Z8L
+        case 2: return texfmt::kIA4;  // IA4, RA4
+        case 3:                       // IA8, RA8, Z16
+        case 11:                      // RG8
+        case 12: return texfmt::kIA8;  // GB8, Z16L
+        case 4: return texfmt::kRGB565;
+        case 5: return texfmt::kRGB5A3;
+        case 6: return texfmt::kRGBA8;  // RGBA8, Z24X8
+        default: return UINT32_MAX;
+    }
+}
+
+bool encode_texture(uint32_t format, uint32_t width, uint32_t height, const uint8_t* src, uint8_t* dst) {
+    switch (format) {
+        case texfmt::kI4:
+        case texfmt::kI8:
+        case texfmt::kIA4:
+        case texfmt::kIA8:
+        case texfmt::kRGB565:
+        case texfmt::kRGB5A3:
+        case texfmt::kRGBA8: break;
+        default: return false;
+    }
+    const TextureTile tile = texture_tile(format);
+    const uint32_t tiles_x = (width + tile.width - 1) / tile.width;
+    const uint32_t tiles_y = (height + tile.height - 1) / tile.height;
+    std::memset(dst, 0, size_t{tiles_x} * tiles_y * tile.bytes);
+    for (uint32_t ty = 0; ty < tiles_y; ++ty) {
+        for (uint32_t tx = 0; tx < tiles_x; ++tx) {
+            uint8_t* block = dst + (ty * tiles_x + tx) * tile.bytes;
+            for (uint32_t py = 0; py < tile.height; ++py) {
+                const uint32_t y = ty * tile.height + py;
+                for (uint32_t px = 0; px < tile.width; ++px) {
+                    const uint32_t x = tx * tile.width + px;
+                    if (x >= width || y >= height) continue;
+                    const uint8_t* t = src + (size_t{y} * width + x) * 4;
+                    const uint32_t r = t[0], g = t[1], b = t[2], a = t[3];
+                    const uint32_t i = py * tile.width + px;  // texel index within the tile
+                    switch (format) {
+                        case texfmt::kI4: block[i / 2] |= static_cast<uint8_t>((r >> 4) << (i % 2 ? 0 : 4)); break;
+                        case texfmt::kI8: block[i] = static_cast<uint8_t>(r); break;
+                        case texfmt::kIA4: block[i] = static_cast<uint8_t>((a >> 4) << 4 | r >> 4); break;
+                        case texfmt::kIA8:
+                            block[2 * i] = static_cast<uint8_t>(a);
+                            block[2 * i + 1] = static_cast<uint8_t>(r);
+                            break;
+                        case texfmt::kRGBA8:
+                            block[2 * i] = static_cast<uint8_t>(a);
+                            block[2 * i + 1] = static_cast<uint8_t>(r);
+                            block[32 + 2 * i] = static_cast<uint8_t>(g);
+                            block[32 + 2 * i + 1] = static_cast<uint8_t>(b);
+                            break;
+                        default: {
+                            uint32_t v;
+                            if (format == texfmt::kRGB565) {
+                                v = (r >> 3) << 11 | (g >> 2) << 5 | b >> 3;
+                            } else if (a >> 5 == 7) {  // RGB5A3: three alpha bits all set store as opaque RGB555
+                                v = 0x8000 | (r >> 3) << 10 | (g >> 3) << 5 | b >> 3;
+                            } else {
+                                v = (a >> 5) << 12 | (r >> 4) << 8 | (g >> 4) << 4 | b >> 4;
+                            }
+                            block[2 * i] = static_cast<uint8_t>(v >> 8);
+                            block[2 * i + 1] = static_cast<uint8_t>(v);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return true;
 }
 
 }  // namespace redshell::gx

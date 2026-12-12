@@ -443,7 +443,9 @@ layout(push_constant) uniform Copy {
                     // y: half; z: gamma; w: clamp
     ivec4 filter0;  // vertical filter coefficients 0-3 (sum 64)
     ivec4 filter1;  // coefficients 4-6, w: output lines
-    ivec4 scale;    // x: target pixels per GX pixel (the internal resolution scale)
+    ivec4 scale;    // x: target pixels per GX pixel (the internal resolution scale);
+                    // y, z: EFB pixels per output pixel (0 as 1) and the offset of the
+                    // one read (native resolution copies of a scaled EFB read its centers)
 } pc;
 layout(location = 0) out vec4 o_color;
 
@@ -510,12 +512,13 @@ void main() {
         return;
     }
     vec4 c;
+    int step = max(pc.scale.y, 1);
     if (pc.mode.y != 0) {
-        ivec2 s = pc.rect.xy + 2 * o;
-        c = (load(s.x, s.y) + load(s.x + 1, s.y) + load(s.x, s.y + 1) + load(s.x + 1, s.y + 1)) * 0.25;
+        ivec2 s = pc.rect.xy + 2 * step * o + pc.scale.z;
+        c = (load(s.x, s.y) + load(s.x + step, s.y) + load(s.x, s.y + step) + load(s.x + step, s.y + step)) * 0.25;
     } else {
-        int x = pc.rect.x + o.x;
-        int y = pc.rect.y + (o.y * pc.rect.w) / pc.filter1.w;
+        int x = pc.rect.x + o.x * step + pc.scale.z;
+        int y = pc.rect.y + (o.y * step * pc.rect.w) / pc.filter1.w + pc.scale.z;
         if (pc.mode.x == 1) {
             c = load(x, y);
         } else {

@@ -1,13 +1,14 @@
 //! Lift manifest: which modules to load, where to pin them, optional symbols,
 //! and binary patches layered on top (the hook for offline Kamek/Pulsar code).
 
+use crate::region::Region;
 use crate::{Error, Result};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::path::{Path, PathBuf};
 
-/// Load address of `StaticR.rel` in the PAL (RMCP01) build.
+/// Load address of `StaticR.rel` in the PAL (RMCP01) build (see `Region::staticr_base`).
 pub const STATICR_PAL_BASE: u32 = 0x805102E0;
-/// StaticR BSS address used by doldecomp/mkw for RMCP01, so decomp symbols line up.
+/// StaticR BSS address in the PAL build, as doldecomp/mkw uses, so decomp symbols line up.
 pub const STATICR_PAL_BSS: u32 = 0x809BD6E0;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -15,6 +16,9 @@ pub struct Manifest {
     /// Directory that relative paths resolve against.
     #[serde(skip)]
     pub root: PathBuf,
+    /// The retail disc the image comes from, when known; payloads for another build are refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<Region>,
     pub dol: ModuleFile,
     #[serde(default)]
     pub rels: Vec<RelModule>,
@@ -51,7 +55,7 @@ pub struct KamekModule {
     /// A Kamek v2 binary or a Pulsar container with one binary per region.
     pub path: PathBuf,
     #[serde(default)]
-    pub region: crate::kamek::Region,
+    pub region: Region,
     /// Pinned load address (32-byte aligned). By default, where Pulsar's loader places
     /// the module on a console for the region (allocated from `heap`), else a static
     /// reservation at the top of MEM1.
@@ -188,6 +192,7 @@ impl Manifest {
     pub fn for_extracted_dir(root: &Path, rel_base: u32) -> Self {
         Self {
             root: root.to_path_buf(),
+            region: None,
             dol: ModuleFile { path: "sys/main.dol".into(), symbols: None },
             rels: vec![RelModule { path: "files/rel/StaticR.rel".into(), base: rel_base, bss: None, symbols: None }],
             patches: Vec::new(),

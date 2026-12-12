@@ -12,6 +12,10 @@
 // With interpolation enabled every frame (the commands up to a display copy) is also
 // recorded, and render_interpolated() replays the newest one with its 3D draws moved
 // part of the way from the previous frame (see interpolator.h).
+//
+// Texture copies stay on the GPU: guest memory at their destination only gets a marker
+// that later texture loads recognize. With RenderOptions::copy_readback they are also
+// written there in their texture format, for games that read them on the CPU.
 
 #include <vulkan/vulkan.h>
 
@@ -35,6 +39,9 @@ struct RenderOptions {
     uint32_t anisotropy = 1;  // anisotropic filtering of mipmapped textures (1: off), up to the device's limit
     uint32_t msaa = 1;        // EFB samples per pixel: 1, 2 or 4 (lowered to what the device supports)
     bool copy_filter = true;  // above 1x, display copies keep the copy filter's vertical (deflicker) blur
+    // Texture copies (GXCopyTex) also write their texels, at 1x, to guest memory as the
+    // console does. Each one waits for the GPU, so this is off unless a game needs it.
+    bool copy_readback = false;
 };
 
 class VkRenderer final : public Backend {
@@ -49,6 +56,7 @@ public:
         uint64_t texture_formats[16] = {};  // decodes per GX texture format
         uint64_t efb_copies = 0;
         uint64_t efb_copy_samples = 0;  // texture lookups served by an EFB copy
+        uint64_t copy_readbacks = 0;    // texture copies written to guest memory
         uint64_t display_copies = 0;
         uint64_t format_changes = 0;  // EFB contents reinterpreted between RGB8 and RGBA6
         uint64_t submits = 0;
@@ -56,6 +64,7 @@ public:
         uint64_t recorded_frames = 0;       // frames complete for interpolation
         uint64_t interpolated_frames = 0;   // replays by render_interpolated()
         uint64_t interpolated_draws = 0;    // draws those replays moved
+        uint64_t preserved_starts = 0;      // frames whose EFB beyond the starting clear was kept
     };
 
     // `scale` (1-4) multiplies the EFB and display resolution.
@@ -161,6 +170,12 @@ private:
         // The recording (recording_serial_) that last sampled it from an earlier frame: a
         // replay of it samples this image, so copies made meanwhile go to a new one.
         uint64_t pinned_serial = 0;
+        // Written back to guest memory (copy_readback): instead of the marker, the hash of
+        // the tile rows written, `stride` bytes apart (rows outside RAM were skipped).
+        bool written_back = false;
+        uint32_t row_bytes = 0, rows = 0, stride = 0;
+        uint64_t hash = 0;
+        uint64_t checked_frame = 0;  // the hash matched as of this frame
     };
     struct Binding {
         VkImageView view;
@@ -199,6 +214,8 @@ private:
         uint32_t lines = 0;              // display copies: external frame buffer lines
         uint32_t out_w = 0, out_h = 0;   // texture copies: the texture size
         int32_t convert = kConvertNone;  // texture copies: how the texture is sampled
+        uint32_t format = 0;             // texture copies: the copy format
+        uint32_t stride = 0;             // texture copies: bytes from one row of tiles to the next
         bool clear_color = false, clear_alpha = false, clear_depth = false, no_alpha = false;
         uint8_t clear_rgba[4] = {};
         float clear_z = 0;
@@ -247,6 +264,15 @@ private:
         // the copied rectangle (608x456 of a 640x480 viewport, say) is drawn over again,
         // but nothing shows it.
         CopyCommand start;
+        // The EFB beyond what `start` cleared, kept for replays when the frame reads it
+        // (see preserve_start()): an index into starts_, or -1, and the target pixel
+        // rectangles kept (the whole EFB when `start` did not clear it all).
+        int32_t start_snapshot = -1;
+        std::array<VkRect2D, 4> start_rects{};
+        uint32_t start_rect_count = 0;
+        // Replays need the EFB as the frame began beyond `start`'s clear: it cleared less
+        // than color, alpha and depth, or a copy the replays redo reads outside it.
+        bool needs_start = false;
         bool valid = false;
         uint64_t read_serial = 0;  // the last submission that drew from its vertex chunks
     };
@@ -318,6 +344,21 @@ private:
     int32_t mark_copy_sampled(uint32_t address);
     // Ends the current recording at `display`, its display copy, and starts the next one.
     void finish_recording(const CopyCommand& display);
+    // Whether replays of `r` read EFB contents its starting clear did not set.
+    bool reads_beyond_start(const Recording& r) const;
+    // The target pixel rectangles of the EFB a frame starting at `start` did not clear.
+    uint32_t start_rects(const CopyCommand& start, std::array<VkRect2D, 4>& rects) const;
+    // Copies the guest EFB's color and depth in `r.start_rects` into a snapshot, as the
+    // frame `r` begins; replays of it copy them back into the replay EFB.
+    void preserve_start(Recording& r);
+    void restore_start(const Recording& r);
+    // Texture copy readback: renders `c` again at 1x and reads it into readback_buffer_
+    // (before its clear), then once the GPU has finished, writes it to guest memory.
+    bool record_readback(const CopyCommand& c, const CopyParams& params);
+    void write_back(const CopyCommand& c, EfbCopy& target);
+    // Whether the guest has left the destination of `copy` (at `address`) alone.
+    bool copy_intact(EfbCopy& copy, uint32_t address);
+    uint64_t written_hash(const EfbCopy& copy, uint32_t address) const;
     VkRect2D scaled(int32_t x, int32_t y, uint32_t w, uint32_t h) const;
 
     void begin_frame();
@@ -344,6 +385,18 @@ private:
     VkCommandPool pool_ = VK_NULL_HANDLE;
 
     Efb efb_, replay_efb_;
+    // The EFB beyond the starting clears of the two newest recordings (by their serial's
+    // parity), multisampled like it; made when a frame first needs one.
+    struct StartSnapshot {
+        Image color, depth;
+    };
+    std::array<StartSnapshot, 2> starts_;
+    // Recordings left that keep their start, counting down from the last that needed it.
+    uint32_t preserve_frames_ = 0;
+    // Texture copy readback: a 1x copy target and the host buffer it is read into.
+    Image readback_image_;
+    Buffer readback_buffer_;
+    std::vector<uint8_t> readback_texels_, readback_tiles_;
     Efb* target_ = &efb_;  // where draws and copies go: the guest's EFB, or the replay one
     Image display_, dummy_;
     VkRenderPass render_pass_ = VK_NULL_HANDLE;

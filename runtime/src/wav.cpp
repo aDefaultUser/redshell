@@ -42,7 +42,11 @@ bool WavWriter::open(const std::filesystem::path& path, uint32_t sample_rate, ui
         if (error) *error = "a WAV file needs at least one channel and a nonzero sample rate";
         return false;
     }
+#ifdef _WIN32
+    file_ = _wfopen(path.c_str(), L"wb");
+#else
     file_ = std::fopen(path.c_str(), "wb");
+#endif
     if (file_ == nullptr) {
         if (error) *error = "cannot create " + path.string();
         return false;

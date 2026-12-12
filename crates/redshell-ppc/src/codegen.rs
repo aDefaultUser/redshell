@@ -630,13 +630,14 @@ impl Lifter<'_> {
             }
             Lfd | Lfdu => fstmt(ea_d(a, ins.simm()), ins.opcode() == Lfdu, &format!("{} = mem.read_f64(EA);", f0(d))),
             Lfdx | Lfdux => fstmt(ea_x(a, b), ins.opcode() == Lfdux, &format!("{} = mem.read_f64(EA);", f0(d))),
+            // stfs truncates to single precision instead of rounding.
             Stfs | Stfsu => fstmt(
                 ea_d(a, ins.simm()),
                 ins.opcode() == Stfsu,
-                &format!("mem.write_f32(EA, static_cast<float>({}));", f0(d)),
+                &format!("mem.write32(EA, single_store_bits({}));", f0(d)),
             ),
             Stfsx | Stfsux => {
-                fstmt(ea_x(a, b), ins.opcode() == Stfsux, &format!("mem.write_f32(EA, static_cast<float>({}));", f0(d)))
+                fstmt(ea_x(a, b), ins.opcode() == Stfsux, &format!("mem.write32(EA, single_store_bits({}));", f0(d)))
             }
             Stfd | Stfdu => {
                 fstmt(ea_d(a, ins.simm()), ins.opcode() == Stfdu, &format!("mem.write_f64(EA, {});", f0(d)))
@@ -738,7 +739,7 @@ impl Lifter<'_> {
                 format!("{} >= 0.0 ? {} : {}", f1(a), f1(c), f1(b)),
             ),
             PsRes => pair_single(format!("fres({})", f0(b)), format!("fres({})", f1(b))),
-            PsRsqrte => pair_single(format!("frsqrte({})", f0(b)), format!("frsqrte({})", f1(b))),
+            PsRsqrte => pair(format!("ps_rsqrte({})", f0(b)), format!("ps_rsqrte({})", f1(b))),
             PsMr => pair(f0(b), f1(b)),
             PsNeg => pair(format!("-{}", f0(b)), format!("-{}", f1(b))),
             PsAbs => pair(format!("std::fabs({})", f0(b)), format!("std::fabs({})", f1(b))),
@@ -1056,6 +1057,16 @@ mod tests {
         assert_eq!(lift_one(0xA863_0002), "ctx.r[3] = extsh(mem.read16(ctx.r[3] + 2));"); // lha
         assert_eq!(lift_one(0x7C60_242C), "ctx.r[3] = bswap32(mem.read32(ctx.r[4]));"); // lwbrx r3, 0, r4
         assert_eq!(lift_one(0xC023_0008), "ctx.f[1].load_single(mem.read_f32(ctx.r[3] + 8));"); // lfs
+        assert_eq!(lift_one(0xD023_0008), "mem.write32(ctx.r[3] + 8, single_store_bits(ctx.f[1].ps0));"); // stfs
+        assert_eq!(
+            lift_one(0xD423_FFFC), // stfsu f1, -4(r3)
+            "{ const uint32_t ea = ctx.r[3] - 4; mem.write32(ea, single_store_bits(ctx.f[1].ps0)); ctx.r[3] = ea; }"
+        );
+        assert_eq!(lift_one(0x7C23_252E), "mem.write32(ctx.r[3] + ctx.r[4], single_store_bits(ctx.f[1].ps0));"); // stfsx
+        assert_eq!(
+            lift_one(0x7C23_256E), // stfsux f1, r3, r4
+            "{ const uint32_t ea = ctx.r[3] + ctx.r[4]; mem.write32(ea, single_store_bits(ctx.f[1].ps0)); ctx.r[3] = ea; }"
+        );
         assert_eq!(lift_one(0xBF61_000C), "stmw(ctx, mem, ctx.r[1] + 12, 27);");
         assert_eq!(lift_one(0x7C00_1FEC), "dcbz(mem, ctx.r[3]);"); // dcbz r0, r3
         assert_eq!(lift_one(0x7C00_18AC), ";"); // dcbf: no effect on flat memory
@@ -1078,6 +1089,13 @@ mod tests {
             lift_one(0x1022_2156), // ps_sum1 f1, f2, f5, f4
             "ctx.f[1].set_pair(ctx.f[5].ps0, round_single(ctx.f[2].ps0 + ctx.f[4].ps1));"
         );
+        assert_eq!(
+            lift_one(0x1020_1034), // ps_rsqrte f1, f2
+            "ctx.f[1].set_pair(ps_rsqrte(ctx.f[2].ps0), ps_rsqrte(ctx.f[2].ps1));"
+        );
+        assert_eq!(lift_one(0x1020_1030), "ctx.f[1].set_pair_single(fres(ctx.f[2].ps0), fres(ctx.f[2].ps1));"); // ps_res
+        assert_eq!(lift_one(0xEC20_1030), "ctx.f[1].set_single(fres(ctx.f[2].ps0));"); // fres f1, f2
+        assert_eq!(lift_one(0xFC20_1034), "ctx.f[1].ps0 = frsqrte(ctx.f[2].ps0);"); // frsqrte f1, f2
         assert_eq!(lift_one(0x7C70_E3A6), "ctx.gqr[0] = ctx.r[3];"); // mtspr GQR0
     }
 

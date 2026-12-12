@@ -8,6 +8,8 @@ pub mod dol;
 pub mod kamek;
 pub mod manifest;
 pub mod program;
+pub mod region;
+mod region_symbols;
 pub mod rel;
 pub mod symbols;
 pub mod wwfc;

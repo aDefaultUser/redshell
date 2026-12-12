@@ -23,7 +23,6 @@ constexpr size_t kConfigIdStage = 0x14;     // u32
 constexpr size_t kConfigChecksum = kConfigSize - 4;
 
 constexpr uint8_t kModelRvl = 1;
-constexpr uint8_t kAreaEurope = 2;
 constexpr uint64_t kUserIdBits = (uint64_t{1} << 53) - 1;
 constexpr uint64_t kUserIdCrcPolynomial = 0x635;
 // KD's byte substitution and permutation of the scrambled Wii number.
@@ -121,13 +120,13 @@ std::vector<uint8_t> read_config(const fs::path& path) {
 
 // Gives the configuration a registered Wii number, keeping a valid one it has; true if
 // it changed.
-bool register_user_id(std::vector<uint8_t>& data, uint32_t device_id) {
+bool register_user_id(std::vector<uint8_t>& data, uint32_t device_id, uint8_t area) {
     const uint64_t current = uint64_t{get32(data, kConfigUserId)} << 32 | get32(data, kConfigUserId + 4);
     uint64_t user_id = current;
     uint32_t counter = get32(data, kConfigIdCounter);
     if (current == 0 || !valid_nwc24_user_id(current)) {
         std::optional<uint64_t> made;
-        while (!made) made = make_nwc24_user_id(device_id, static_cast<uint16_t>(counter++ & 0x1F), kModelRvl, kAreaEurope);
+        while (!made) made = make_nwc24_user_id(device_id, static_cast<uint16_t>(counter++ & 0x1F), kModelRvl, area);
         user_id = *made;
     }
     if (user_id == current && get32(data, kConfigIdStage) == kNwc24StageRegistered) return false;
@@ -190,7 +189,7 @@ bool valid_nwc24_user_id(uint64_t user_id) {
     return crc_reduce(id) == 0;
 }
 
-uint64_t seed_wc24_files(const fs::path& nand_root, uint32_t device_id) {
+uint64_t seed_wc24_files(const fs::path& nand_root, uint32_t device_id, uint8_t area) {
     const fs::path wc24 = nand_root / "shared2" / "wc24";
     const fs::path mbox = wc24 / "mbox";
     std::error_code error;
@@ -204,7 +203,7 @@ uint64_t seed_wc24_files(const fs::path& nand_root, uint32_t device_id) {
     std::vector<uint8_t> data = read_config(wc24 / "nwc24msg.cfg");
     uint64_t user_id = 0;
     if (data.size() == kConfigSize && get32(data, 0) == kConfigMagic && get32(data, 4) == kConfigVersion) {
-        if (register_user_id(data, device_id)) {
+        if (register_user_id(data, device_id, area)) {
             write_file(wc24 / "nwc24msg.cfg", data);
             write_file(wc24 / "nwc24msg.cbk", data);
         }

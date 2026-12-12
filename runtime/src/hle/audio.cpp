@@ -105,7 +105,10 @@ void run_dsp_frame(PpcContext& ctx, Memory& mem) {
     AudioState& state = audio();
     state.frame_submitted = false;
     if (const AxSymbols* symbols = g_symbols) {
+        const AxOutput output = ax_output(mem, state.command_list);
         AxFrame frame;
+        frame.master_volume = output.master_volume;
+        frame.dpl2 = output.dpl2;
         frame.pbs = call_guest(ctx, mem, symbols->get_pbs);
         frame.voices = std::min(call_guest(ctx, mem, symbols->max_voices), kMaxVoices);
         if (frame.pbs == 0) frame.voices = 0;
@@ -120,11 +123,19 @@ void run_dsp_frame(PpcContext& ctx, Memory& mem) {
             if (!state.running[v] && voice_running(mem, frame, v)) ++state.stats.started_voices;
         }
         int16_t samples[2 * kAxFrameSamples];
-        const AxFrameResult result = mix_ax_frame(mem, frame, samples);
+        AxRemoteFrame remote{};
+        const AxFrameResult result = mix_ax_frame(mem, frame, samples, &remote);
         for (uint32_t v = 0; v < frame.voices; ++v) state.running[v] = voice_running(mem, frame, v);
         record_mix(state.stats, result);
         // The DSP writes big-endian samples; a list without an output command mixes to nowhere.
-        if (const uint32_t buffer = ax_output_buffer(mem, state.command_list)) {
+        for (uint32_t channel = 0; channel < kAxRemoteChannels; ++channel) {
+            const uint32_t buffer = output.remote[channel];
+            if (buffer == 0) continue;
+            for (uint32_t i = 0; i < kAxRemoteFrameSamples; ++i) {
+                mem.write16(buffer + 2 * i, static_cast<uint16_t>(remote[channel][i]));
+            }
+        }
+        if (const uint32_t buffer = output.buffer) {
             for (uint32_t i = 0; i < 2 * kAxFrameSamples; ++i) {
                 mem.write16(buffer + 2 * i, static_cast<uint16_t>(samples[i]));
             }
@@ -156,6 +167,7 @@ void play_queued_block(const Memory& mem) {
     if (Memory::is_mapped(start, length)) {
         for (uint32_t i = 0; i < length / 2; ++i) samples[i] = static_cast<int16_t>(mem.read16(start + 2 * i));
     }
+    mix_remote_speakers(state.speakers, state.speaker_volume, samples);
     record_output(state.stats, samples);
     if (state.sink) state.sink(samples);
 }

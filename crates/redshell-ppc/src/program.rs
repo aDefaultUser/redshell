@@ -3,6 +3,7 @@
 use crate::dol::Dol;
 use crate::kamek::{GuestMemory, KamekBinary, LinkedKamek, Region};
 use crate::manifest::{HleOverride, Manifest, Patch};
+use crate::region_symbols::from_pal;
 use crate::rel::{Rel, RelLayout};
 use crate::symbols::{parse_symbols, SymbolKind};
 use crate::wwfc::WwfcPayload;
@@ -120,6 +121,8 @@ pub struct Program {
     pub entry: u32,
     /// Function symbols keyed by address.
     pub functions: BTreeMap<u32, FunctionSymbol>,
+    /// Named data objects for source-level analysis of the linked image.
+    pub objects: BTreeMap<u32, String>,
     /// Other known function entry points (REL prolog/epilog/unresolved).
     pub extra_entries: BTreeSet<u32>,
     /// `(site, target)` for relocated pointers into code (exact, from REL relocations).
@@ -203,7 +206,12 @@ impl Program {
             symbols: 0,
         };
         if let Some(symbols) = &manifest.dol.symbols {
-            dol_info.symbols = program.add_symbols(&read_text(&manifest.resolve(symbols))?, |_, addr| Some(addr))?;
+            dol_info.symbols = program.add_symbols(
+                &read_text(&manifest.resolve(symbols))?,
+                manifest.region,
+                ("IOS_Open", 0x8019_38F8),
+                |_, addr| Some(addr),
+            )?;
         }
         program.modules.push(dol_info);
         let dol_sections = program.sections.len();
@@ -240,12 +248,13 @@ impl Program {
             program.code_pointers.extend(code_targets);
             if let Some(symbols) = &spec.symbols {
                 let text = read_text(&manifest.resolve(symbols))?;
-                info.symbols = program.add_symbols(&text, |section, addr| {
-                    if addr >= 0x8000_0000 {
-                        return Some(addr);
-                    }
-                    rel_section_index(section).and_then(|i| rel.section_address(layout, i)).map(|base| base + addr)
-                })?;
+                info.symbols =
+                    program.add_symbols(&text, manifest.region, ("_prolog", 0x8055_531C), |section, addr| {
+                        if addr >= 0x8000_0000 {
+                            return Some(addr);
+                        }
+                        rel_section_index(section).and_then(|i| rel.section_address(layout, i)).map(|base| base + addr)
+                    })?;
             }
             program.rels.push(LoadedRel {
                 name: info.name.clone(),
@@ -270,9 +279,7 @@ impl Program {
         if let Some(spec) = &manifest.kamek {
             let path = manifest.resolve(&spec.path);
             let binary = KamekBinary::parse(crate::kamek::select_region(&read(&path)?, spec.region)?)?;
-            let ctor_hook = spec.ctor_hook.or(spec.region.default_ctor_hook()).ok_or_else(|| {
-                Error::Manifest(format!("no default constructor hook for {:?}; set `ctor_hook`", spec.region))
-            })?;
+            let ctor_hook = spec.ctor_hook.unwrap_or(spec.region.default_ctor_hook());
             if program.word(ctor_hook) != Some(BLR) {
                 return Err(Error::Manifest(format!(
                     "Kamek constructor hook {ctor_hook:#010x} is not a `blr` (wrong region or game?)"
@@ -297,6 +304,14 @@ impl Program {
         if let Some(spec) = &manifest.wwfc {
             let path = manifest.resolve(&spec.path);
             let payload = WwfcPayload::parse(&read(&path)?)?;
+            // The payload patches the game build it was made for, named by its game code.
+            if let Some(region) = manifest.region.filter(|r| !payload.name.starts_with(r.game_code())) {
+                return Err(Error::Manifest(format!(
+                    "WWFC payload {} is for {:?}, not {region}; use the payload the server sends {region}",
+                    path.display(),
+                    payload.name
+                )));
+            }
             program.add_wwfc(file_name(&path), payload, spec.base())?;
         }
         program.resolve_hle(&overrides)?;
@@ -322,7 +337,13 @@ impl Program {
         let mut resolved = BTreeMap::new();
         for entry in overrides {
             HleOverride::validate_name(&entry.name)?;
-            let address = match (entry.address, by_name.get(entry.name.as_str()).map(Vec::as_slice)) {
+            // Pulsar also calls IOS_Open after its stack frame has been pushed.
+            let second = entry.name == "IOS_Open_2ndInst";
+            let name = if second { "IOS_Open" } else { entry.name.as_str() };
+            let address = match (entry.address, by_name.get(name).map(Vec::as_slice)) {
+                (None, Some([address])) if second => {
+                    address.checked_add(4).ok_or_else(|| Error::Manifest("IOS_Open offset overflows".into()))?
+                }
                 (Some(address), _) => address,
                 (None, Some([address])) => *address,
                 (None, Some(addresses)) => {
@@ -356,14 +377,45 @@ impl Program {
         Ok(())
     }
 
-    fn add_symbols(&mut self, text: &str, resolve: impl Fn(&str, u32) -> Option<u32>) -> Result<usize> {
+    fn add_symbols(
+        &mut self,
+        text: &str,
+        region: Option<Region>,
+        anchor: (&str, u32),
+        resolve: impl Fn(&str, u32) -> Option<u32>,
+    ) -> Result<usize> {
+        let symbols = parse_symbols(text)?;
+        // Recognize the public RMCP01 files independently. Native or section-relative
+        // symbols need no translation, even when only one PAL file was supplied.
+        let mut translate = None;
+        if let (Some(target), Some(marker)) =
+            (region, symbols.iter().find(|s| s.name == anchor.0 && s.kind == SymbolKind::Function))
+        {
+            if marker.address == anchor.1 && target != Region::Pal {
+                translate = Some(target);
+            } else if marker.address >= 0x8000_0000
+                && Region::ALL.into_iter().any(|r| r != target && from_pal(r, anchor.1, None) == Some(marker.address))
+            {
+                return Err(Error::Manifest(format!(
+                    "{} at {:#010x} belongs to another disc region, expected {target} or PAL symbols",
+                    marker.name, marker.address
+                )));
+            }
+        }
         let mut count = 0;
-        for symbol in parse_symbols(text)? {
-            let Some(address) = resolve(&symbol.section, symbol.address) else { continue };
+        for symbol in symbols {
+            let address = match translate {
+                Some(region) if symbol.address >= 0x8000_0000 => from_pal(region, symbol.address, symbol.size),
+                _ => resolve(&symbol.section, symbol.address),
+            };
+            let Some(address) = address else { continue };
             match symbol.kind {
                 SymbolKind::Function if self.is_code(address) => {
                     self.functions.insert(address, FunctionSymbol { name: symbol.name, size: symbol.size });
                     count += 1;
+                }
+                SymbolKind::Object if !symbol.name.starts_with("lbl_") && !self.is_code(address) => {
+                    self.objects.insert(address, symbol.name);
                 }
                 _ => {}
             }
@@ -639,6 +691,7 @@ mod tests {
         std::fs::write(dir.join("rel.txt"), "g = .text:0x4; // type:function size:0x4\n").unwrap();
         Manifest {
             root: dir.to_path_buf(),
+            region: None,
             dol: ModuleFile { path: "main.dol".into(), symbols: Some("dol.txt".into()) },
             rels: vec![crate::manifest::RelModule {
                 path: "mod.rel".into(),
@@ -655,6 +708,43 @@ mod tests {
 
     fn test_dir(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("redshell-program-{name}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn pal_boot_symbols_follow_the_disc_and_ios_second_entry() {
+        let dol = "IOS_Open = .text:0x801938F8; // type:function size:0x120\n\
+                   __AXGetPBs = .text:0x80127AB8; // type:function size:0x8";
+        let rel = "_prolog = .text:0x8055531C; // type:function size:0x4C";
+        let handlers = HleOverride::parse_list("IOS_Open\nIOS_Open_2ndInst\n_prolog").unwrap();
+        for (region, ios, ax, prolog) in [
+            (Region::Pal, 0x801938F8, 0x80127AB8, 0x8055531C),
+            (Region::Usa, 0x80193858, 0x80127A18, 0x8054F2FC),
+            (Region::Japan, 0x80193818, 0x801279D8, 0x80554C9C),
+            (Region::Korea, 0x80193C54, 0x80127B30, 0x80543374),
+        ] {
+            let code = Section {
+                name: ".text".into(),
+                kind: SectionKind::Code,
+                address: 0x80004000,
+                size: 0x900000,
+                data: vec![],
+            };
+            let mut program = Program::from_sections(vec![code], ios);
+            let direct = |_: &str, addr| Some(addr);
+            program.add_symbols(dol, Some(region), ("IOS_Open", 0x801938F8), direct).unwrap();
+            program.add_symbols(rel, Some(region), ("_prolog", 0x8055531C), direct).unwrap();
+            program.resolve_hle(&handlers).unwrap();
+            assert_eq!(program.functions[&ax].name, "__AXGetPBs");
+            assert_eq!(program.hle[&ios], "IOS_Open");
+            assert_eq!(program.hle[&(ios + 4)], "IOS_Open_2ndInst");
+            assert_eq!(program.hle[&prolog], "_prolog");
+            let native = format!("IOS_Open = .text:{ios:#x}; // type:function");
+            assert_eq!(program.add_symbols(&native, Some(region), ("IOS_Open", 0x801938F8), direct).unwrap(), 1);
+            assert_eq!(program.functions.len(), 3);
+            if region != Region::Pal {
+                assert!(program.add_symbols(&native, Some(Region::Pal), ("IOS_Open", 0x801938F8), direct).is_err());
+            }
+        }
     }
 
     #[test]
@@ -867,6 +957,14 @@ mod tests {
         );
         assert!(layout.contains(&expected), "{layout}");
         assert!(layout.contains("kBootPatches, nullptr, &kWwfc};"), "{layout}");
+
+        // A payload is refused for a disc of another region: the test payload is RMCPD00.
+        manifest.region = Some(crate::region::Region::Pal);
+        assert!(Program::load(&manifest).is_ok());
+        manifest.region = Some(crate::region::Region::Usa);
+        let error = Program::load(&manifest).unwrap_err().to_string();
+        assert!(error.contains("\"RMCPD00\", not RMCE01"), "{error}");
+        manifest.region = None;
 
         // The base must be aligned, in MEM1 and clear of the image.
         for base in [BASE + 4, 0x8000_4000, 0x817F_FFE0] {

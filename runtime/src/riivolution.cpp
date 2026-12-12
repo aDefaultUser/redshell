@@ -1,5 +1,9 @@
 #include "redshell/riivolution.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -303,6 +307,11 @@ struct Writer {
 // The type of `path` itself: symlinks are never followed, so SD paths cannot lead
 // outside the SD root through them.
 fs::file_type type_of(const fs::path& path) {
+#ifdef _WIN32
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) return fs::file_type::not_found;
+    if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) return fs::file_type::symlink;
+#endif
     std::error_code ec;
     return fs::symlink_status(path, ec).type();
 }
@@ -324,6 +333,9 @@ std::optional<fs::path> resolve_external(const fs::path& root, std::string_view 
         start = end + 1;
         if (part.empty() || part == ".") continue;
         if (part == ".." || part.find('\\') != std::string::npos) return std::nullopt;
+#ifdef _WIN32
+        if (part.find(':') != std::string::npos || part.ends_with('.') || part.ends_with(' ')) return std::nullopt;
+#endif
         if (is_file_or_dir(type_of(path / part))) {
             path /= part;
             continue;

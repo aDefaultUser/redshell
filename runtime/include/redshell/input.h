@@ -40,27 +40,62 @@ struct InputState {
     float trigger_l = 0, trigger_r = 0;  // 0..1
 };
 
-// Which controllers the guest sees: a GameCube controller in port 0, a Wii Remote
-// (held sideways, so the d-pad follows the screen) on channel 0, or both.
+// Local players, each with a GameCube port and a Wii Remote channel of the same number.
+inline constexpr uint32_t kMaxPlayers = 4;
+
+// Which controllers the guest sees for each player: a GameCube controller in its port, a
+// Wii Remote (held sideways, so the d-pad follows the screen) on its channel, or both.
 enum class ControllerMode { GameCube, WiiRemote, Both };
 std::optional<ControllerMode> parse_controller_mode(std::string_view name);
+
+// "1" to "4" to a player index from 0.
+std::optional<uint32_t> parse_player(std::string_view text);
 
 // "A", "start", "1", ... (case-insensitive) to a button bit.
 std::optional<uint32_t> parse_button(std::string_view name);
 
-// Buttons held from `first` to `last` VI retrace inclusive.
+// Buttons `player` holds from `first` to `last` VI retrace inclusive.
 struct ScriptedPress {
     uint32_t first = 0;
     uint32_t last = 0;
     uint32_t buttons = 0;
+    uint32_t player = 0;
 };
-// Parses "<first>-<last>:<button>[+<button>...]" (or "<frame>:<button>" for one frame).
+// Parses "[P<player>:]<first>-<last>:<button>[+<button>...]" (or "<frame>:<button>" for
+// one frame); without a "P1:" to "P4:" prefix the press is player 1's.
 std::optional<ScriptedPress> parse_press(std::string_view spec, std::string* error);
-// Buttons the script holds at `retrace`.
-uint32_t scripted_buttons(const std::vector<ScriptedPress>& script, uint32_t retrace);
-// The script's controller at `retrace`. Like the keyboard's arrow keys, scripted
-// directions press the d-pad and push the stick.
-InputState scripted_state(const std::vector<ScriptedPress>& script, uint32_t retrace);
+// Buttons the script holds for `player` at `retrace`.
+uint32_t scripted_buttons(const std::vector<ScriptedPress>& script, uint32_t retrace, uint32_t player = 0);
+// The script's controller for `player` at `retrace`. Like the keyboard's arrow keys,
+// scripted directions press the d-pad and push the stick.
+InputState scripted_state(const std::vector<ScriptedPress>& script, uint32_t retrace, uint32_t player = 0);
+// Live input with a script's presses added. Axis by axis, so a scripted Up does not drop
+// live steering.
+InputState with_scripted(InputState live, const InputState& scripted);
+
+// Which player each host gamepad controls. A gamepad keeps its player while connected,
+// so plugging or unplugging one never moves the others, and gets it back when it
+// reconnects unless another gamepad took it meanwhile.
+class GamepadSlots {
+public:
+    // Gamepads go to the lowest player free, those other than `keyboard_player` before
+    // the keyboard's (which they then share).
+    GamepadSlots(uint32_t players, std::optional<uint32_t> keyboard_player);
+    // Assigns gamepad `id`; `key` names the physical device across reconnects. Returns
+    // its player, or nullopt when every player already has a gamepad.
+    std::optional<uint32_t> connect(uint32_t id, std::string_view key);
+    // Frees the gamepad's player and returns it (nullopt if it had none).
+    std::optional<uint32_t> disconnect(uint32_t id);
+    std::optional<uint32_t> player_of(uint32_t id) const;
+
+private:
+    struct Slot {
+        std::optional<uint32_t> id;  // the gamepad there now
+        std::string key;             // the last gamepad there
+    };
+    std::vector<Slot> slots_;
+    std::optional<uint32_t> keyboard_player_;
+};
 
 // Controller bit layouts.
 uint16_t gamecube_buttons(const InputState& state);

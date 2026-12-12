@@ -3,6 +3,7 @@
 // Floating-point and paired-single helpers: GQR quantization, reciprocal
 // estimates, conversions, compares and FPSCR access.
 
+#include <bit>
 #include <cstdint>
 
 #include "redshell/context.h"
@@ -32,11 +33,31 @@ uint32_t quantize(float value, QuantType type, int scale);
 void psq_load(PpcContext& ctx, Memory& mem, uint32_t ea, uint32_t frd, bool w, uint32_t gqr_index);
 void psq_store(PpcContext& ctx, Memory& mem, uint32_t ea, uint32_t frs, bool w, uint32_t gqr_index);
 
-// Reciprocal estimates with Broadway's structure: a 32-entry base/slope table
-// indexed by the top mantissa bits (and exponent parity for frsqrte), linear
-// interpolation over the next bits, exact IEEE special cases.
+// stfs conversion of an FPR to single-precision bits. Broadway truncates instead of
+// rounding: from the single normal range up (and for zero) it keeps the sign, the top
+// exponent bit and the next 30 bits, so oversized values, infinities and NaNs keep
+// their low exponent and high fraction bits and signaling NaNs stay signaling. Values
+// down to 2^-149 are denormalized by shifting; anything smaller takes the same bit
+// selection, which the architecture leaves undefined but hardware tests report.
+// Source: PowerPC Programming Environments Manual, "Floating-Point Store Instructions".
+inline uint32_t single_store_bits(double value) {
+    const uint64_t bits = std::bit_cast<uint64_t>(value);
+    const uint32_t biased_exponent = static_cast<uint32_t>((bits >> 52) & 0x7FF);
+    if (biased_exponent - 874 <= 896 - 874) {
+        // Shift 1.fraction right so its exponent reaches -126, keeping 23 bits.
+        const uint32_t significand = 0x80000000u | static_cast<uint32_t>((bits >> 21) & 0x7FFFFFFF);
+        return (static_cast<uint32_t>(bits >> 32) & 0x80000000u) | (significand >> (905 - biased_exponent));
+    }
+    return (static_cast<uint32_t>(bits >> 32) & 0xC0000000u) | (static_cast<uint32_t>(bits >> 29) & 0x3FFFFFFFu);
+}
+
+// Reciprocal estimates, bit-exact with Broadway: a 32-segment base/step table
+// indexed by the top fraction bits (and exponent parity for frsqrte), linear
+// interpolation over the next bits, IEEE special cases. fres returns a single.
 double frsqrte(double value);
 double fres(double value);
+// ps_rsqrte: the frsqrte estimate truncated to single precision like stfs.
+double ps_rsqrte(double value);
 
 // fcmpu/fcmpo/ps_cmp*: returns the CR field and records FPSCR[FPCC].
 uint8_t fcmp(PpcContext& ctx, double a, double b);

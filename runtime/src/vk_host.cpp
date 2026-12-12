@@ -22,15 +22,32 @@ bool fail(const std::string& message, std::string* error) {
     return false;
 }
 
-bool has_swapchain_extension(VkPhysicalDevice device) {
+bool has_extension(const std::vector<VkExtensionProperties>& extensions, const char* name) {
+    return std::ranges::any_of(extensions, [name](const VkExtensionProperties& extension) {
+        return std::strcmp(extension.extensionName, name) == 0;
+    });
+}
+
+bool has_device_extension(VkPhysicalDevice device, const char* name) {
     uint32_t count = 0;
     if (vkEnumerateDeviceExtensionProperties(device, nullptr, &count, nullptr) != VK_SUCCESS) return false;
     std::vector<VkExtensionProperties> extensions(count);
     if (vkEnumerateDeviceExtensionProperties(device, nullptr, &count, extensions.data()) != VK_SUCCESS) return false;
-    return std::ranges::any_of(extensions, [](const VkExtensionProperties& extension) {
-        return std::strcmp(extension.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0;
-    });
+    return has_extension(extensions, name);
 }
+
+bool has_instance_extension(const char* name) {
+    uint32_t count = 0;
+    if (vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr) != VK_SUCCESS) return false;
+    std::vector<VkExtensionProperties> extensions(count);
+    if (vkEnumerateInstanceExtensionProperties(nullptr, &count, extensions.data()) != VK_SUCCESS) return false;
+    return has_extension(extensions, name);
+}
+
+// Layered implementations such as MoltenVK (macOS) are only enumerated when the instance
+// opts into portability devices, and such a device requires its subset extension enabled.
+constexpr const char* kPortabilityEnumeration = "VK_KHR_portability_enumeration";
+constexpr const char* kPortabilitySubset = "VK_KHR_portability_subset";
 
 constexpr const char* kValidationLayer = "VK_LAYER_KHRONOS_validation";
 
@@ -128,11 +145,18 @@ bool VkHost::create_instance(const VkHostConfig& config, std::string* error) {
         messenger.pUserData = &validation_errors_;
     }
 
+    VkInstanceCreateFlags flags = 0;
+    if (has_instance_extension(kPortabilityEnumeration)) {
+        extensions.push_back(kPortabilityEnumeration);
+        flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+    }
+
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = config.title.c_str();
     app.pEngineName = "RedShell";
     app.apiVersion = VK_API_VERSION_1_2;
     VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    info.flags = flags;
     info.pApplicationInfo = &app;
     info.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
     info.ppEnabledExtensionNames = extensions.data();
@@ -155,7 +179,7 @@ bool VkHost::pick_device(std::string* error) {
 
     int best_score = -1;
     for (VkPhysicalDevice device : devices) {
-        if (surface_ && !has_swapchain_extension(device)) continue;
+        if (surface_ && !has_device_extension(device, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) continue;
         uint32_t family_count = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(device, &family_count, nullptr);
         std::vector<VkQueueFamilyProperties> families(family_count);
@@ -193,12 +217,14 @@ bool VkHost::create_device(std::string* error) {
     queue_info.queueFamilyIndex = queue_family_;
     queue_info.queueCount = 1;
     queue_info.pQueuePriorities = &priority;
-    const char* swapchain_extension = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    std::vector<const char*> extensions;
+    if (surface_) extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    if (has_device_extension(physical_device_, kPortabilitySubset)) extensions.push_back(kPortabilitySubset);
     VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     info.queueCreateInfoCount = 1;
     info.pQueueCreateInfos = &queue_info;
-    info.enabledExtensionCount = surface_ ? 1 : 0;
-    info.ppEnabledExtensionNames = surface_ ? &swapchain_extension : nullptr;
+    info.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
+    info.ppEnabledExtensionNames = extensions.data();
     // GX blending stores a different alpha than it blends with (dual-source blending)
     // and has logic operations. Anisotropic filtering and per-sample shading (MSAA EFB
     // rewrites) are optional enhancements.

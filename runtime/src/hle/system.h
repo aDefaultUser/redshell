@@ -3,6 +3,7 @@
 // The HLE system: the guest image, the boot environment and every device model,
 // reachable from handlers through System::get().
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -14,6 +15,7 @@
 #include <vector>
 
 #include "gx/fifo.h"
+#include "hle/ax_mixer.h"
 #include "hle/console.h"
 #include "hle/dvd.h"
 #include "hle/es.h"
@@ -47,15 +49,20 @@ struct ViState {
 };
 
 struct InputHle {
-    InputState host;  // the host's controller, updated every retrace
+    // Player N's controller (GameCube port N, Wii Remote channel N), updated every retrace.
+    std::array<InputState, kMaxPlayers> host;
+    uint32_t players = 1;  // players 0 to players - 1 have controllers connected
     ControllerMode mode = ControllerMode::GameCube;
-    bool gamecube() const { return mode != ControllerMode::WiiRemote; }
-    bool wiimote() const { return mode != ControllerMode::GameCube; }
-    // Wii Remote buttons at the latest retrace KPAD/WPAD was read in and the one before,
-    // so every read within one retrace reports the same edges.
-    uint32_t read_retrace = UINT32_MAX;
-    uint16_t previous = 0;
-    uint16_t current = 0;
+    bool gamecube(uint32_t port) const { return port < players && mode != ControllerMode::WiiRemote; }
+    bool wiimote(uint32_t chan) const { return chan < players && mode != ControllerMode::GameCube; }
+    // A Wii Remote's buttons at the latest retrace KPAD/WPAD read it in and the one
+    // before, so every read within one retrace reports the same edges.
+    struct WiimoteLatch {
+        uint32_t read_retrace = UINT32_MAX;
+        uint16_t previous = 0;
+        uint16_t current = 0;
+    };
+    std::array<WiimoteLatch, kMaxPlayers> latch;
     uint32_t connect_callback[4] = {};
     uint32_t extension_callback[4] = {};
     uint32_t sampling_callback[4] = {};
@@ -104,6 +111,8 @@ struct AudioStats {
 using AudioSink = std::function<void(std::span<const int16_t> stereo)>;
 
 struct AudioState {
+    std::array<RemoteSpeaker, kAxRemoteChannels> speakers;
+    uint8_t speaker_volume = 64;
     uint32_t ai_callback = 0;  // AI DMA interrupt handler (the AX output stage)
     uint32_t dsp_task = 0;     // the AX task added to the DSP
     bool awaiting_command_list = false;
@@ -151,6 +160,7 @@ public:
         std::optional<std::filesystem::path> keys_bin;
         bool trace = false;
         ControllerMode controllers = ControllerMode::GameCube;
+        uint32_t players = 1;  // local players with controllers, 1 to kMaxPlayers
         // System settings (SC): EuRGB60 (60 Hz) and progressive output on PAL consoles,
         // and a 16:9 television.
         bool pal60 = false;
@@ -198,7 +208,11 @@ public:
     void report(const std::string& text);
     const std::vector<std::string>& reports() const { return reports_; }
     // Runtime notices (missing files, unsupported requests), printed once each.
+#if defined(__MINGW32__) && !defined(__clang__)
+    void log(const char* format, ...) __attribute__((format(gnu_printf, 2, 3)));
+#else
     void log(const char* format, ...) __attribute__((format(printf, 2, 3)));
+#endif
 
     // Function symbols of the lifted image.
     uint32_t symbol_address(std::string_view name) const;

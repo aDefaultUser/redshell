@@ -38,6 +38,28 @@ TevOrder tev_order(const Registers& r, uint32_t stage) {
     return {bits(value, 0, 3), bits(value, 3, 3), bits(value, 7, 3), bits(value, 6, 1) != 0};
 }
 
+void convert_copy_texel(int32_t mode, uint8_t rgba[4]) {
+    const uint8_t r = rgba[0], g = rgba[1], b = rgba[2], a = rgba[3];
+    const float y = std::clamp((0.257f * r + 0.504f * g + 0.098f * b + 16.0f) / 255.0f, 0.0f, 1.0f);
+    const auto intensity = static_cast<uint8_t>(std::lround(y * 255.0f));
+    auto set = [rgba](uint8_t i, uint8_t alpha) { rgba[0] = rgba[1] = rgba[2] = i, rgba[3] = alpha; };
+    switch (mode) {
+        case kConvertIntensity: set(intensity, intensity); break;
+        case kConvertIntensityAlpha: set(intensity, a); break;
+        case kConvertOpaque: rgba[3] = 255; break;
+        case kConvertRed: set(r, r); break;
+        case kConvertRedAlpha: set(r, a); break;
+        case kConvertAlpha: set(a, a); break;
+        case kConvertGreen: set(g, g); break;
+        case kConvertBlue: set(b, b); break;
+        case kConvertRG: set(r, g); break;
+        case kConvertGB: set(g, b); break;
+        case kConvertZ16: set(g, r); break;
+        case kConvertZ16L: set(b, g); break;
+        default: break;
+    }
+}
+
 void build_draw_uniforms(const Registers& r, DrawUniforms& out) {
     std::memset(&out, 0, sizeof out);
     const uint32_t stages = tev_stages(r);

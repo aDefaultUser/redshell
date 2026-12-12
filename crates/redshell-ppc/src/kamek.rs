@@ -6,7 +6,6 @@
 //! Pulsar's `Code.pul` wraps one binary per region behind four big-endian lengths.
 
 use crate::{Error, Result};
-use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 
 /// Where Pulsar's loader stores the SHA-1 of the module's unrelocated code.
@@ -20,54 +19,7 @@ const MAGIC: &[u8; 8] = b"Kamek\0\0\x02";
 /// Command address field meaning "an absolute address follows".
 const ABSOLUTE: u32 = 0x00FF_FFFE;
 
-/// Region slots of a Pulsar container, in file order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Region {
-    #[default]
-    Pal,
-    Usa,
-    Japan,
-    Korea,
-}
-
-impl Region {
-    pub fn parse(text: &str) -> Option<Self> {
-        match text.to_ascii_lowercase().as_str() {
-            "pal" | "p" | "eur" => Some(Self::Pal),
-            "usa" | "ntsc-u" | "e" => Some(Self::Usa),
-            "japan" | "ntsc-j" | "j" | "jpn" => Some(Self::Japan),
-            "korea" | "ntsc-k" | "k" | "kor" => Some(Self::Korea),
-            _ => None,
-        }
-    }
-
-    fn index(self) -> usize {
-        self as usize
-    }
-
-    /// Where Pulsar's loader puts the module on a console: `(base, heap)`, the address its
-    /// `heap->alloc(codeSize + bssSize, 32)` returns at boot and the address of the
-    /// `EGG::Heap*` it allocates from (`RKSystem` + 0x24). Mods such as Retro Rewind
-    /// check their hook instructions, whose encoding depends on this address.
-    pub fn pulsar_placement(self) -> Option<(u32, u32)> {
-        match self {
-            Self::Pal => Some((0x8039_92E0, 0x802A_40A4)),
-            _ => None,
-        }
-    }
-
-    /// Final `blr` of `EGG::BaseSystem::initMemory`, where Pulsar's loader takes over
-    /// (the first bootstrap hook of Retro Rewind's Riivolution XML).
-    pub fn default_ctor_hook(self) -> Option<u32> {
-        match self {
-            Self::Pal => Some(0x8024_2698),
-            Self::Usa => Some(0x8024_17DC),
-            Self::Japan => Some(0x8024_25B8),
-            Self::Korea => None,
-        }
-    }
-}
+pub use crate::region::Region;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandKind {

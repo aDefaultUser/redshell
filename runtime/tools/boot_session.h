@@ -28,6 +28,10 @@ struct Screenshot {
 };
 bool parse_screenshot(const std::string& spec, Screenshot* out, std::string* error);
 
+// Why `presses` cannot be scripted with `players` players (a press for a player beyond
+// them), or empty when they can.
+std::string check_press_players(const std::vector<ScriptedPress>& presses, uint32_t players);
+
 class Session {
 public:
     Session();

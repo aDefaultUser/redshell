@@ -18,9 +18,12 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <span>
+#include <utility>
 #include <string>
 #include <vector>
 
+#include "hle/console.h"
 #include "hle/es.h"
 #include "hle/modules.h"
 #include "hle/system.h"
@@ -426,6 +429,123 @@ Handler ios_handler(const char* name) {
     }
     ADD_FAILURE() << "no handler " << name;
     return nullptr;
+}
+
+// The console's region settings follow the disc unless an imported NAND says otherwise.
+class ConsoleRegion : public ::testing::Test {
+protected:
+    void SetUp() override {
+        nand = fs::temp_directory_path() / ("redshell-console-region-" + std::to_string(::getpid()));
+        fs::remove_all(nand);
+    }
+    void TearDown() override { fs::remove_all(nand); }
+
+    void write(const fs::path& relative, std::span<const uint8_t> bytes) {
+        fs::create_directories((nand / relative).parent_path());
+        std::ofstream(nand / relative, std::ios::binary)
+            .write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    }
+
+    // A 0x4000-byte SYSCONF holding IPL.AR (aspect ratio) and IPL.LNG as Byte items.
+    void write_sysconf(uint8_t language) {
+        std::vector<uint8_t> sysconf = {'S', 'C', 'v', '0', 0, 2, 0, 10, 0, 18};
+        for (const auto& [name, value] : {std::pair<std::string, uint8_t>{"IPL.AR", 1}, {"IPL.LNG", language}}) {
+            sysconf.push_back(static_cast<uint8_t>(3 << 5 | (name.size() - 1)));
+            sysconf.insert(sysconf.end(), name.begin(), name.end());
+            sysconf.push_back(value);
+        }
+        sysconf.resize(0x4000);
+        write("shared2/sys/SYSCONF", sysconf);
+    }
+
+    fs::path nand;
+};
+
+TEST_F(ConsoleRegion, NewNandsGetTheSettingsOfAConsoleFromTheDiscRegion) {
+    struct Expected {
+        char region;
+        const char* area;
+        const char* code;
+        const char* video;
+        const char* game;
+        uint8_t language;
+        int32_t area_number;
+        int32_t game_number;
+    };
+    for (const Expected& e : {Expected{'P', "EUR", "LEH", "PAL", "EU", 1, 2, 2}, Expected{'E', "USA", "LU", "NTSC", "US", 1, 1, 1},
+                              Expected{'J', "JPN", "LJH", "NTSC", "JP", 0, 0, 0},
+                              Expected{'K', "KOR", "LKH", "NTSC", "KR", 9, 7, 4}}) {
+        fs::remove_all(nand);
+        const ConsoleIdentity identity = load_console_identity(nand, e.region);
+        EXPECT_EQ(identity.area, e.area) << e.region;
+        EXPECT_EQ(identity.model, std::string("RVL-001(") + e.area + ")") << e.region;
+        EXPECT_EQ(identity.code, e.code) << e.region;
+        EXPECT_EQ(identity.video, e.video) << e.region;
+        EXPECT_EQ(identity.game, e.game) << e.region;
+        EXPECT_EQ(identity.language, e.language) << e.region;
+        EXPECT_EQ(product_area(identity.area), e.area_number) << e.region;
+        EXPECT_EQ(product_game_region(identity.game), e.game_number) << e.region;
+        EXPECT_FALSE(identity.from_setting_txt || identity.region_mismatch) << e.region;
+        const auto setting = decode_setting_txt(encode_setting_txt(identity));
+        EXPECT_EQ(setting.at("AREA"), e.area);
+        EXPECT_EQ(setting.at("GAME"), e.game);
+    }
+    EXPECT_EQ(product_area("XYZ"), -1);
+    EXPECT_EQ(product_game_region(""), -1);
+}
+
+TEST_F(ConsoleRegion, TheSavedIdentityIsKeptAcrossRegions) {
+    const ConsoleIdentity pal = load_console_identity(nand, 'P');
+    const std::string saved = [&] {
+        std::ifstream file(nand / "redshell_identity.txt");
+        return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    }();
+    const ConsoleIdentity usa = load_console_identity(nand, 'E');
+    EXPECT_EQ(usa.serial, pal.serial);
+    EXPECT_EQ(usa.mac, pal.mac);
+    EXPECT_EQ(usa.device_id, pal.device_id);
+    EXPECT_EQ(usa.code, "LU");  // the European product code saved first does not fit a USA console
+    std::ifstream file(nand / "redshell_identity.txt");
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()), saved);
+    EXPECT_EQ(load_console_identity(nand, 'P').code, "LEH");
+}
+
+TEST_F(ConsoleRegion, AnImportedNandKeepsItsSettingsAndLanguage) {
+    ConsoleIdentity imported = load_console_identity(nand, 'P');
+    imported.code = "LEF";
+    imported.serial = "123456789";
+    write(fs::path(kSettingTxtPath).relative_path(), encode_setting_txt(imported));
+    write_sysconf(3);  // French
+
+    const ConsoleIdentity pal = load_console_identity(nand, 'P');
+    EXPECT_TRUE(pal.from_setting_txt);
+    EXPECT_FALSE(pal.region_mismatch);
+    EXPECT_EQ(pal.code, "LEF");
+    EXPECT_EQ(pal.language, 3);
+
+    // A European NAND with a USA disc: its settings stay, flagged; French is a USA language.
+    const ConsoleIdentity usa = load_console_identity(nand, 'E');
+    EXPECT_TRUE(usa.region_mismatch);
+    EXPECT_EQ(usa.area, "EUR");
+    EXPECT_EQ(usa.game, "EU");
+    EXPECT_EQ(usa.language, 3);
+    // Japanese and Korean discs have one language each; German is not a USA language.
+    EXPECT_EQ(load_console_identity(nand, 'J').language, kLanguageJapanese);
+    EXPECT_EQ(load_console_identity(nand, 'K').language, kLanguageKorean);
+    write_sysconf(2);
+    EXPECT_EQ(load_console_identity(nand, 'E').language, kLanguageEnglish);
+    EXPECT_EQ(load_console_identity(nand, 'P').language, 2);
+}
+
+TEST(Sysconf, FindsByteItemsAndIgnoresMalformedFiles) {
+    std::vector<uint8_t> sysconf = {'S', 'C', 'v', '0', 0, 2, 0, 10, 0, 0xFF, 0x66, 'I', 'P', 'L', '.', 'L', 'N', 'G', 4};
+    EXPECT_EQ(sysconf_byte(sysconf, "IPL.LNG"), 4);
+    EXPECT_EQ(sysconf_byte(sysconf, "IPL.AR"), std::nullopt);
+    sysconf.pop_back();  // the value is cut off
+    EXPECT_EQ(sysconf_byte(sysconf, "IPL.LNG"), std::nullopt);
+    sysconf = {'S', 'C', 'v', '1', 0, 1, 0, 8, 0x66, 'I', 'P', 'L', '.', 'L', 'N', 'G', 4};
+    EXPECT_EQ(sysconf_byte(sysconf, "IPL.LNG"), std::nullopt);
+    EXPECT_EQ(sysconf_byte({}, "IPL.LNG"), std::nullopt);
 }
 
 }  // namespace

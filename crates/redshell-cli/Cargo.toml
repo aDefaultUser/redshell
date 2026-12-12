@@ -15,3 +15,4 @@ serde.workspace = true
 serde_json.workspace = true
 redshell-disc.workspace = true
 redshell-ppc.workspace = true
+object = { version = "0.41.0", default-features = false, features = ["elf", "write_std", "read_core"] }

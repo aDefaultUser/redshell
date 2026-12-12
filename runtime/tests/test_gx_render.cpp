@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "gx/fifo.h"
+#include "gx/texture.h"
 #include "gx/vk_renderer.h"
 #include "gx/xf.h"
 #include "redshell/vk_host.h"
@@ -110,15 +111,15 @@ void texture_stage(Stream& s, uint32_t address, uint32_t width, uint32_t height)
     s.bp(bp::kTexImage3, address >> 5);
 }
 
-// A full-width band from y0 down to y1 (1 is the top, -1 the bottom).
-void band(Stream& s, float y0, float y1, uint32_t rgba) {
+// A full-width band from y0 down to y1 (1 is the top, -1 the bottom) at depth `z`.
+void band(Stream& s, float y0, float y1, uint32_t rgba, float z = 0.0f) {
     s.cp(cp::kVcdLo, 1u << 9 | 1u << 13);
     s.cp(cp::kVatA, 1u | 4u << 1 | 1u << 13 | 5u << 14);
     s.u8(0x80);
     s.u16(4);
     const float corners[4][2] = {{-1, y0}, {1, y0}, {1, y1}, {-1, y1}};
     for (const auto& c : corners) {
-        for (float v : {c[0], c[1], 0.0f}) s.u32(std::bit_cast<uint32_t>(v));
+        for (float v : {c[0], c[1], z}) s.u32(std::bit_cast<uint32_t>(v));
         s.u32(rgba);
     }
 }
@@ -131,6 +132,14 @@ void solid_rgba8_tile(Memory& mem, uint32_t address, uint8_t r, uint8_t g, uint8
         mem.write8(address + 32 + 2 * i, g);
         mem.write8(address + 32 + 2 * i + 1, b);
     }
+}
+
+// The clip-space y of the top of GX line `line` (of 528).
+float line_y(uint32_t line) { return 1.0f - 2.0f * static_cast<float>(line) / kEfbHeight; }
+
+// BP 0x52 for a texture copy in copy format `format`.
+uint32_t texture_copy(uint32_t format, bool intensity = false) {
+    return (format & 7) << 4 | (format >> 3) << 3 | (intensity ? 1u << 15 : 0);
 }
 
 uint32_t efb_pixel(const std::vector<uint8_t>& rgba, uint32_t x, uint32_t y, uint32_t width = kEfbWidth) {
@@ -680,25 +689,40 @@ TEST_F(GxGpu, ReplaysSampleCopiesOfEarlierFramesAsTheyWere) {
     EXPECT_EQ(display_pixel(40, 264) >> 8, 0x00FF00u);
 }
 
-// A replay starts from the EFB the newest frame started with, which is only known when
-// the display copy before it cleared the color, alpha and depth it shows.
-TEST_F(GxGpu, FramesNotClearedByTheirDisplayCopyAreNotReplayed) {
+// A replay starts from the EFB the newest frame started with. Where the display copy
+// before it cleared less than color, alpha and depth, that is the guest's EFB as the
+// frame began, kept from the frame after the first that needed it.
+TEST_F(GxGpu, FramesNotClearedByTheirDisplayCopyReplayFromTheKeptEfb) {
     struct Case {
         const char* name;
         bool clear_depth, clear;
+        uint32_t left_behind;  // what the frame before left at GX column 256
     };
-    for (const Case& c : {Case{"no clear", true, false}, Case{"no depth clear", false, true}}) {
+    for (const Case& c : {Case{"no clear", true, false, 0xFF0000FF}, Case{"no depth clear", false, true, 0x000000FF}}) {
         rebuild(1);
         renderer->set_interpolation(true);
-        for (const float x : {0.0f, -2.0f, 2.0f}) {
+        for (const float x : {0.0f, -2.0f}) {  // quads at GX columns 288-351, then 224-287
             Stream s;
             setup(s);
             perspective_quad(s, x, 0xFF0000FF);
             display_copy(s, c.clear_depth, c.clear);
             run(s);
         }
-        EXPECT_EQ(renderer->recorded_frames(), 2u) << c.name;
+        EXPECT_EQ(renderer->recorded_frames(), 1u) << c.name;
+        // Each display copy prepares the next frame, starting with the second copy.
+        EXPECT_EQ(renderer->stats().preserved_starts, 1u) << c.name;
         EXPECT_EQ(renderer->render_interpolated(0.5f), VkRenderer::Interpolated::None) << c.name;
+
+        Stream s;
+        setup(s);
+        perspective_quad(s, 2.0f, 0xFF0000FF);  // 352-415
+        display_copy(s, c.clear_depth, c.clear);
+        run(s);
+        EXPECT_EQ(renderer->stats().preserved_starts, 2u) << c.name;
+        ASSERT_EQ(renderer->render_interpolated(0.5f), VkRenderer::Interpolated::Rendered) << c.name;
+        EXPECT_EQ(display_pixel(320, 264), 0xFF0000FFu) << c.name;  // the quad, halfway
+        EXPECT_EQ(display_pixel(400, 264), 0x000000FFu) << c.name;  // not the newest frame's
+        EXPECT_EQ(display_pixel(256, 264), c.left_behind) << c.name;
     }
 }
 
@@ -743,10 +767,11 @@ TEST_F(GxGpu, ReplaysStartFromTheClearThatStartedTheFrame) {
     EXPECT_EQ(renderer->render_interpolated(0.5f), VkRenderer::Interpolated::None);
 }
 
-// The clear that starts a replay must cover every EFB line its copies read, not only the
-// lines the display copy shows: (a) a sampled texture copy from below the cleared top
-// half, and (b) a display copy whose deflicker filter reads the line above it.
-TEST_F(GxGpu, ReplaysNeedAClearOverEverythingTheirCopiesRead) {
+// Copies a replay redoes may read EFB lines the clear that started the frame left alone:
+// (a) a sampled texture copy from below the cleared top half, and (b) a display copy
+// whose deflicker filter reads the line above it. The first such frame is not replayed;
+// from the next on, the guest's EFB beyond the clear is kept for the replays.
+TEST_F(GxGpu, ReplaysKeepTheEfbTheirCopiesReadBeyondTheClear) {
     // A display copy of GX lines `y` to `y + h - 1` that clears them to black at far depth.
     auto display_lines = [](Stream& s, uint32_t y, uint32_t h) {
         s.bp(bp::kClearAR, 0);
@@ -777,23 +802,331 @@ TEST_F(GxGpu, ReplaysNeedAClearOverEverythingTheirCopiesRead) {
         quad(s, -1.0f, -0.5f, 0xFFFFFFFF);
         display_lines(s, 0, 264);
         run(s);
+        if (x == -2.0f) EXPECT_EQ(renderer->render_interpolated(0.5f), VkRenderer::Interpolated::None);
     }
     ASSERT_EQ(renderer->recorded_frames(), 2u);
-    EXPECT_EQ(renderer->render_interpolated(0.5f), VkRenderer::Interpolated::None);
+    EXPECT_EQ(renderer->render_interpolated(0.5f), VkRenderer::Interpolated::Rendered);
 
+    // GX line 0, white only in the first frame, is blurred into the top display line.
     rebuild(1);
     renderer->set_interpolation(true);
+    uint32_t top = 0;
     for (const float x : {0.0f, -2.0f, 2.0f}) {
         Stream s;
         setup(s);
+        if (x == 0.0f) band(s, line_y(0), line_y(1), 0xFFFFFFFF);
         perspective_quad(s, x, 0xFF0000FF);
         s.bp(bp::kCopyFilter0, 8u | 56u << 18);  // taps 0 (the line above) and 3 (the line)
         s.bp(bp::kCopyFilter1, 0);
         display_lines(s, 1, 263);
         run(s);
+        if (x == -2.0f) EXPECT_EQ(renderer->render_interpolated(0.5f), VkRenderer::Interpolated::None);
+        top = display_pixel(10, 0);
     }
-    ASSERT_EQ(renderer->recorded_frames(), 2u);
-    EXPECT_EQ(renderer->render_interpolated(0.5f), VkRenderer::Interpolated::None);
+    EXPECT_EQ(top >> 24, 32u);  // 255 * 8 / 64
+    ASSERT_EQ(renderer->render_interpolated(0.5f), VkRenderer::Interpolated::Rendered);
+    EXPECT_EQ(display_pixel(10, 0), top);
+    EXPECT_EQ(display_pixel(320, 240), 0xFF0000FFu);  // the quad, halfway (display line 240 is GX line 241)
+}
+
+// Retro Rewind draws into EFB scratch space below the 608x456 rectangle its display copy
+// shows and clears, and copies from there. Here the first frame leaves green at near
+// depth in GX lines 470-501; every frame draws blue behind it there (depth tested, so
+// it stays hidden), copies a square of it and shows that in a strip along the left
+// edge. Replays must start from that green and its depth, at any scale and with MSAA.
+TEST_F(GxGpu, ReplaysKeepScratchSpaceBeyondTheDisplayedRectangle) {
+    struct Case {
+        uint32_t scale, msaa;
+    };
+    for (const Case c : {Case{1, 1}, Case{2, 4}}) {
+        rebuild(c.scale, {.msaa = c.msaa});
+        renderer->set_interpolation(true);
+        const uint32_t k = c.scale;
+        for (const float x : {0.0f, -2.0f, 2.0f}) {
+            Stream s;
+            setup(s);
+            if (x == 0.0f) {
+                s.bp(bp::kZMode, 1u | 7u << 1 | 1u << 4);  // always pass, update: near depth
+                band(s, line_y(470), line_y(502), 0x00FF00FF);
+            }
+            s.bp(bp::kZMode, 1u | 1u << 1);  // less, no update: behind the green
+            band(s, line_y(470), line_y(502), 0x0000FFFF, -0.5f);
+            s.bp(bp::kZMode, 0);
+            perspective_quad(s, x, 0xFF0000FF);
+            s.bp(bp::kCopySource, 480u | 470u << 10);
+            s.bp(bp::kCopySize, 31u | 31u << 10);
+            s.bp(bp::kCopyDest, 0x00100000 >> 5);
+            s.bp(bp::kCopyExecute, 6u << 4);  // RGBA8 texture copy, no clear
+            setup(s);
+            texture_stage(s, 0x00100000, 32, 32);
+            s.bp(0xC0, 0x8FFF8);  // color: d = texture color
+            s.bp(0xC1, 0x8FFC0);  // alpha: d = texture alpha
+            quad(s, -1.0f, -0.5f, 0xFFFFFFFF);
+            // The display copy of the 608x456 rectangle, clearing it to black at far depth.
+            s.bp(bp::kClearAR, 0);
+            s.bp(bp::kClearGB, 0);
+            s.bp(bp::kClearZ, 0xFFFFFF);
+            s.bp(bp::kBlendMode, 0x18);
+            s.bp(bp::kZMode, 1u << 4);
+            s.bp(bp::kCopySource, 0);
+            s.bp(bp::kCopySize, 607u | 455u << 10);
+            s.bp(bp::kCopyYScale, 256);
+            s.bp(bp::kCopyExecute, 1u << 14 | 1u << 11);
+            s.bp(bp::kZMode, 0);
+            run(s);
+            if (x == -2.0f) {
+                EXPECT_EQ(renderer->render_interpolated(0.5f), VkRenderer::Interpolated::None) << "scale " << k;
+            }
+        }
+        ASSERT_EQ(renderer->display_width(), 608 * k);
+        EXPECT_EQ(display_pixel(40 * k, 264 * k), 0x00FF00FFu) << "scale " << k;
+        EXPECT_EQ(renderer->stats().preserved_starts, 2u) << "scale " << k;
+        for (const float alpha : {0.5f, 1.0f}) {
+            ASSERT_EQ(renderer->render_interpolated(alpha), VkRenderer::Interpolated::Rendered) << "scale " << k;
+            EXPECT_EQ(display_pixel(40 * k, 264 * k), 0x00FF00FFu) << "scale " << k << " alpha " << alpha;
+            EXPECT_EQ(display_pixel(320 * k, 264 * k), alpha < 1.0f ? 0xFF0000FFu : 0x000000FFu) << "scale " << k;
+            EXPECT_EQ(display_pixel(384 * k, 264 * k), alpha < 1.0f ? 0x000000FFu : 0xFF0000FFu) << "scale " << k;
+        }
+        // The guest's EFB is left alone: the scratch space keeps its green.
+        EXPECT_EQ(pixel(500 * k, 480 * k), 0x00FF00FFu) << "scale " << k;
+    }
+}
+
+// Reads `rows` rows of tiles, `stride` bytes apart, of a `width` x `height` texture at
+// `address` in guest memory and decodes them.
+std::vector<uint8_t> read_texture(const Memory& mem, uint32_t address, uint32_t format, uint32_t width,
+                                  uint32_t height, uint32_t stride, uint32_t rows) {
+    const uint32_t row_bytes = texture_byte_size(format, width, texture_tile(format).height);
+    std::vector<uint8_t> tiles(texture_byte_size(format, width, height));
+    for (uint32_t row = 0; row < rows; ++row) {
+        EXPECT_TRUE(mem.copy_out(address + row * stride, {tiles.data() + row * row_bytes, row_bytes}));
+    }
+    std::vector<uint8_t> texels(size_t{width} * height * 4);
+    decode_texture(format, width, height, tiles.data(), nullptr, 0, texels.data());
+    return texels;
+}
+
+// Draws the RGBA8 texture copy at `address` (`width` x `height`) over the whole EFB.
+void show_texture(Stream& s, uint32_t address, uint32_t width, uint32_t height) {
+    setup(s);
+    texture_stage(s, address, width, height);
+    s.bp(0xC0, 0x8FFF8);  // color: d = texture color
+    s.bp(0xC1, 0x8FFC0);  // alpha: d = texture alpha
+    quad(s, -1.0f, 1.0f, 0xFFFFFFFF);
+}
+
+// With copy_readback, texture copies write their texels to guest memory as the console
+// does: tiled in their texture format, a row of tiles every `stride` bytes, at 1x from a
+// scaled or multisampled EFB. Without it only the marker is written.
+TEST_F(GxGpu, TextureCopiesWriteTheirTexelsToGuestMemoryWhenAsked) {
+    constexpr uint32_t kDest = 0x00100000, kSpan = 4096;
+    constexpr uint32_t kRowBytes = 16 * 64, kStride = 40 * 32;  // 64 RGBA8 texels take 1024 bytes a row
+    auto draw_and_copy = [](Stream& s) {
+        setup(s);
+        quad(s, -1.0f, 0.0f, 0xFF0000FF);  // GX columns 0-319 red
+        quad(s, 0.0f, 1.0f, 0x00FF0080);   // the rest green, alpha 0x80
+        s.bp(bp::kCopySource, 288u | 100u << 10);
+        s.bp(bp::kCopySize, 63u | 7u << 10);  // 64x8: two rows of tiles
+        s.bp(bp::kCopyDest, kDest >> 5);
+        s.bp(bp::kCopyStride, kStride / 32);
+        s.bp(bp::kCopyExecute, texture_copy(6));
+    };
+    auto untouched = [this](uint32_t from, uint32_t to) {
+        for (uint32_t i = from; i < to; ++i) {
+            if (mem.read8(kDest + i) != 0xCD) return false;
+        }
+        return true;
+    };
+    const std::vector<uint8_t> filler(kSpan, 0xCD);
+
+    ASSERT_TRUE(mem.copy_in(kDest, filler));
+    Stream plain;
+    draw_and_copy(plain);
+    run(plain);
+    EXPECT_TRUE(untouched(8, kSpan));  // the marker only
+    EXPECT_EQ(renderer->stats().copy_readbacks, 0u);
+
+    struct Case {
+        uint32_t scale, msaa;
+    };
+    for (const Case c : {Case{1, 1}, Case{2, 4}}) {
+        rebuild(c.scale, {.msaa = c.msaa, .copy_readback = true});
+        ASSERT_TRUE(mem.copy_in(kDest, filler));
+        Stream s;
+        draw_and_copy(s);
+        run(s);
+        EXPECT_EQ(renderer->stats().copy_readbacks, 1u);
+        const auto texels = read_texture(mem, kDest, texfmt::kRGBA8, 64, 8, kStride, 2);
+        for (uint32_t y = 0; y < 8; ++y) {
+            for (const uint32_t x : {0u, 31u, 32u, 63u}) {
+                EXPECT_EQ(efb_pixel(texels, x, y, 64), x < 32 ? 0xFF0000FFu : 0x00FF0080u)
+                    << "scale " << c.scale << " at " << x << "," << y;
+            }
+        }
+        EXPECT_TRUE(untouched(kRowBytes, kStride)) << "scale " << c.scale;  // between the rows
+        EXPECT_TRUE(untouched(kStride + kRowBytes, kSpan)) << "scale " << c.scale;
+
+        // Texture loads still find the copy on the GPU.
+        Stream sample;
+        show_texture(sample, kDest, 64, 8);
+        run(sample);
+        EXPECT_EQ(renderer->stats().efb_copy_samples, 1u) << "scale " << c.scale;
+        EXPECT_EQ(renderer->stats().texture_decodes, 0u) << "scale " << c.scale;
+    }
+}
+
+// Every copy format lands in guest memory in its texture layout, holding the texel the
+// GPU copy is sampled as: the first texels of a copy of a solid color and depth.
+TEST_F(GxGpu, TextureCopyReadbacksEncodeEveryCopyFormat) {
+    rebuild(1, {.copy_readback = true});
+    struct Case {
+        const char* name;
+        uint32_t format;
+        bool intensity, depth;
+        std::vector<uint8_t> bytes;
+    };
+    // The color is (0x40, 0x80, 0xC0, 0xA0), its intensity 116; the depth 0x123456.
+    const Case cases[] = {
+        {"I4", 0, true, false, {0x77}},           {"I8", 1, true, false, {0x74}},
+        {"IA4", 2, true, false, {0xA7}},          {"IA8", 3, true, false, {0xA0, 0x74}},
+        {"R4", 0, false, false, {0x44}},          {"RA8", 3, false, false, {0xA0, 0x40}},
+        {"RGB565", 4, false, false, {0x44, 0x18}}, {"RGB5A3", 5, false, false, {0x54, 0x8C}},
+        {"RGBA8", 6, false, false, {0xA0, 0x40}}, {"A8", 7, false, false, {0xA0}},
+        {"R8", 8, false, false, {0x40}},          {"G8", 9, false, false, {0x80}},
+        {"B8", 10, false, false, {0xC0}},         {"RG8", 11, false, false, {0x80, 0x40}},
+        {"GB8", 12, false, false, {0xC0, 0x80}},  {"Z4", 0, false, true, {0x11}},
+        {"Z8", 1, false, true, {0x12}},           {"Z16", 3, false, true, {0x12, 0x34}},
+        {"Z24X8", 6, false, true, {0xFF, 0x12}},  {"Z8M", 9, false, true, {0x34}},
+        {"Z8L", 10, false, true, {0x56}},         {"Z16L", 12, false, true, {0x34, 0x56}},
+    };
+    Stream s;
+    setup(s);
+    s.bp(bp::kClearZ, 0x123456);
+    s.bp(bp::kZMode, 1u << 4);
+    copy_and_clear(s);
+    s.bp(bp::kZMode, 0);
+    quad(s, -1.0f, 1.0f, 0x4080C0A0);
+    run(s);
+    const auto setup_readbacks = renderer->stats().copy_readbacks;
+    uint32_t dest = 0x00100000;
+    for (const Case& c : cases) {
+        dest += 0x1000;
+        ASSERT_TRUE(mem.copy_in(dest, std::vector<uint8_t>(64, 0xCD)));
+        Stream copy;
+        copy.bp(bp::kPeControl, c.depth ? 3 : 1);
+        copy.bp(bp::kCopySource, 0);
+        copy.bp(bp::kCopySize, 7u | 7u << 10);
+        copy.bp(bp::kCopyDest, dest >> 5);
+        copy.bp(bp::kCopyStride, 0);
+        copy.bp(bp::kCopyExecute, texture_copy(c.format, c.intensity));
+        copy.bp(bp::kPeControl, 1);
+        run(copy);
+        for (size_t i = 0; i < c.bytes.size(); ++i) EXPECT_EQ(mem.read8(dest + i), c.bytes[i]) << c.name << " byte " << i;
+    }
+    EXPECT_EQ(renderer->stats().copy_readbacks - setup_readbacks, std::size(cases));
+}
+
+// Half-size copies of a scaled EFB average the four GX pixels of each texel.
+TEST_F(GxGpu, TextureCopyReadbacksAreAtNativeResolution) {
+    rebuild(3, {.copy_readback = true});
+    Stream s;
+    setup(s);
+    quad(s, -1.0f, 0.0f, 0xFF0000FF);
+    quad(s, 0.0f, 1.0f, 0x00FF00FF);
+    s.bp(bp::kCopySource, 313u);
+    s.bp(bp::kCopySize, 15u | 3u << 10);  // GX columns 313-328: texel 3 averages 319 and 320
+    s.bp(bp::kCopyDest, 0x00100000 >> 5);
+    s.bp(bp::kCopyExecute, texture_copy(6) | 1u << 9);
+    run(s);
+    const auto texels = read_texture(mem, 0x00100000, texfmt::kRGBA8, 8, 2, 0, 1);
+    EXPECT_EQ(efb_pixel(texels, 2, 0, 8), 0xFF0000FFu);
+    EXPECT_EQ(efb_pixel(texels, 3, 1, 8), 0x808000FFu);
+    EXPECT_EQ(efb_pixel(texels, 4, 0, 8), 0x00FF00FFu);
+}
+
+// A written-back copy stays on the GPU while its texels are in guest memory; once the
+// guest has written there (and invalidated its textures, as it must), loads decode memory.
+TEST_F(GxGpu, WrittenBackCopiesGiveWayToGuestWrites) {
+    rebuild(2, {.copy_readback = true});
+    Stream s;
+    setup(s);
+    quad(s, -1.0f, 1.0f, 0xFF0000FF);
+    s.bp(bp::kCopySource, 0);
+    s.bp(bp::kCopySize, 3u | 3u << 10);
+    s.bp(bp::kCopyDest, 0x00100000 >> 5);
+    s.bp(bp::kCopyExecute, texture_copy(6));
+    show_texture(s, 0x00100000, 4, 4);
+    run(s);
+    EXPECT_EQ(renderer->stats().efb_copy_samples, 1u);
+    EXPECT_EQ(pixel(100, 100), 0xFF0000FFu);
+
+    solid_rgba8_tile(mem, 0x00100000, 0x00, 0x00, 0xFF, 0xFF);
+    Stream again;
+    again.bp(bp::kTexInvalidate, 0);
+    show_texture(again, 0x00100000, 4, 4);
+    run(again);
+    EXPECT_EQ(renderer->stats().efb_copy_samples, 1u);
+    EXPECT_EQ(renderer->stats().texture_decodes, 1u);
+    EXPECT_EQ(pixel(100, 100), 0x0000FFFFu);
+}
+
+// Rows of tiles past the end of RAM are dropped; the rest are written and the copy stays usable.
+TEST_F(GxGpu, TextureCopyReadbacksStopAtTheEndOfRam) {
+    rebuild(1, {.copy_readback = true});
+    constexpr uint32_t kDest = Memory::kMem1Size - 1024;  // physical: one row of 64 RGBA8 texels left
+    ASSERT_TRUE(Memory::is_mapped(kDest, 1024));
+    ASSERT_FALSE(Memory::is_mapped(kDest + 1024, 1));
+    Stream s;
+    setup(s);
+    quad(s, -1.0f, 1.0f, 0xFF0000FF);
+    s.bp(bp::kCopySource, 0);
+    s.bp(bp::kCopySize, 63u | 7u << 10);  // two rows of tiles
+    s.bp(bp::kCopyDest, kDest >> 5);
+    s.bp(bp::kCopyStride, 0);
+    s.bp(bp::kCopyExecute, texture_copy(6));
+    run(s);
+    EXPECT_EQ(renderer->stats().copy_readbacks, 1u);
+    const auto texels = read_texture(mem, kDest, texfmt::kRGBA8, 64, 4, 0, 1);
+    EXPECT_EQ(efb_pixel(texels, 63, 3, 64), 0xFF0000FFu);
+
+    Stream sample;
+    show_texture(sample, kDest, 64, 8);
+    run(sample);
+    EXPECT_EQ(renderer->stats().efb_copy_samples, 1u);
+}
+
+// Replays redo a frame's copies on the GPU only: guest memory keeps what the game copied.
+TEST_F(GxGpu, ReplaysNeverWriteCopiesToGuestMemory) {
+    rebuild(1, {.copy_readback = true});
+    renderer->set_interpolation(true);
+    for (const float x : {0.0f, -2.0f, 2.0f}) {
+        Stream s;
+        setup(s);
+        perspective_quad(s, x, 0xFF0000FF);
+        s.bp(bp::kCopySource, 304u | 248u << 10);
+        s.bp(bp::kCopySize, 31u | 31u << 10);
+        s.bp(bp::kCopyDest, 0x00100000 >> 5);
+        s.bp(bp::kCopyExecute, texture_copy(6));
+        setup(s);
+        texture_stage(s, 0x00100000, 32, 32);
+        s.bp(0xC0, 0x8FFF8);  // color: d = texture color
+        s.bp(0xC1, 0x8FFC0);  // alpha: d = texture alpha
+        quad(s, -1.0f, -0.5f, 0xFFFFFFFF);
+        display_copy(s, true, true, 0x000000FF);
+        run(s);
+    }
+    EXPECT_EQ(renderer->stats().copy_readbacks, 3u);
+    EXPECT_EQ(renderer->stats().efb_copy_samples, 3u);
+    std::vector<uint8_t> written(texture_byte_size(texfmt::kRGBA8, 32, 32));
+    ASSERT_TRUE(mem.copy_out(0x00100000, written));
+    EXPECT_EQ(efb_pixel(read_texture(mem, 0x00100000, texfmt::kRGBA8, 32, 32, 0, 8), 16, 16, 32), 0x000000FFu);
+
+    ASSERT_EQ(renderer->render_interpolated(0.5f), VkRenderer::Interpolated::Rendered);
+    EXPECT_EQ(display_pixel(40, 264) >> 8, 0xFF0000u);  // the copy, refreshed halfway
+    std::vector<uint8_t> after(written.size());
+    ASSERT_TRUE(mem.copy_out(0x00100000, after));
+    EXPECT_EQ(after, written);
+    EXPECT_EQ(renderer->stats().copy_readbacks, 3u);
 }
 
 // A triangle strip of `count` vertices zigzagging over the whole EFB: at about 150

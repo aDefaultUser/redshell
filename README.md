@@ -5,7 +5,7 @@
 <h1 align="center">RedShell</h1>
 
 <p align="center">
-  A clean-room static recompilation of Mario Kart Wii (PAL <code>RMCP01</code>) to native C++20 and Vulkan.
+  A clean-room static recompilation of Mario Kart Wii to native C++20 and Vulkan. Tested with PAL <code>RMCP01</code>.
 </p>
 
 <p align="center">
@@ -35,6 +35,7 @@ from your disc lands in `build/`, which is gitignored.
 | 4. Audio, movies and races | Software AX audio mixer to SDL3 or WAV, THP movie playback with LC and AI DMA, 3D races with depth of field, bloom and fog | Done |
 | 5. High-res rendering and frame interpolation | 1x to 4x scaling, PAL60 and 16:9, MSAA, 16x anisotropic filtering, crisp display copy, uncapped 3D frame interpolation | Done |
 | 6. Retro Rewind and Retro WFC | Offline Kamek v2 and WWFC payload lifting, Riivolution XML/FST/VFS overlay, `/dev/es` signing, async IOS networking, Wii Wheel left-stick steering, full-speed 60 Hz pacing | Done |
+| 7. Multiplayer, accuracy and portability | Split-screen, Retro Rewind interpolation, EFB readback, audio and Broadway math. Public races, other retail discs and native ports still need testing. | In progress |
 
 See [PROGRESS.md](PROGRESS.md) for the full milestone checklist, the configurations
 that have been tested and the work that remains.
@@ -54,7 +55,8 @@ the scale, for example `RedShell | MarioKartWii | 240.0 FPS (60.0 Hz, 100%) | 3x
 
 1. **Install the requirements.** Rust (stable) with Cargo, CMake 3.25 or newer,
    Ninja, Clang with C++20, and the system packages for SDL3, the Vulkan loader
-   and headers, shaderc, zlib and GoogleTest. Linux only for now.
+   and headers, shaderc, OpenSSL 3, zlib and GoogleTest. The commands below use Linux.
+   See [Other hosts](#other-hosts) for the Windows and macOS build status.
 
 2. **Provide the Wii common key.** It is not included. Put it in
    `keys/wii-common-key.bin` (16 raw bytes or 32 hex characters), or set
@@ -109,6 +111,68 @@ the scale, for example `RedShell | MarioKartWii | 240.0 FPS (60.0 Hz, 100%) | 3x
        --dump-wav build/audio.wav
    ```
 
+### Native play at high refresh rates
+
+Once the corresponding build is ready, use the local launcher from the repository root.
+
+```sh
+./tools/play-native pal
+./tools/play-native retro
+```
+
+The launcher uses a 1280×720 window, 2× internal resolution, 1× MSAA, 8× AF
+and a 165 FPS presentation cap. Motion interpolation keeps game timing at
+about 60 Hz. Set another cap with `--fps 144` or `--fps 240`. The frame rate
+can drop during transitions, and the display can show only as many frames as
+its refresh rate permits.
+
+Each launch runs under `build/play/pal` or `build/play/retro`, with its own
+`nand` save directory. Relative output paths are resolved there. This keeps
+the launch separate from the usual console keys and saves. The Retro Rewind
+XML defaults to `build/retrorewind/riivolution/RetroRewind6.xml`. Set
+`REDSHELL_RETRO_XML` to use the XML you supplied at lift time if it lives elsewhere.
+Press Enter to confirm on a GameCube controller and 2 for the sideways Wii
+Remote in Retro Rewind. See [Controls](#controls).
+
+### Local decompilation
+
+[Export a linked image for REA or generate the full C listing](tools/DECOMPILATION.md)
+from the same inputs as your native build. The local index maps decompiled
+functions to the generated C++ by module, address, symbol and line number.
+The playable build uses the C++ shards. The C listing contains inferred types
+and control flow for inspection.
+
+### Disc regions
+
+The lifter compares the game ID in `sys/boot.bin` with the layouts of `main.dol`
+and `StaticR.rel`. It selects the load addresses and Kamek binary for PAL
+(`RMCP01`), USA (`RMCE01`), Japan (`RMCJ01`) or Korea (`RMCK01`). Only PAL has
+been tested with a retail disc. Use a separate generated directory, CMake build
+and NAND per region. The runtime checks the DOL layout at boot.
+
+Use the region's own symbols or the full PAL symbol files from step 4. The
+lifter recognizes the PAL files by `IOS_Open` and `_prolog` respectively and
+translates functions in known [MKW-SP address ranges](https://github.com/mkw-sp/mkw-sp/blob/d2511168/port.py).
+It omits functions that cross a gap. Partial symbol files without those markers
+must already match the target. The second entry to `IOS_Open` follows the resolved
+function. The `--region pal|usa|japan|korea` override is for known custom layouts.
+
+Retro WFC requires a payload for the same game code as the disc. Only PAL has a
+verified Pulsar heap placement. For other regions the lifter reports the heap
+pointer to use with `--kamek-heap`. If the boot diagnostic reports a different
+allocation, lift again with that `--kamek-base` and the same heap pointer.
+
+### Other hosts
+
+* Windows x64 builds with MinGW-w64, Ninja and the dependencies in step 1.
+  Use `g++` in place of `clang++` in a MinGW environment. The memory mappings
+  require Windows 10 version 1803 or newer. The cross-build ran under Wine.
+  Native Windows still needs testing. CMake rejects MSVC's `cl.exe`.
+* The experimental macOS backend uses POSIX shared memory, x86-64 or arm64
+  fibers and Vulkan through MoltenVK. Use Apple Clang and the Vulkan SDK.
+  The fiber assembly cross-compiles for both architectures. The full macOS
+  build and renderer still need a Mac.
+
 ### Retro Rewind and other Pulsar mods
 
 RedShell lifts Pulsar/Kamek mods offline. `--riivolution` reads a Riivolution XML: its
@@ -116,7 +180,8 @@ selected options' `<memory>` patches and the Kamek module next to its loader
 (`Code.pul`) are linked into the lifted image, and at run time the same XML maps the
 mod's files and folders onto the disc. Retro Rewind v6.13.5 (PAL) boots, saves its
 settings under `/shared2/Pulsar/RetroRewind6` in the NAND sandbox and races its custom
-tracks:
+tracks. To play split-screen, add `--controller wiimote --players 2` or
+`--controller wiimote --players 4` to the player command and choose Multiplayer.
 
 ```sh
 ./target/release/redshell lift build/extracted --out build/generated-rr \
@@ -184,9 +249,16 @@ time. Save the one the server sends (`rwfc-payload-RMCPD00.bin` for PAL) and pas
 Both `redshell_play` and `redshell_boot` accept:
 
 * `--controller gc|wiimote|both` picks the emulated controller (default `gc`).
-* `--press FIRST-LAST:BUTTON[+BUTTON...]` holds buttons over a range of frames.
-  Buttons are `A B X Y Start Minus Home Up Down Left Right L R Z 1 2 C`, and `+`
-  on its own means Start / plus.
+* `--players 1-4` connects that many local players (default 1), each with the
+  controller `--controller` picks in their own port or channel.
+* `--press [P1-4:]FIRST-LAST:BUTTON[+BUTTON...]` holds buttons over a range of frames,
+  for player 1 unless prefixed with `P2:` to `P4:`. Buttons are
+  `A B X Y Start Minus Home Up Down Left Right L R Z 1 2 C`, and `+` on its own means
+  Start / plus.
+* `--efb-readback` also writes each EFB texture copy to guest memory in its texture
+  format, as the console does, for games that read copies on the CPU. Each copy then
+  waits for the GPU, so it is off by default; `redshell_boot` needs `--render` for it.
+  The summary counts the copies read back.
 * `--screenshot FRAME:PATH.png` saves the displayed frame.
 * `--mod-dir DIR` overlays files on top of the disc.
 * `--riivolution XML` applies a Riivolution XML's file and folder patches (see above).
@@ -196,7 +268,7 @@ Both `redshell_play` and `redshell_boot` accept:
   Retro WFC check at sign-in. Without the flag, `$REDSHELL_KEYS_BIN` and then
   `keys/keys.bin` are used if present; without a key, offline play is unaffected.
 
-Each NAND sandbox is one console. On first boot RedShell gives it a PAL product code
+Each NAND sandbox is one console. On first boot RedShell gives it a regional product code
 and serial number, a MAC address and a registered Wii number, and keeps them in
 `redshell_identity.txt` and the WiiConnect24 configuration, so the console looks the
 same to online services on every boot. A NAND imported from a real console keeps its own
@@ -227,6 +299,9 @@ same to online services on every boot. A NAND imported from a real console keeps
   frames. Presented frames are interpolated: 3D objects and the camera move smoothly
   between the last two game frames, one game frame behind, while 2D layouts and the
   HUD stay as drawn. The game itself and its audio always run at the console's rate.
+* `--measure-from N` reports presented FPS and game frames per second from VI
+  retrace N until exit. Choose N earlier than `--frames` when using both.
+  The full-session average is printed separately.
 * `--no-interpolate` turns interpolation off, the same as `--fps native`, wherever it
   appears among the options.
 * `--60hz` (default) or `--50hz` picks the console's PAL60 setting, and
@@ -237,6 +312,7 @@ same to online services on every boot. A NAND imported from a real console keeps
   also `--tear-free`). `--vsync` waits for the display (FIFO) and
   `--allow-tearing` presents at once even mid-scanout (immediate). A driver that
   lacks the chosen mode falls back to the nearest one it offers.
+* `--keyboard-player 1-4|none` picks the player the keyboard drives (default 1).
 * `--size WxH`, `--frames N`, `--unlocked` (no real-time pacing, no interpolation)
   and `--mute` (no audio device).
 
@@ -272,6 +348,13 @@ In Wii Remote mode (`--controller wiimote` or `--controller both`) the remote is
 Wheel: a gamepad's left stick tilts its emulated accelerometer to steer, while the
 d-pad stays separate, so tricks never steer.
 
+With `--players 2` to `4`, each gamepad drives its own player: the players without the
+keyboard get one first, then the keyboard's player, which it shares. A gamepad keeps its
+player across hotplugs, and one beyond the player count waits as a spare. Offline Retro
+Rewind races have been checked with two and four scripted Wii Remotes. To press
+2 on the second remote during frames 1380 to 1385, use
+`--controller wiimote --players 2 --press P2:1380-1385:2`.
+
 ## Architecture
 
 ```
@@ -303,7 +386,7 @@ keys/                your Wii common key goes here (gitignored)
   OS calls, following the Wii's priority rules, and virtual time jumps ahead when
   every thread is waiting.
 * **Devices.** DVD reads come from the extracted disc, NAND is a sandboxed folder,
-  and VI produces retraces at the PAL rate.
+  and VI follows the selected PAL or NTSC timing.
 * **Graphics.** The game's own GX code writes real command packets to the
   write-gather pipe. The runtime decodes them, transforms vertices, decodes
   textures and runs the TEV stages in a Vulkan uber-shader. EFB copies become GPU
@@ -318,44 +401,48 @@ keys/                your Wii common key goes here (gitignored)
   blend into its neighbor; when a group stays the same size and no copy stands where
   another was, runs that move alike in draw order (the wheels of each kart) pair in
   that order. Groups of more than 64 copies pair in draw order only. Orthographic draws stay as recorded, and camera cuts or
-  teleports snap to the newest frame. Replays draw into an EFB of their own, so they
+  teleports snap to the newest frame. When a game draws over what an earlier frame left
+  in the EFB beyond its starting clear, the next frames keep a snapshot of their
+  starting EFB, so replays begin from the same picture (the summary counts these
+  preserved starts). Replays draw into an EFB of their own, so they
   can be presented between the guest's GX commands while it emulates the next frame,
   within the time the emulation leaves of each retrace (not with `--vsync`, whose
   presents wait for the display).
 * **Audio.** The game's own AX library builds its voice list every 3 ms. The
   runtime plays the DSP's part: it decodes ADPCM, PCM16 and PCM8 voices, resamples
-  them, applies envelopes, filters and the aux effect buses, and sends 96 stereo
-  samples per frame to SDL3 or a WAV file.
-* **Input.** SDL3 keyboard and gamepad events, or `--press` scripts, feed a
-  GameCube controller in port 0 and a Wii Remote on channel 0.
+  them, applies envelopes, low-pass and biquad filters and the aux effect buses,
+  then folds surround or rear channels into stereo and applies the master volume.
+  The four 6 kHz Wii Remote buses go to guest memory. Streamed speaker ADPCM is
+  decoded once and mixed into the 32 kHz stereo output for SDL3 or WAV.
+* **Input.** SDL3 keyboard and gamepad events, or `--press` scripts, feed up to four
+  local players. Player N has a GameCube controller in port N-1 and/or a Wii Remote on
+  channel N-1 with its player LED lit; the other ports report no controller.
 
 ## Known limitations
 
-* **Audio is simplified.** Biquad filters, surround panning, the master volume
-  and the Wii Remote speaker are not modeled, so loud race scenes can clip.
-* **EFB copies stay on the GPU.** Textures made with `GXCopyTex` are sampled
-  directly but never written back to guest RAM, so CPU reads of them see stale data.
-* **`frsqrte` and `fres` are not yet bit-exact.** They follow Broadway's estimate
-  tables closely and are deterministic, but have not been verified against real
-  hardware.
-* **Single-precision stores** round with the host mode instead of truncating like
-  Broadway.
+* **Online play.** Sign-in has been demonstrated. Local peer tests cover socket
+  behavior. Public matchmaking and a completed Retro WFC race remain unverified.
+* **Audio.** Remote speakers share the host stereo mix. Surround downmix and remote
+  resampling are approximations, and loud scenes can still clip.
+* **EFB copies.** CPU reads require `--efb-readback`. The default GPU path avoids
+  waiting for each copy.
+* **Floating point.** Reciprocal estimates use published hardware measurements.
+  Single-precision stores truncate. The tests check result bits and edge cases.
+  Hardware exception flags and direct console comparisons remain incomplete.
 * **The GPU finishes instantly.** Draw-done and draw-sync interrupts fire as soon
   as the game asks for them.
 * **Interpolation moves positions only.** Lighting, texture coordinate matrices and
   effects built from EFB copies come from the newest frame. Draws using more than 10
   position matrices are drawn as recorded.
-* **Retro Rewind is not interpolated yet.** It makes an EFB scratch copy below line
-  456, outside the rectangle the previous display copy cleared, which frame
-  interpolation cannot replay safely. Retro Rewind therefore presents its native 60
-  FPS while vanilla Mario Kart Wii interpolates.
+* **Interpolation startup.** A frame that reads outside the last display clear
+  can only be replayed once its starting EFB has been saved. The first such
+  frame can appear at the native rate.
 * **Race starts are CPU-bound.** A race issues about 13,000 small draws per frame, and
   emulating and drawing one takes 13 to 27 ms of the 20 ms a 50 Hz frame has, so the
   countdown and the first seconds interpolate little. Over a Luigi Circuit race start on
   an RX 9070 XT, `redshell_play` presents about 205 FPS at 3x and 125 FPS at 4x with the
   default settings (up from 76 and 57 before presenting during emulation and cheaper
   EFB rewrites), at full game speed and without dropped audio.
-* **Linux only.** The memory model relies on `mmap` and `memfd_create`.
 
 ## Legal and clean-room notice
 

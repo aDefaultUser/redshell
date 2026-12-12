@@ -7,6 +7,7 @@
 #include <random>
 #include <stdexcept>
 #include <system_error>
+#include <utility>
 
 namespace redshell::hle {
 namespace {
@@ -14,6 +15,39 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr uint32_t kSettingTxtKey = 0x73B5DBFA;
+
+// What a console sold in the disc's region has (Dolphin's Boot_BS2Emu.cpp region settings).
+struct RegionSettings {
+    const char* area;
+    const char* video;
+    const char* game;
+    const char* code;
+    uint8_t language;
+};
+constexpr RegionSettings kEurope{"EUR", "PAL", "EU", "LEH", kLanguageEnglish};
+constexpr RegionSettings kUsa{"USA", "NTSC", "US", "LU", kLanguageEnglish};
+constexpr RegionSettings kJapan{"JPN", "NTSC", "JP", "LJH", kLanguageJapanese};
+constexpr RegionSettings kKorea{"KOR", "NTSC", "KR", "LKH", kLanguageKorean};
+
+const RegionSettings& region_settings(char region) {
+    switch (region) {
+        case 'E': return kUsa;
+        case 'J': return kJapan;
+        case 'K': return kKorea;
+        default: return kEurope;
+    }
+}
+
+// The languages the disc's region offers, as Dolphin limits them: Japanese and Korean
+// discs have one; USA English, French and Spanish; PAL English to Dutch.
+uint8_t language_for_region(char region, uint8_t language) {
+    switch (region) {
+        case 'J': return kLanguageJapanese;
+        case 'K': return kLanguageKorean;
+        case 'E': return language == 1 || language == 3 || language == 4 ? language : kLanguageEnglish;
+        default: return language >= 1 && language <= 6 ? language : kLanguageEnglish;
+    }
+}
 constexpr const char* kIdentityFile = "redshell_identity.txt";
 constexpr std::array<uint8_t, 3> kNintendoOui = {0x00, 0x17, 0xAB};
 
@@ -70,7 +104,50 @@ std::string read_text(const fs::path& path) {
     return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
 }
 
+uint16_t be16(std::span<const uint8_t> bytes, size_t at) { return static_cast<uint16_t>(bytes[at] << 8 | bytes[at + 1]); }
+
+int32_t index_of(std::string_view value, std::initializer_list<std::string_view> names) {
+    int32_t index = 0;
+    for (const std::string_view name : names) {
+        if (value == name) return index;
+        ++index;
+    }
+    return -1;
+}
+
 }  // namespace
+
+int32_t product_area(std::string_view area) {
+    return index_of(area, {"JPN", "USA", "EUR", "AUS", "BRA", "TWN", "ROC", "KOR", "HKG", "ASI", "LTN", "SAF", "CHN"});
+}
+
+int32_t product_game_region(std::string_view game) {
+    constexpr std::pair<std::string_view, int32_t> kRegions[] = {{"JP", 0}, {"US", 1}, {"EU", 2}, {"KR", 4}, {"CN", 5}};
+    for (const auto& [name, number] : kRegions) {
+        if (game == name) return number;
+    }
+    return -1;
+}
+
+// "SCv0", an item count, their offsets, then items: a type (top 3 bits) and name length - 1,
+// the name, and the data (Dolphin's SysConf.cpp).
+std::optional<uint8_t> sysconf_byte(std::span<const uint8_t> sysconf, std::string_view name) {
+    constexpr uint8_t kTypeByte = 3;
+    if (sysconf.size() < 6 || std::string_view(reinterpret_cast<const char*>(sysconf.data()), 4) != "SCv0") {
+        return std::nullopt;
+    }
+    const size_t count = be16(sysconf, 4);
+    for (size_t i = 0; i < count && 8 + 2 * i <= sysconf.size(); ++i) {
+        const size_t at = be16(sysconf, 6 + 2 * i);
+        if (at >= sysconf.size()) continue;
+        const size_t length = (sysconf[at] & 0x1F) + 1;
+        if (at + 1 + length >= sysconf.size() || (sysconf[at] >> 5) != kTypeByte) continue;
+        if (std::string_view(reinterpret_cast<const char*>(&sysconf[at + 1]), length) == name) {
+            return sysconf[at + 1 + length];
+        }
+    }
+    return std::nullopt;
+}
 
 std::array<uint8_t, kSettingTxtSize> encode_setting_txt(const ConsoleIdentity& identity) {
     const std::string text = "AREA=" + identity.area + "\r\nMODEL=" + identity.model + "\r\nDVD=0\r\nMPCH=0x7FFE\r\nCODE=" +
@@ -90,8 +167,14 @@ std::map<std::string, std::string> decode_setting_txt(std::span<const uint8_t> e
     return parse_lines(text);
 }
 
-ConsoleIdentity load_console_identity(const fs::path& nand_root) {
+ConsoleIdentity load_console_identity(const fs::path& nand_root, char region) {
+    const RegionSettings& defaults = region_settings(region);
     ConsoleIdentity identity;
+    identity.area = defaults.area;
+    identity.model = std::string("RVL-001(") + defaults.area + ")";
+    identity.code = defaults.code;
+    identity.video = defaults.video;
+    identity.game = defaults.game;
     const fs::path identity_path = nand_root / kIdentityFile;
     const auto saved = parse_lines(read_text(identity_path));
     const auto value = [&saved](const char* key) {
@@ -101,8 +184,9 @@ ConsoleIdentity load_console_identity(const fs::path& nand_root) {
 
     std::random_device random;
     bool changed = false;
+    // A product code saved for another region's disc stays in the file for that region.
     if (const std::string code = value("CODE"); code.size() >= 2 && code.size() <= 3) {
-        identity.code = code;
+        if (code[1] == identity.code[1]) identity.code = code;
     } else {
         changed = true;
     }
@@ -159,8 +243,14 @@ ConsoleIdentity load_console_identity(const fs::path& nand_root) {
             take("VIDEO", &identity.video);
             take("GAME", &identity.game);
             identity.from_setting_txt = true;
+            identity.region_mismatch = identity.game != defaults.game;
         }
     }
+
+    const std::string sysconf = read_text(nand_root / fs::path(kSysconfPath).relative_path());
+    const auto language =
+        sysconf_byte(std::span(reinterpret_cast<const uint8_t*>(sysconf.data()), sysconf.size()), "IPL.LNG");
+    identity.language = language_for_region(region, language.value_or(defaults.language));
     return identity;
 }
 

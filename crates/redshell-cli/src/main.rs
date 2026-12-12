@@ -1,5 +1,6 @@
 //! `redshell`: inspect and extract Wii discs, and lift their code to C++20.
 
+mod elf;
 mod riivolution;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -8,9 +9,10 @@ use redshell_disc::{load_common_key, yaz0, Partition, WiiDisc};
 use redshell_ppc::analysis::analyze;
 use redshell_ppc::codegen::{generate, CodegenOptions, BANNER};
 use redshell_ppc::dol::Dol;
-use redshell_ppc::kamek::Region;
+use redshell_ppc::kamek::DEFAULT_BASE as KAMEK_STATIC_BASE;
 use redshell_ppc::manifest::{HleOverride, KamekModule, Manifest, WwfcModule};
 use redshell_ppc::program::Program;
+use redshell_ppc::region::Region;
 use redshell_ppc::rel::Rel;
 use redshell_ppc::symbols::parse_u32;
 use redshell_ppc::SectionKind;
@@ -48,6 +50,13 @@ enum Command {
         #[arg(long)]
         common_key: Option<PathBuf>,
     },
+    /// Export the relocated PowerPC program and function map for REA or Ghidra.
+    ExportElf {
+        /// Manifest produced by lift.
+        manifest: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Lift main.dol and StaticR.rel from an extracted directory to C++20.
     Lift {
         /// Directory produced by `redshell extract`.
@@ -60,12 +69,18 @@ enum Command {
         /// dtk symbols.txt for StaticR.rel (optional, absolute or section-relative).
         #[arg(long)]
         rel_symbols: Option<PathBuf>,
-        /// Pinned load address of StaticR.rel.
-        #[arg(long, value_parser = parse_address, default_value = "0x805102E0")]
-        rel_base: u32,
-        /// Pinned BSS address of StaticR.rel (default matches doldecomp/mkw RMCP01).
-        #[arg(long, value_parser = parse_address, default_value = "0x809BD6E0")]
-        rel_bss: u32,
+        /// Disc region: pal, usa, japan or korea (default: identified from sys/boot.bin,
+        /// main.dol and StaticR.rel). Overrides a mismatch with a warning.
+        #[arg(long, value_parser = parse_region)]
+        region: Option<Region>,
+        /// Pinned load address of StaticR.rel (default: where the region's game loads it,
+        /// 0x805102E0 for RMCP01).
+        #[arg(long, value_parser = parse_address)]
+        rel_base: Option<u32>,
+        /// Pinned BSS address of StaticR.rel (default: the region's, 0x809BD6E0 for RMCP01,
+        /// as doldecomp/mkw uses).
+        #[arg(long, value_parser = parse_address)]
+        rel_bss: Option<u32>,
         /// Functions per generated .cpp shard.
         #[arg(long, default_value_t = 300)]
         shard_size: usize,
@@ -100,15 +115,18 @@ struct ModArgs {
     #[arg(long)]
     kamek: Option<PathBuf>,
     /// Pinned load address of the Kamek module (default: where Pulsar's loader puts it on a
-    /// console, allocated from the system heap; 0x81600000 reserves the top of MEM1 instead).
+    /// console, allocated from the system heap, known for RMCP01; otherwise 0x81600000,
+    /// which reserves the top of MEM1).
     #[arg(long, value_parser = parse_address)]
     kamek_base: Option<u32>,
-    /// Address of the EGG::Heap* to allocate the module from at boot (default: Pulsar's).
+    /// Address of the EGG::Heap* to allocate the module from at boot (default: Pulsar's,
+    /// with the default base on RMCP01).
     #[arg(long, value_parser = parse_address)]
     kamek_heap: Option<u32>,
-    /// Region binary to take from a Pulsar container: pal, usa, japan or korea.
-    #[arg(long, value_parser = parse_region, default_value = "pal")]
-    kamek_region: Region,
+    /// Region binary to take from a Pulsar container: pal, usa, japan or korea (default:
+    /// the disc's region).
+    #[arg(long, value_parser = parse_region)]
+    kamek_region: Option<Region>,
     /// The `blr` replaced by the Kamek loader (default: the region's EGG::BaseSystem::initMemory end).
     #[arg(long, value_parser = parse_address)]
     kamek_hook: Option<u32>,
@@ -129,6 +147,14 @@ fn parse_region(text: &str) -> Result<Region, String> {
 fn apply_mods(manifest: &mut Manifest, mods: &ModArgs) -> Result<()> {
     let mut kamek = mods.kamek.as_deref().map(absolute);
     let mut ctor_hook = mods.kamek_hook;
+    let kamek_region = match (mods.kamek_region, manifest.region) {
+        (Some(chosen), Some(disc)) if chosen != disc => {
+            println!("warning: taking the {chosen:?} Kamek binary for a {disc} disc (--kamek-region)");
+            Some(chosen)
+        }
+        (chosen, disc) => chosen.or(disc),
+    };
+    let kamek_region = || kamek_region.ok_or_else(|| anyhow!("the disc region is unknown; pass --kamek-region"));
     if let Some(xml) = &mods.riivolution {
         let text = std::fs::read_to_string(xml).with_context(|| format!("reading {}", xml.display()))?;
         let root = riivolution::parse_xml(&text).with_context(|| format!("parsing {}", xml.display()))?;
@@ -156,12 +182,13 @@ fn apply_mods(manifest: &mut Manifest, mods: &ModArgs) -> Result<()> {
             println!("  warning: unsupported Riivolution memory patch skipped: {item}");
         }
         // The region's loader hook confirms where the module takes over at boot.
-        let region_hook = mods.kamek_region.default_ctor_hook();
         if ctor_hook.is_none() && !code.hooks.is_empty() {
-            ctor_hook = region_hook.filter(|h| code.hooks.contains(h));
-            if ctor_hook.is_none() {
-                bail!("no {:?} bootstrap hook among {:#x?}; pass --kamek-hook", mods.kamek_region, code.hooks);
+            let region = kamek_region()?;
+            let region_hook = region.default_ctor_hook();
+            if !code.hooks.contains(&region_hook) {
+                bail!("no {region:?} bootstrap hook among {:#x?}; pass --kamek-hook", code.hooks);
             }
+            ctor_hook = Some(region_hook);
         }
         manifest.patches.extend(code.patches);
         kamek = kamek.or(code.kamek);
@@ -170,13 +197,17 @@ fn apply_mods(manifest: &mut Manifest, mods: &ModArgs) -> Result<()> {
         }
     }
     if let Some(path) = kamek {
-        manifest.kamek = Some(KamekModule {
-            path,
-            region: mods.kamek_region,
-            base: mods.kamek_base,
-            heap: mods.kamek_heap,
-            ctor_hook,
-        });
+        let region = kamek_region()?;
+        if mods.kamek_base.is_none() && mods.kamek_heap.is_none() && region.pulsar_placement().is_none() {
+            println!(
+                "notice: where Pulsar's loader allocates the module on a console is known for RMCP01 only, so \
+                 the {region:?} module is reserved at {KAMEK_STATIC_BASE:#010x}. Mods that check their hook \
+                 encodings (such as Retro Rewind) need the console address: lift with --kamek-heap {:#010x}, \
+                 and the first boot reports the --kamek-base to lift with.",
+                region.pulsar_heap()
+            );
+        }
+        manifest.kamek = Some(KamekModule { path, region, base: mods.kamek_base, heap: mods.kamek_heap, ctor_hook });
     }
     if let Some(path) = &mods.rwfc_payload {
         manifest.wwfc = Some(WwfcModule { path: absolute(path), base: mods.rwfc_base });
@@ -192,11 +223,13 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Inspect { iso, common_key } => inspect(&iso, common_key.as_deref()),
         Command::Extract { iso, out, code_only, common_key } => extract(&iso, &out, code_only, common_key.as_deref()),
+        Command::ExportElf { manifest, out } => elf::export(&manifest, &out),
         Command::Lift {
             extracted,
             out,
             symbols,
             rel_symbols,
+            region,
             rel_base,
             rel_bss,
             shard_size,
@@ -206,12 +239,32 @@ fn main() -> Result<()> {
             mods,
         } => {
             let mut manifest = match manifest {
-                Some(path) => Manifest::load(&path)?,
+                Some(path) => {
+                    let mut m = Manifest::load(&path)?;
+                    // Manifests written before regions were recorded: identify their code.
+                    if m.region.is_none() {
+                        let staticr = m.rels.first().map(|r| m.resolve(&r.path));
+                        m.region = identify_region(None, &m.resolve(&m.dol.path), staticr.as_deref()).ok();
+                    }
+                    m.region = region.or(m.region);
+                    m
+                }
                 None => {
-                    let mut m = Manifest::for_extracted_dir(&extracted, rel_base);
+                    let explicit_layout = rel_base.is_some() && rel_bss.is_some();
+                    let region = disc_region(&extracted, region, explicit_layout)?;
+                    let (base, bss) = match region {
+                        Some(r) => (rel_base.unwrap_or(r.staticr_base()), rel_bss.unwrap_or(r.staticr_bss())),
+                        None => (rel_base.unwrap(), rel_bss.unwrap()),
+                    };
+                    let mut m = Manifest::for_extracted_dir(&extracted, base);
+                    m.region = region;
                     m.dol.symbols = symbols.map(|p| absolute(&p));
                     m.rels[0].symbols = rel_symbols.map(|p| absolute(&p));
-                    m.rels[0].bss = Some(rel_bss);
+                    m.rels[0].bss = Some(bss);
+                    println!(
+                        "Disc {}: StaticR.rel at {base:#010x}, BSS {bss:#010x}",
+                        region.map_or("of unknown region".to_string(), |r| r.to_string())
+                    );
                     m
                 }
             };
@@ -223,6 +276,59 @@ fn main() -> Result<()> {
             lift(&manifest, &out, shard_size, allow_unsupported)
         }
     }
+}
+
+/// Identifies the retail disc from its game ID (`boot_bin`, when present) and the layouts
+/// of `main.dol` and `StaticR.rel`.
+fn identify_region(boot_bin: Option<&Path>, dol: &Path, staticr: Option<&Path>) -> Result<Region> {
+    let game_id = match boot_bin.map(std::fs::read) {
+        Some(Ok(header)) if header.len() >= 6 => Some(String::from_utf8_lossy(&header[..6]).into_owned()),
+        Some(Ok(_)) => bail!("{} is shorter than a disc header", boot_bin.unwrap().display()),
+        Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("reading {}", boot_bin.unwrap().display()))
+        }
+        _ => None,
+    };
+    let dol = Dol::parse(&std::fs::read(dol).with_context(|| format!("reading {}", dol.display()))?)?;
+    let rel = match staticr.filter(|path| path.is_file()) {
+        Some(path) => Some(Rel::parse(yaz0::decompress_if_needed(
+            std::fs::read(path).with_context(|| format!("reading {}", path.display()))?,
+        )?)?),
+        None => None,
+    };
+    Region::identify(game_id.as_deref(), &dol, rel.as_ref()).map_err(|e| anyhow!(e))
+}
+
+/// The region an extracted disc is lifted for: the identified one, or `explicit` (which
+/// wins over a mismatch, with a warning). An unidentified disc is lifted only with an
+/// explicit StaticR layout, and then has no region.
+fn disc_region(extracted: &Path, explicit: Option<Region>, explicit_layout: bool) -> Result<Option<Region>> {
+    let identified = identify_region(
+        Some(&extracted.join("sys/boot.bin")),
+        &extracted.join("sys/main.dol"),
+        Some(&extracted.join("files").join(STATICR_PATH)),
+    );
+    Ok(match (explicit, identified) {
+        (Some(chosen), Ok(disc)) if chosen != disc => {
+            println!("warning: lifting a {disc} disc as {chosen} (--region)");
+            Some(chosen)
+        }
+        (Some(chosen), Err(e)) => {
+            println!("warning: {e:#}; lifting as {chosen} (--region)");
+            Some(chosen)
+        }
+        (_, Ok(disc)) => Some(disc),
+        (None, Err(e)) if explicit_layout => {
+            println!("warning: {e:#}; lifting with the given --rel-base and --rel-bss");
+            None
+        }
+        (None, Err(e)) => {
+            return Err(e.context(format!(
+                "cannot tell which Mario Kart Wii disc {} is; pass --region, or --rel-base and --rel-bss",
+                extracted.display()
+            )))
+        }
+    })
 }
 
 fn absolute(path: &Path) -> PathBuf {
@@ -299,6 +405,10 @@ fn inspect(iso: &Path, key_file: Option<&Path>) -> Result<()> {
                 rel.bss_size,
                 rel.relocations.len()
             );
+            match Region::identify(Some(&header.game_id), &dol, Some(&rel)) {
+                Ok(region) => println!("Lift layout: {region}"),
+                Err(e) => println!("Lift layout: none ({e})"),
+            }
         }
         None => println!("StaticR.rel: not present"),
     }
@@ -683,7 +793,7 @@ mod tests {
             kamek: None,
             kamek_base: None,
             kamek_heap: None,
-            kamek_region: Region::Pal,
+            kamek_region: Some(Region::Pal),
             kamek_hook: None,
             rwfc_payload: None,
             rwfc_base: None,
@@ -694,6 +804,80 @@ mod tests {
         assert!(kamek.is_absolute(), "{}", kamek.display());
         assert!(manifest.root.join(&kamek).is_file());
         std::fs::remove_dir_all(&sd).unwrap();
+    }
+
+    /// An extracted directory with a disc header and a `main.dol` whose main text section
+    /// ends at `text_end`, like a retail disc's (no StaticR.rel).
+    fn synthetic_disc(name: &str, game_id: &[u8], text_end: u32) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("redshell-cli-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sys")).unwrap();
+        let mut boot = game_id.to_vec();
+        boot.resize(0x440, 0);
+        std::fs::write(dir.join("sys/boot.bin"), boot).unwrap();
+        let text_size = text_end - 0x8000_72C0;
+        let mut dol = vec![0u8; 0x100];
+        dol[0..4].copy_from_slice(&0x100u32.to_be_bytes());
+        dol[0x48..0x4C].copy_from_slice(&0x8000_72C0u32.to_be_bytes());
+        dol[0x90..0x94].copy_from_slice(&text_size.to_be_bytes());
+        dol.resize(0x100 + text_size as usize, 0);
+        std::fs::write(dir.join("sys/main.dol"), dol).unwrap();
+        dir
+    }
+
+    #[test]
+    fn extracted_discs_are_identified_and_mismatches_need_an_override() {
+        const USA_TEXT_END: u32 = 0x8024_4D40;
+        let usa = synthetic_disc("usa", b"RMCE01", USA_TEXT_END);
+        assert_eq!(disc_region(&usa, None, false).unwrap(), Some(Region::Usa));
+        assert_eq!(disc_region(&usa, Some(Region::Japan), false).unwrap(), Some(Region::Japan));
+
+        // A USA DOL behind a PAL header: refused unless the region or layout is given.
+        let mixed = synthetic_disc("mixed", b"RMCP01", USA_TEXT_END);
+        let error = format!("{:#}", disc_region(&mixed, None, false).unwrap_err());
+        assert!(error.contains("says RMCP01 but main.dol is RMCE01's"), "{error}");
+        assert_eq!(disc_region(&mixed, None, true).unwrap(), None);
+        assert_eq!(disc_region(&mixed, Some(Region::Pal), false).unwrap(), Some(Region::Pal));
+
+        // Another game, or a missing DOL, is never guessed.
+        let other = synthetic_disc("other", b"RSBE01", USA_TEXT_END);
+        assert!(format!("{:#}", disc_region(&other, None, false).unwrap_err()).contains("not a supported"));
+        std::fs::remove_file(other.join("sys/main.dol")).unwrap();
+        assert!(disc_region(&other, None, false).is_err());
+        for dir in [usa, mixed, other] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn kamek_modules_default_to_the_disc_region() {
+        let dir = std::env::temp_dir().join(format!("redshell-cli-kamek-region-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mods = |kamek_region| ModArgs {
+            riivolution: None,
+            riivolution_root: None,
+            riivolution_choices: Vec::new(),
+            kamek: Some(dir.join("Code.pul")),
+            kamek_base: None,
+            kamek_heap: None,
+            kamek_region,
+            kamek_hook: None,
+            rwfc_payload: None,
+            rwfc_base: None,
+        };
+        let mut manifest = Manifest::for_extracted_dir(&dir, Region::Korea.staticr_base());
+        manifest.region = Some(Region::Korea);
+        apply_mods(&mut manifest, &mods(None)).unwrap();
+        let kamek = manifest.kamek.clone().unwrap();
+        assert_eq!(kamek.region, Region::Korea);
+        // No console placement is known outside PAL: the module is reserved statically.
+        assert_eq!(kamek.placement(), (KAMEK_STATIC_BASE, None));
+        // An explicit region is kept, even against the disc's.
+        apply_mods(&mut manifest, &mods(Some(Region::Usa))).unwrap();
+        assert_eq!(manifest.kamek.as_ref().unwrap().region, Region::Usa);
+        // Without a known disc region, the module's region must be given.
+        manifest.region = None;
+        assert!(apply_mods(&mut manifest, &mods(None)).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

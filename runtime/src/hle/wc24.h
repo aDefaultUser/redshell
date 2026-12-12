@@ -29,6 +29,6 @@ bool valid_nwc24_user_id(uint64_t user_id);
 // Creates any missing WiiConnect24 file under the host directory backing the NAND root
 // and makes sure the configuration has a registered Wii number: one it already has is
 // kept, otherwise one is generated from `device_id`. Returns the Wii number.
-uint64_t seed_wc24_files(const std::filesystem::path& nand_root, uint32_t device_id);
+uint64_t seed_wc24_files(const std::filesystem::path& nand_root, uint32_t device_id, uint8_t area);
 
 }  // namespace redshell::hle

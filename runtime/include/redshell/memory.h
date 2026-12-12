@@ -5,8 +5,10 @@
 // A 4 GiB host range is reserved so that host = base + guest_address for every
 // 32-bit guest address. MEM1 (24 MiB) and MEM2 (64 MiB) are mapped at their
 // cached (0x8/0x9), uncached (0xC/0xD) and physical (0x0/0x1) addresses, all
-// aliasing the same pages. Everything else stays inaccessible, so a stray guest
-// access faults instead of touching host memory.
+// aliasing the same pages (views of one shared memory object: a memfd on Linux, an
+// unlinked POSIX shm object on macOS, a pagefile-backed section split out of a
+// placeholder reservation on Windows). Everything else stays inaccessible, so a stray
+// guest access faults instead of touching host memory.
 
 #include <bit>
 #include <cstdint>
@@ -66,7 +68,8 @@ public:
     // Hardware register blocks (0xCC000000, 0xCD000000, 0xCD800000; 64 KiB each, which
     // includes the GX write-gather pipe at 0xCC008000) as zero-filled scratch pages.
     // Stores from lifted SDK code then land harmlessly; the HLE layer provides the
-    // behaviour behind them. They are not RAM: is_mapped() stays false for them.
+    // behaviour behind them. They are not RAM: is_mapped() stays false for them. Mapping
+    // them again is a no-op.
     static constexpr uint32_t kHardwareBlocks[] = {0xCC000000, 0xCD000000, 0xCD800000};
     static constexpr uint32_t kHardwareBlockSize = 64u << 10;
     void map_hardware_scratch();
@@ -103,8 +106,7 @@ private:
     }
 
     uint8_t* base_ = nullptr;
-    int mem1_fd_ = -1;
-    int mem2_fd_ = -1;
+    bool hardware_scratch_mapped_ = false;
     std::vector<uint8_t>* gather_pipe_ = nullptr;
 };
 

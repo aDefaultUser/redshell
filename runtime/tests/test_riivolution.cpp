@@ -105,7 +105,7 @@ TEST_F(RiivolutionTest, ParsesChoices) {
     ASSERT_TRUE(padded);
     EXPECT_EQ(padded->option, "My Stuff");
     EXPECT_EQ(padded->choice, "On");
-    EXPECT_EQ(default_riivolution_root("/sd/riivolution/Mod.xml"), fs::path("/sd"));
+    EXPECT_EQ(default_riivolution_root(root / "sd/riivolution/Mod.xml"), root / "sd");
 }
 
 TEST_F(RiivolutionTest, MergesFilesAndFoldersIntoTheFst) {
@@ -195,6 +195,24 @@ constexpr std::string_view kEdgeXml = R"(<wiidisc version="1">
   </patch>
 </wiidisc>)";
 
+TEST_F(RiivolutionTest, SkipsLinksToFilesAndFoldersOutsideTheSdRoot) {
+    const fs::path xml = root / "sd/riivolution/Edge.xml";
+    write(xml, kEdgeXml);
+    write(root / "outside/secret.szs", "outside the SD card");
+    fs::create_directories(root / "sd/Mod/Sounds");
+    std::error_code ec;
+    fs::create_directory_symlink(root / "outside", root / "sd/Mod/Link", ec);
+    if (ec == std::errc::function_not_supported || ec == std::errc::operation_not_permitted ||
+        ec == std::errc::permission_denied || ec.value() == 1314) {
+        GTEST_SKIP() << "Host cannot create symlinks: " << ec.message();
+    }
+    ASSERT_FALSE(ec) << ec.message();
+    fs::create_symlink(root / "outside/secret.szs", root / "sd/Mod/Sounds/c.brstm");
+    const RiivolutionDisc disc = apply_riivolution(xml, root / "sd", {}, vanilla_fst());
+    ASSERT_EQ(disc.files.size(), 1u);
+    EXPECT_EQ(disc.files.front().first, "/Rooted.szs");
+}
+
 TEST_F(RiivolutionTest, RootsJoinRelativePathsAndNothingLeavesTheSdRoot) {
     const fs::path xml = root / "sd/riivolution/Edge.xml";
     write(xml, kEdgeXml);
@@ -202,15 +220,14 @@ TEST_F(RiivolutionTest, RootsJoinRelativePathsAndNothingLeavesTheSdRoot) {
     write(root / "outside/secret.szs", "outside the SD card");
     write(root / "sd/Mod/Sounds/a.silent", "");
     write(root / "sd/Mod/Sounds/b.brstm", "music");
-    fs::create_symlink(root / "outside", root / "sd/Mod/Link");
-    fs::create_symlink(root / "outside/secret.szs", root / "sd/Mod/Sounds/c.brstm");
+
     const RiivolutionDisc disc = apply_riivolution(xml, root / "sd", {}, vanilla_fst());
 
     // Only the rooted <file> and the folder's two regular files are mapped.
     std::vector<std::string> mapped;
     for (const auto& [guest, host] : disc.files) {
         mapped.push_back(guest);
-        EXPECT_EQ(host.string().find(root.string() + "/sd/Mod/"), 0u) << host;
+        EXPECT_EQ(host.generic_string().find(root.generic_string() + "/sd/Mod/"), 0u) << host;
     }
     std::ranges::sort(mapped);
     EXPECT_EQ(mapped, (std::vector<std::string>{"/Rooted.szs", "/Sound/a.silent", "/Sound/b.brstm"}));

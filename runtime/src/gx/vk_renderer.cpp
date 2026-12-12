@@ -176,6 +176,12 @@ VkRenderer::~VkRenderer() {
     for (auto& [key, s] : samplers_) vkDestroySampler(device_, s, nullptr);
     if (default_sampler_) vkDestroySampler(device_, default_sampler_, nullptr);
     for (auto& [key, copy] : replay_copies_) destroy(copy.image);
+    for (StartSnapshot& snapshot : starts_) {
+        destroy(snapshot.color);
+        destroy(snapshot.depth);
+    }
+    destroy(readback_image_);
+    destroy(readback_buffer_);
     for (Efb* efb : {&efb_, &replay_efb_}) {
         destroy(efb->color);
         destroy(efb->spare);
@@ -1077,8 +1083,7 @@ VkRenderer::Binding VkRenderer::bind_texture(const Registers& regs, int map) {
     // A texture the GPU rendered (GXCopyTex) and the guest has not overwritten since.
     if (auto it = efb_copies_.find(address); it != efb_copies_.end()) {
         EfbCopy& copy = it->second;
-        if (copy.sampled_layout && Memory::is_mapped(address, 8) && mem_.read32(address) == copy.marker &&
-            mem_.read32(address + 4) == ~copy.marker) {
+        if (copy.sampled_layout && copy_intact(copy, address)) {
             ++stats_.efb_copy_samples;
             copy.used_frame = frame_counter_;
             const int32_t index = replaying_ ? -1 : mark_copy_sampled(address);
@@ -1573,6 +1578,8 @@ VkRenderer::CopyCommand VkRenderer::decode_copy(const Registers& regs, uint32_t 
         params.mode[1] = half;
         params.filter1[3] = static_cast<int32_t>(c.h);
         c.convert = c.depth ? depth_convert_mode(format) : copy_convert_mode(format, bits(execute, 15, 1));
+        c.format = format;
+        c.stride = bits(regs.bp[bp::kCopyStride], 0, 10) * 32;
     }
 
     if (bits(execute, 11, 1)) {
@@ -1623,6 +1630,7 @@ void VkRenderer::execute_copy(const CopyCommand& c, bool replay) {
     }
 
     end_render_pass();
+    bool readback = false;
     if (c.display) {
         run_copy(display_, c.w * scale_, c.lines * scale_, params, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                  VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -1666,12 +1674,17 @@ void VkRenderer::execute_copy(const CopyCommand& c, bool replay) {
             target.sampled_layout = true;
             target.used_frame = frame_counter_;
             target.convert = c.convert;
-            // Mark the destination so a later texture load of this address finds the copy,
-            // unless the guest has written something else there in the meantime.
-            target.marker = 0x52534843u ^ (next_marker_++ * 0x9E3779B1u);
-            if (Memory::is_mapped(c.dest, 8)) {
-                mem_.write32(c.dest, target.marker);
-                mem_.write32(c.dest + 4, ~target.marker);
+            // The copy's texels go to guest memory after its clear has been recorded too.
+            readback = options_.copy_readback && record_readback(c, params);
+            target.written_back = false;
+            if (!readback) {
+                // Mark the destination so a later texture load of this address finds the
+                // copy, unless the guest has written something else there in the meantime.
+                target.marker = 0x52534843u ^ (next_marker_++ * 0x9E3779B1u);
+                if (Memory::is_mapped(c.dest, 8)) {
+                    mem_.write32(c.dest, target.marker);
+                    mem_.write32(c.dest + 4, ~target.marker);
+                }
             }
             ++stats_.efb_copies;
         } else {
@@ -1711,6 +1724,7 @@ void VkRenderer::execute_copy(const CopyCommand& c, bool replay) {
         const VkClearRect clear{rect, 0, 1};
         vkCmdClearAttachments(frames_[frame_index_].draw, count, attachments, 1, &clear);
     }
+    if (readback) write_back(c, efb_copies_[c.dest]);
     if (c.display) flush();
 }
 
@@ -1740,7 +1754,20 @@ int32_t VkRenderer::mark_copy_sampled(uint32_t address) {
 }
 
 void VkRenderer::finish_recording(const CopyCommand& display) {
-    if (recordings_[recording_].valid) ++stats_.recorded_frames;
+    // A frame that needs the EFB beyond its starting clear has the next ones keep theirs for
+    // a while: games do that every frame or not at all, and a frame without it is not
+    // interpolated.
+    constexpr uint32_t kPreserveFrames = 120;
+    Recording& done = recordings_[recording_];
+    if (done.valid) {
+        ++stats_.recorded_frames;
+        done.needs_start = reads_beyond_start(done);
+    }
+    if (done.valid && done.needs_start) {
+        preserve_frames_ = kPreserveFrames;
+    } else if (preserve_frames_ > 0) {
+        --preserve_frames_;
+    }
     recording_ = (recording_ + 1) % kRecordingSlots;
     ++recording_serial_;
     // The oldest slot: its frame is neither replayed nor paired any more.
@@ -1759,10 +1786,250 @@ void VkRenderer::finish_recording(const CopyCommand& display) {
     next.chunk_used = 0;
     next.initial_format = efb_.format;
     next.start = display;
+    next.needs_start = false;
+    next.start_snapshot = -1;
+    next.start_rect_count = 0;
     next.valid = true;
+    if (preserve_frames_ > 0) preserve_start(next);
 
     replay_ready_ = false;
     shown_alpha_ = 1.0f;  // the display copy just made shows the newest frame
+}
+
+bool VkRenderer::reads_beyond_start(const Recording& r) const {
+    const CopyCommand& start = r.start;
+    if (!start.clear_color || !start.clear_alpha || !start.clear_depth) return true;
+    for (const CopyCommand& c : r.copies) {
+        if (!c.display && !c.refresh_on_replay) continue;
+        // The EFB lines and columns the copy shader loads (see load() in shaders.cpp).
+        int32_t x0 = c.x, x1 = c.x + static_cast<int32_t>(c.w);
+        int32_t y0 = c.y, y1 = c.y + static_cast<int32_t>(c.h);
+        if (c.params.mode[1] != 0) {
+            // Half size: the 2x2 boxes of the output, from the top left.
+            x1 = std::min<int32_t>(kEfbWidth, c.x + static_cast<int32_t>(c.out_w * 2));
+            y1 = c.y + static_cast<int32_t>(c.out_h * 2);
+            if ((c.params.mode[3] & 2) != 0) y1 = std::min(y1, c.y + static_cast<int32_t>(c.h));
+            y1 = std::min<int32_t>(kEfbHeight, y1);
+        } else if (!c.depth && !(c.display && scale_ > 1 && !options_.copy_filter)) {
+            // Vertical filter taps one line above and below, unless clamped to the source.
+            if (c.params.filter0[0] + c.params.filter0[1] != 0 && (c.params.mode[3] & 1) == 0) {
+                y0 = std::max(0, y0 - 1);
+            }
+            if (c.params.filter1[1] + c.params.filter1[2] != 0 && (c.params.mode[3] & 2) == 0) {
+                y1 = std::min<int32_t>(kEfbHeight, y1 + 1);
+            }
+        }
+        if (start.x > x0 || start.y > y0 || start.x + static_cast<int32_t>(start.w) < x1 ||
+            start.y + static_cast<int32_t>(start.h) < y1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t VkRenderer::start_rects(const CopyCommand& start, std::array<VkRect2D, 4>& rects) const {
+    const uint32_t width = efb_width(), height = efb_height();
+    if (!start.clear_color || !start.clear_alpha || !start.clear_depth) {
+        rects[0] = {{0, 0}, {width, height}};
+        return 1;
+    }
+    // The bands above and below the cleared rectangle, then those beside it.
+    const VkRect2D cleared = scaled(start.x, start.y, start.w, start.h);
+    const uint32_t x0 = static_cast<uint32_t>(cleared.offset.x), y0 = static_cast<uint32_t>(cleared.offset.y);
+    const uint32_t x1 = x0 + cleared.extent.width, y1 = y0 + cleared.extent.height;
+    uint32_t count = 0;
+    if (y0 > 0) rects[count++] = {{0, 0}, {width, y0}};
+    if (y1 < height) rects[count++] = {{0, static_cast<int32_t>(y1)}, {width, height - y1}};
+    if (x0 > 0) rects[count++] = {{0, static_cast<int32_t>(y0)}, {x0, y1 - y0}};
+    if (x1 < width) rects[count++] = {{static_cast<int32_t>(x1), static_cast<int32_t>(y0)}, {width - x1, y1 - y0}};
+    return count;
+}
+
+namespace {
+
+// Copies `rects` of a color and a depth image into another pair of the same size and samples.
+void copy_rects(VkCommandBuffer cmd, VkImage src_color, VkImage src_depth, VkImage dst_color, VkImage dst_depth,
+                const std::array<VkRect2D, 4>& rects, uint32_t count) {
+    for (const VkImageAspectFlags aspect : {VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT}) {
+        std::array<VkImageCopy, 4> regions{};
+        for (uint32_t i = 0; i < count; ++i) {
+            regions[i].srcSubresource = regions[i].dstSubresource = {aspect, 0, 0, 1};
+            regions[i].srcOffset = regions[i].dstOffset = {rects[i].offset.x, rects[i].offset.y, 0};
+            regions[i].extent = {rects[i].extent.width, rects[i].extent.height, 1};
+        }
+        const bool color = aspect == VK_IMAGE_ASPECT_COLOR_BIT;
+        vkCmdCopyImage(cmd, color ? src_color : src_depth, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       color ? dst_color : dst_depth, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, regions.data());
+    }
+}
+
+constexpr VkPipelineStageFlags kDepthTestStages =
+    VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+constexpr VkAccessFlags kColorAttachmentAccess =
+    VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+constexpr VkAccessFlags kDepthAttachmentAccess =
+    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+
+}  // namespace
+
+void VkRenderer::preserve_start(Recording& r) {
+    r.start_rect_count = start_rects(r.start, r.start_rects);
+    if (r.start_rect_count == 0) return;  // the clear covered everything
+    const size_t slot = recording_serial_ % starts_.size();
+    StartSnapshot& snapshot = starts_[slot];
+    if (snapshot.color.image == VK_NULL_HANDLE) {
+        const VkImageUsageFlags transfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if (!create_image(efb_width(), efb_height(), 1, kColorFormat, transfer, VK_IMAGE_ASPECT_COLOR_BIT,
+                          snapshot.color, nullptr, samples_) ||
+            !create_image(efb_width(), efb_height(), 1, kDepthFormat, transfer, VK_IMAGE_ASPECT_DEPTH_BIT,
+                          snapshot.depth, nullptr, samples_)) {
+            destroy(snapshot.color);
+            destroy(snapshot.depth);
+            return;  // the frame is not interpolated if it turns out to need it
+        }
+    }
+    // Called right after the display copy's flush: nothing of the new frame is recorded yet.
+    end_render_pass();
+    VkCommandBuffer cmd = frames_[frame_index_].draw;
+    const Efb& efb = efb_;
+    transition(cmd, efb.color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    transition(cmd, efb.depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+               VK_ACCESS_TRANSFER_READ_BIT, kDepthTestStages, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    // Replays of the frame two recordings back may still be reading the snapshot.
+    transition(cmd, snapshot.color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+               VK_PIPELINE_STAGE_TRANSFER_BIT);
+    transition(cmd, snapshot.depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+               VK_PIPELINE_STAGE_TRANSFER_BIT);
+    copy_rects(cmd, efb.color.image, efb.depth.image, snapshot.color.image, snapshot.depth.image, r.start_rects,
+               r.start_rect_count);
+    for (const auto& [image, aspect] : {std::pair{snapshot.color.image, VK_IMAGE_ASPECT_COLOR_BIT},
+                                        std::pair{snapshot.depth.image, VK_IMAGE_ASPECT_DEPTH_BIT}}) {
+        transition(cmd, image, aspect, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT);
+    }
+    transition(cmd, efb.color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, kColorAttachmentAccess, VK_PIPELINE_STAGE_TRANSFER_BIT,
+               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+    transition(cmd, efb.depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+               VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0, kDepthAttachmentAccess,
+               VK_PIPELINE_STAGE_TRANSFER_BIT, kDepthTestStages);
+    r.start_snapshot = static_cast<int32_t>(slot);
+    ++stats_.preserved_starts;
+}
+
+void VkRenderer::restore_start(const Recording& r) {
+    const StartSnapshot& snapshot = starts_[static_cast<size_t>(r.start_snapshot)];
+    end_render_pass();
+    VkCommandBuffer cmd = frames_[frame_index_].draw;
+    const Efb& efb = *target_;
+    // Earlier draws and copies of the replay EFB (the last replay) come first.
+    transition(cmd, efb.color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    transition(cmd, efb.depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+               VK_ACCESS_TRANSFER_WRITE_BIT, kDepthTestStages, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    copy_rects(cmd, snapshot.color.image, snapshot.depth.image, efb.color.image, efb.depth.image, r.start_rects,
+               r.start_rect_count);
+    transition(cmd, efb.color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, kColorAttachmentAccess,
+               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+    transition(cmd, efb.depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+               VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, kDepthAttachmentAccess,
+               VK_PIPELINE_STAGE_TRANSFER_BIT, kDepthTestStages);
+}
+
+bool VkRenderer::record_readback(const CopyCommand& c, const CopyParams& params) {
+    if (copy_texture_format(c.format) == UINT32_MAX) return false;
+    if (readback_image_.image == VK_NULL_HANDLE) {
+        const VkDeviceSize bytes = VkDeviceSize{kEfbWidth} * kEfbHeight * 4;
+        if (!create_image(kEfbWidth, kEfbHeight, 1, kColorFormat,
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                          VK_IMAGE_ASPECT_COLOR_BIT, readback_image_, nullptr) ||
+            !create_framebuffer(readback_image_, nullptr) ||
+            !create_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, readback_buffer_, nullptr)) {
+            destroy(readback_image_);
+            destroy(readback_buffer_);
+            return false;
+        }
+    }
+    // One output pixel per GX pixel, read at the center of its square in a scaled EFB.
+    CopyParams native = params;
+    native.scale[1] = static_cast<int32_t>(scale_);
+    native.scale[2] = static_cast<int32_t>(scale_ / 2);
+    run_copy(readback_image_, c.out_w, c.out_h, native, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkCommandBuffer cmd = frames_[frame_index_].draw;
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {c.out_w, c.out_h, 1};
+    vkCmdCopyImageToBuffer(cmd, readback_image_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback_buffer_.buffer, 1,
+                           &region);
+    VkBufferMemoryBarrier host_read{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    host_read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    host_read.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    host_read.srcQueueFamilyIndex = host_read.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    host_read.buffer = readback_buffer_.buffer;
+    host_read.size = VK_WHOLE_SIZE;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &host_read,
+                         0, nullptr);
+    return true;
+}
+
+void VkRenderer::write_back(const CopyCommand& c, EfbCopy& target) {
+    // The guest may read the texture as soon as it has synchronized with the GPU, which
+    // its GXCopyTex call stands in for here.
+    flush();
+    wait_for_submission(submissions_);
+
+    const size_t texels = size_t{c.out_w} * c.out_h;
+    readback_texels_.assign(readback_buffer_.mapped, readback_buffer_.mapped + texels * 4);
+    for (size_t i = 0; i < texels; ++i) convert_copy_texel(c.convert, &readback_texels_[i * 4]);
+    const uint32_t format = copy_texture_format(c.format);
+    readback_tiles_.resize(texture_byte_size(format, c.out_w, c.out_h));
+    encode_texture(format, c.out_w, c.out_h, readback_texels_.data(), readback_tiles_.data());
+
+    const TextureTile tile = texture_tile(format);
+    target.written_back = true;
+    target.rows = (c.out_h + tile.height - 1) / tile.height;
+    target.row_bytes = (c.out_w + tile.width - 1) / tile.width * tile.bytes;
+    // An unprogrammed stride packs the rows.
+    target.stride = c.stride != 0 ? c.stride : target.row_bytes;
+    for (uint32_t row = 0; row < target.rows; ++row) {
+        // Rows past the end of RAM are dropped.
+        mem_.copy_in(c.dest + row * target.stride,
+                     {readback_tiles_.data() + size_t{row} * target.row_bytes, target.row_bytes});
+    }
+    target.hash = written_hash(target, c.dest);
+    target.checked_frame = frame_counter_;
+    ++stats_.copy_readbacks;
+}
+
+uint64_t VkRenderer::written_hash(const EfbCopy& copy, uint32_t address) const {
+    uint64_t hash = 0;
+    for (uint32_t row = 0; row < copy.rows; ++row) {
+        const uint32_t at = address + row * copy.stride;
+        if (Memory::is_mapped(at, copy.row_bytes)) hash = hash_bytes(mem_.host(at), copy.row_bytes, hash ^ row);
+    }
+    return hash;
+}
+
+bool VkRenderer::copy_intact(EfbCopy& copy, uint32_t address) {
+    if (!copy.written_back) {
+        return Memory::is_mapped(address, 8) && mem_.read32(address) == copy.marker &&
+               mem_.read32(address + 4) == ~copy.marker;
+    }
+    // Like other textures, checked again once per frame and after GXInvalidateTexAll.
+    if (copy.checked_frame != frame_counter_) {
+        if (written_hash(copy, address) != copy.hash) return false;
+        copy.checked_frame = frame_counter_;
+    }
+    return true;
 }
 
 void VkRenderer::set_interpolation(bool enabled) {
@@ -1775,6 +2042,7 @@ void VkRenderer::set_interpolation(bool enabled) {
     for (auto& [key, copy] : replay_copies_) frames_[frame_index_].retired_images.push_back(copy.image);
     replay_copies_.clear();
     for (auto& [address, copy] : efb_copies_) copy.pinned_serial = 0;
+    preserve_frames_ = 0;
     replay_ready_ = false;
     interpolation_ = enabled;
 }
@@ -1850,36 +2118,10 @@ void VkRenderer::prepare_replay() {
 VkRenderer::Interpolated VkRenderer::render_interpolated(float alpha) {
     if (!initialized_ || !interpolation_) return Interpolated::None;
     const Recording& newest = recordings_[(recording_ + kRecordingSlots - 1) % kRecordingSlots];
-    // A replay starts from an EFB cleared as the display copy before the newest frame
-    // cleared it, over everything the newest frame's replayed copies read.
+    // A replay starts from the EFB the newest frame started with: the clear of the display
+    // copy before it, and beyond that what was kept of the guest's EFB, if it needs that.
     if (!newest.valid || newest.commands.empty()) return Interpolated::None;
-    const CopyCommand& start = newest.start;
-    if (!start.clear_color || !start.clear_alpha || !start.clear_depth) return Interpolated::None;
-    for (const CopyCommand& c : newest.copies) {
-        if (!c.display && !c.refresh_on_replay) continue;
-        // The EFB lines and columns the copy shader loads (see load() in shaders.cpp).
-        int32_t x0 = c.x, x1 = c.x + static_cast<int32_t>(c.w);
-        int32_t y0 = c.y, y1 = c.y + static_cast<int32_t>(c.h);
-        if (c.params.mode[1] != 0) {
-            // Half size: the 2x2 boxes of the output, from the top left.
-            x1 = std::min<int32_t>(kEfbWidth, c.x + static_cast<int32_t>(c.out_w * 2));
-            y1 = c.y + static_cast<int32_t>(c.out_h * 2);
-            if ((c.params.mode[3] & 2) != 0) y1 = std::min(y1, c.y + static_cast<int32_t>(c.h));
-            y1 = std::min<int32_t>(kEfbHeight, y1);
-        } else if (!c.depth && !(c.display && scale_ > 1 && !options_.copy_filter)) {
-            // Vertical filter taps one line above and below, unless clamped to the source.
-            if (c.params.filter0[0] + c.params.filter0[1] != 0 && (c.params.mode[3] & 1) == 0) {
-                y0 = std::max(0, y0 - 1);
-            }
-            if (c.params.filter1[1] + c.params.filter1[2] != 0 && (c.params.mode[3] & 2) == 0) {
-                y1 = std::min<int32_t>(kEfbHeight, y1 + 1);
-            }
-        }
-        if (start.x > x0 || start.y > y0 || start.x + static_cast<int32_t>(start.w) < x1 ||
-            start.y + static_cast<int32_t>(start.h) < y1) {
-            return Interpolated::None;
-        }
-    }
+    if (newest.needs_start && newest.start_snapshot < 0) return Interpolated::None;
     alpha = std::clamp(alpha, 0.0f, 1.0f);
     if (alpha >= 1.0f && shown_alpha_ >= 1.0f) return Interpolated::Unchanged;
     if (!replay_ready_) prepare_replay();
@@ -1895,7 +2137,11 @@ VkRenderer::Interpolated VkRenderer::render_interpolated(float alpha) {
     replaying_ = true;
     target_ = &replay_efb_;
     replay_efb_.format = newest.initial_format;
-    {
+    if (newest.needs_start) restore_start(newest);
+    // Without a kept start the clear covers everything the replay reads, so it can cover
+    // the whole EFB.
+    const CopyCommand& start = newest.start;
+    if (start.clear_color && start.clear_alpha && start.clear_depth) {
         VkClearAttachment clears[2] = {};
         clears[0].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         clears[0].clearValue.color = {{start.clear_rgba[0] / 255.0f, start.clear_rgba[1] / 255.0f,
@@ -1903,7 +2149,9 @@ VkRenderer::Interpolated VkRenderer::render_interpolated(float alpha) {
         clears[1].aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
         clears[1].clearValue.depthStencil = {start.clear_z, 0};
         ensure_render_pass();
-        const VkClearRect rect{{{0, 0}, {efb_width(), efb_height()}}, 0, 1};
+        const VkClearRect rect{newest.needs_start ? scaled(start.x, start.y, start.w, start.h)
+                                                  : VkRect2D{{0, 0}, {efb_width(), efb_height()}},
+                               0, 1};
         vkCmdClearAttachments(frames_[frame_index_].draw, 2, clears, 1, &rect);
     }
     // Uniforms, texture sets and motion blocks go into the frame's own buffers once per
@@ -1976,6 +2224,7 @@ bool VkRenderer::replay_finished() const {
 void VkRenderer::invalidate_textures() {
     // Content hashes are re-checked on the next use of every texture.
     for (auto& [key, texture] : textures_) texture.checked_frame = 0;
+    for (auto& [address, copy] : efb_copies_) copy.checked_frame = 0;
 }
 
 bool VkRenderer::read_image(VkImage image, VkImageLayout layout, uint32_t width, uint32_t height,

@@ -1,7 +1,9 @@
 #include "hle/ax_mixer.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <utility>
 
 namespace redshell::hle {
 namespace {
@@ -149,17 +151,89 @@ void resample(Memory& mem, uint32_t pb, SampleReader& reader, int16_t out[kAxFra
 
 // Adds `samples` at a volume ramping by its delta every sample (0x8000 = 1.0) into
 // `bus`, and leaves the PB volume where the ramp ended with the ramp spent.
-void mix_into(Memory& mem, uint32_t volume_address, const int16_t samples[kAxFrameSamples], int64_t* bus) {
+void mix_into(Memory& mem, uint32_t volume_address, std::span<const int16_t> samples, int64_t* bus) {
     int32_t volume = mem.read16(volume_address);
     const int32_t delta = read_s16(mem, volume_address + 2);
     if (volume == 0 && delta == 0) return;
-    for (uint32_t i = 0; i < kAxFrameSamples; ++i) {
+    for (size_t i = 0; i < samples.size(); ++i) {
         bus[i] += (samples[i] * volume) >> 15;
         volume = std::clamp(volume + delta, 0, kMaxVolume);
     }
     mem.write16(volume_address, static_cast<uint32_t>(volume));
     mem.write16(volume_address + 2, 0);
 }
+
+// The one-pole low-pass at `at` (see axpb::kLowPass): y = a0 * x + b0 * y[n-1] in 1.15.
+void low_pass(Memory& mem, uint32_t at, std::span<int16_t> samples) {
+    int64_t history = read_s16(mem, at + 2);
+    const int64_t a0 = mem.read16(at + 4), b0 = mem.read16(at + 6);
+    for (int16_t& sample : samples) {
+        history = clamp16((a0 * sample + b0 * history) >> 15);
+        sample = static_cast<int16_t>(history);
+    }
+    mem.write16(at + 2, static_cast<uint32_t>(history));
+}
+
+// The biquad at `at` (see axpb::kBiquad).
+void biquad(Memory& mem, uint32_t at, std::span<int16_t> samples) {
+    int64_t x1 = read_s16(mem, at + 2), x2 = read_s16(mem, at + 4);
+    int64_t y1 = read_s16(mem, at + 6), y2 = read_s16(mem, at + 8);
+    const int64_t b0 = read_s16(mem, at + 10), b1 = read_s16(mem, at + 12), b2 = read_s16(mem, at + 14);
+    const int64_t a1 = read_s16(mem, at + 16), a2 = read_s16(mem, at + 18);
+    for (int16_t& sample : samples) {
+        const int16_t y = clamp16((b0 * sample + b1 * x1 + b2 * x2 + a1 * y1 + a2 * y2) >> 14);
+        x2 = x1, x1 = sample;
+        y2 = y1, y1 = y;
+        sample = y;
+    }
+    mem.write16(at + 2, static_cast<uint16_t>(x1));
+    mem.write16(at + 4, static_cast<uint16_t>(x2));
+    mem.write16(at + 6, static_cast<uint16_t>(y1));
+    mem.write16(at + 8, static_cast<uint16_t>(y2));
+}
+
+// The voice's share of the remotes' mix: the frame averaged down to 6 kHz (each remote
+// sample covers 16/3 voice samples, so whole groups of 5, 5 and 6 fill the frame),
+// through the remote filter, then sent at each remote's main volume. This DSP's command
+// list has no bus for the remotes' aux sends, so those are left alone.
+void mix_remote(Memory& mem, uint32_t pb, std::span<const int16_t, kAxFrameSamples> voice,
+                int64_t (&remote)[kAxRemoteChannels][kAxRemoteFrameSamples]) {
+    int16_t samples[kAxRemoteFrameSamples];
+    for (uint32_t i = 0; i < kAxRemoteFrameSamples; ++i) {
+        const uint32_t begin = i * kAxFrameSamples / kAxRemoteFrameSamples;
+        const uint32_t end = (i + 1) * kAxFrameSamples / kAxRemoteFrameSamples;
+        int32_t sum = 0;
+        for (uint32_t j = begin; j < end; ++j) sum += voice[j];
+        samples[i] = static_cast<int16_t>(sum / static_cast<int32_t>(end - begin));
+    }
+    const uint16_t filter = mem.read16(pb + kRemoteFilter);
+    if (filter == kRemoteFilterLowPass) low_pass(mem, pb + kRemoteFilter, samples);
+    if (filter == kRemoteFilterBiquad) biquad(mem, pb + kRemoteFilter, samples);
+    for (uint32_t channel = 0; channel < kAxRemoteChannels; ++channel) {
+        mix_into(mem, pb + kRemoteMix + 8 * channel, samples, remote[channel]);
+    }
+}
+
+// A PB send: the volume pair at kMix + 4 * field and the channel of the main bus
+// (bus -1) or aux bus it feeds. The fields are L, R, aux A L/R, aux B L/R, aux C L/R,
+// surround, then aux A/B/C surround.
+struct Send {
+    uint8_t field;
+    int8_t bus;
+    uint8_t channel;
+};
+constexpr Send kSends[] = {{0, -1, 0}, {1, -1, 1}, {2, 0, 0},  {3, 0, 1},  {4, 1, 0},  {5, 1, 1},
+                           {6, 2, 0},  {7, 2, 1},  {8, -1, 2}, {9, 0, 2}, {10, 1, 2}, {11, 2, 2}};
+// Pro Logic II: the surround sends feed the rear left, the aux C sends the rear right.
+constexpr Send kDpl2Sends[] = {{0, -1, 0}, {1, -1, 1}, {2, 0, 0},  {3, 0, 1},  {4, 1, 0},  {5, 1, 1},
+                               {6, -1, 3}, {7, 0, 3},  {8, -1, 2}, {9, 0, 2}, {10, 1, 2}, {11, 1, 3}};
+constexpr uint32_t kBusChannels = 4;
+
+// The step scale per magnitude in 1/256ths (the guest's encoder table is exact in them).
+constexpr int32_t kRemoteStepScale[8] = {230, 230, 230, 230, 307, 409, 512, 614};
+constexpr int32_t kRemoteMinStep = 127, kRemoteMaxStep = 24576;
+constexpr size_t kSpeakerPrimeSamples = 40;                      // one 20-byte stream packet
+constexpr size_t kSpeakerMaxQueue = kAxRemoteSampleRate / 10;  // 100 ms; older samples drop
 
 }  // namespace
 
@@ -177,11 +251,15 @@ int16_t decode_adpcm(uint8_t nibble, uint8_t pred_scale, const int16_t coefficie
     return sample;
 }
 
-AxFrameResult mix_ax_frame(Memory& mem, const AxFrame& frame, std::span<int16_t, 2 * kAxFrameSamples> out) {
-    // Main L, R, surround; aux A/B/C L, R, surround.
+AxFrameResult mix_ax_frame(Memory& mem, const AxFrame& frame, std::span<int16_t, 2 * kAxFrameSamples> out,
+                           AxRemoteFrame* remote) {
+    // Main and aux A/B/C: L, R, surround (L, R, rear L, rear R with Pro Logic II).
     // 64-bit accumulators: no voice count or aux return can overflow them.
-    int64_t main[3][kAxFrameSamples] = {};
-    int64_t aux[3][3][kAxFrameSamples] = {};
+    int64_t main[kBusChannels][kAxFrameSamples] = {};
+    int64_t aux[3][kBusChannels][kAxFrameSamples] = {};
+    int64_t remotes[kAxRemoteChannels][kAxRemoteFrameSamples] = {};
+    const std::span<const Send> sends = frame.dpl2 ? std::span<const Send>(kDpl2Sends) : kSends;
+    const uint32_t buses = frame.dpl2 ? 2 : 3, channels = frame.dpl2 ? 4 : 3;
     AxFrameResult result;
 
     for (uint32_t v = 0; v < frame.voices; ++v) {
@@ -198,43 +276,40 @@ AxFrameResult mix_ax_frame(Memory& mem, const AxFrame& frame, std::span<int16_t,
             ++result.ended_voices;
         }
 
-        if (mem.read16(pb + kLowPass) != 0) {  // one-pole low-pass: y = a0 * x + b0 * y[-1]
-            int64_t history = read_s16(mem, pb + kLowPass + 2);
-            const int64_t a0 = mem.read16(pb + kLowPass + 4), b0 = mem.read16(pb + kLowPass + 6);
-            for (int16_t& sample : samples) {
-                history = clamp16((a0 * sample + b0 * history) >> 15);
-                sample = static_cast<int16_t>(history);
-            }
-            mem.write16(pb + kLowPass + 2, static_cast<uint32_t>(history));
-        }
-
+        int32_t envelope[kAxFrameSamples];  // can exceed 1.0
         int32_t volume = mem.read16(pb + kVolume);
         const int32_t delta = read_s16(mem, pb + kVolume + 2);
-        for (int16_t& sample : samples) {
-            sample = clamp16((int64_t{sample} * volume) >> 15);  // the envelope can exceed 1.0
+        for (int32_t& gain : envelope) {
+            gain = volume;
             volume = std::clamp(volume + delta, 0, kMaxVolume);
         }
         mem.write16(pb + kVolume, static_cast<uint32_t>(volume));
 
-        // Mix sends in PB order: L, R, then each aux bus's L and R; the surround sends follow.
-        for (int channel = 0; channel < 2; ++channel) {
-            mix_into(mem, pb + kMix + 4 * channel, samples, main[channel]);
-            for (int bus = 0; bus < 3; ++bus) {
-                if (frame.aux[bus].send == 0) continue;
-                mix_into(mem, pb + kMix + 8 + 8 * bus + 4 * channel, samples, aux[bus][channel]);
-            }
+        if (remote != nullptr && mem.read16(pb + kRemote) != 0) {
+            int16_t voice[kAxFrameSamples];
+            for (uint32_t i = 0; i < kAxFrameSamples; ++i) voice[i] = clamp16((int64_t{samples[i]} * envelope[i]) >> 15);
+            mix_remote(mem, pb, voice, remotes);
         }
-        mix_into(mem, pb + kMix + 32, samples, main[2]);
-        for (int bus = 0; bus < 3; ++bus) {
-            if (frame.aux[bus].send != 0) mix_into(mem, pb + kMix + 36 + 4 * bus, samples, aux[bus][2]);
+
+        if (mem.read16(pb + kLowPass) != 0) low_pass(mem, pb + kLowPass, samples);
+        if (mem.read16(pb + kBiquad) != 0) biquad(mem, pb + kBiquad, samples);
+        for (uint32_t i = 0; i < kAxFrameSamples; ++i) samples[i] = clamp16((int64_t{samples[i]} * envelope[i]) >> 15);
+
+        for (const Send& send : sends) {
+            const uint32_t volume_address = pb + kMix + 4 * send.field;
+            if (send.bus < 0) {
+                mix_into(mem, volume_address, samples, main[send.channel]);
+            } else if (frame.aux[send.bus].send != 0) {
+                mix_into(mem, volume_address, samples, aux[send.bus][send.channel]);
+            }
         }
     }
 
     // The aux callbacks get this frame's sends; last frame's results mix back in.
-    for (int bus = 0; bus < 3; ++bus) {
+    for (uint32_t bus = 0; bus < buses; ++bus) {
         const AxBus& b = frame.aux[bus];
         if (b.send == 0) continue;
-        for (uint32_t channel = 0; channel < 3; ++channel) {
+        for (uint32_t channel = 0; channel < channels; ++channel) {
             const uint32_t send = b.send + channel * kAuxChannelBytes, ret = b.ret + channel * kAuxChannelBytes;
             const bool returned = b.ret != 0 && Memory::is_mapped(ret, kAuxChannelBytes);
             const bool sendable = Memory::is_mapped(send, kAuxChannelBytes);
@@ -248,36 +323,115 @@ AxFrameResult mix_ax_frame(Memory& mem, const AxFrame& frame, std::span<int16_t,
         }
     }
 
-    // Stereo output: the surround bus folds into both sides at half level.
+    // Stereo output: the surround channel folds into both sides, or each rear channel into
+    // its side, at equal power (1/sqrt(2) in 1.15), then the master volume applies.
+    constexpr int64_t kFold = 23170;
     for (uint32_t i = 0; i < kAxFrameSamples; ++i) {
-        out[2 * i] = clamp16(main[0][i] + main[2][i] / 2);
-        out[2 * i + 1] = clamp16(main[1][i] + main[2][i] / 2);
+        const int64_t rear_left = main[2][i], rear_right = frame.dpl2 ? main[3][i] : main[2][i];
+        const int64_t left = main[0][i] + ((rear_left * kFold) >> 15);
+        const int64_t right = main[1][i] + ((rear_right * kFold) >> 15);
+        out[2 * i] = clamp16((left * frame.master_volume) >> 15);
+        out[2 * i + 1] = clamp16((right * frame.master_volume) >> 15);
+    }
+    if (remote != nullptr) {
+        for (uint32_t channel = 0; channel < kAxRemoteChannels; ++channel) {
+            for (uint32_t i = 0; i < kAxRemoteFrameSamples; ++i) (*remote)[channel][i] = clamp16(remotes[channel][i]);
+        }
     }
     return result;
 }
 
-uint32_t ax_output_buffer(const Memory& mem, uint32_t command_list) {
-    // An output command (AX emits opcode 11 or 12 depending on its output mode) is the
-    // opcode, a flags word, the surround buffer and the stereo buffer (each a halfword
-    // pair). The list then ends, or sends the Wii Remote speakers' audio first: opcode 13
-    // and four buffer addresses. The scan checks the whole tail so command arguments do
-    // not pass for one.
-    constexpr uint16_t kOutputA = 11, kOutputB = 12, kRemoteOutput = 13, kEnd = 14;
+AxOutput ax_output(const Memory& mem, uint32_t command_list) {
+    // The output command is the opcode, the master volume, the surround buffer and the
+    // stereo buffer (each a halfword pair); the remote output is opcode 13 and four buffer
+    // addresses. The scan checks the whole tail so command arguments do not pass for one.
+    constexpr uint16_t kStereoOutput = 11, kDpl2Output = 12, kRemoteOutput = 13, kEnd = 14;
     constexpr uint32_t kOutputBytes = 12, kRemoteOutputBytes = 18, kMaxBytes = 4096;
-    constexpr uint32_t kBufferBytes = 4 * kAxFrameSamples;
-    if (command_list == 0) return 0;
+    constexpr uint32_t kBufferBytes = 4 * kAxFrameSamples, kRemoteBufferBytes = 2 * kAxRemoteFrameSamples;
+    const auto remote_buffers = [&mem](uint32_t command) {
+        std::array<uint32_t, kAxRemoteChannels> buffers{};
+        for (uint32_t channel = 0; channel < kAxRemoteChannels; ++channel) {
+            const uint32_t buffer = mem.read32(command + 2 + 4 * channel);
+            if (buffer != 0 && buffer % 2 == 0 && Memory::is_mapped(buffer, kRemoteBufferBytes)) buffers[channel] = buffer;
+        }
+        return buffers;
+    };
+    if (command_list == 0) return {};
     for (uint32_t at = command_list; at - command_list < kMaxBytes; at += 2) {
-        if (!Memory::is_mapped(at, kOutputBytes + 2)) return 0;
+        if (!Memory::is_mapped(at, kOutputBytes + 2)) return {};
         const uint16_t op = mem.read16(at);
-        if (op != kOutputA && op != kOutputB) continue;
+        if (op != kStereoOutput && op != kDpl2Output) continue;
         const uint32_t next = at + kOutputBytes;
-        const bool ends = mem.read16(next) == kEnd ||
-                          (mem.read16(next) == kRemoteOutput && Memory::is_mapped(next, kRemoteOutputBytes + 2) &&
-                           mem.read16(next + kRemoteOutputBytes) == kEnd);
+        const bool remote_after = mem.read16(next) == kRemoteOutput && Memory::is_mapped(next, kRemoteOutputBytes + 2) &&
+                                  mem.read16(next + kRemoteOutputBytes) == kEnd;
         const uint32_t buffer = mem.read32(at + 8);
-        if (ends && buffer != 0 && buffer % 32 == 0 && Memory::is_mapped(buffer, kBufferBytes)) return buffer;
+        if ((mem.read16(next) != kEnd && !remote_after) || buffer == 0 || buffer % 32 != 0 ||
+            !Memory::is_mapped(buffer, kBufferBytes)) {
+            continue;
+        }
+        AxOutput output{.buffer = buffer, .master_volume = mem.read16(at + 2), .dpl2 = op == kDpl2Output};
+        if (remote_after) {
+            output.remote = remote_buffers(next);
+        } else if (at - command_list >= kRemoteOutputBytes && mem.read16(at - kRemoteOutputBytes) == kRemoteOutput) {
+            output.remote = remote_buffers(at - kRemoteOutputBytes);
+        }
+        return output;
     }
-    return 0;
+    return {};
+}
+
+int16_t RemoteAdpcm::decode(uint8_t nibble) {
+    const int32_t half = step / 2, quarter = half / 2;
+    int32_t delta = quarter / 2;
+    if (nibble & 4) delta += step;
+    if (nibble & 2) delta += half;
+    if (nibble & 1) delta += quarter;
+    predictor = std::clamp<int32_t>(predictor + ((nibble & 8) ? -delta : delta), INT16_MIN, INT16_MAX);
+    step = std::clamp(step * kRemoteStepScale[nibble & 7] / 256, kRemoteMinStep, kRemoteMaxStep);
+    return static_cast<int16_t>(predictor);
+}
+
+void RemoteSpeaker::reset() {
+    decoder = {};
+    queue.clear();
+    primed = false;
+    last = 0;
+}
+
+void RemoteSpeaker::receive(std::span<const uint8_t> data) {
+    for (const uint8_t byte : data) {
+        queue.push_back(decoder.decode(byte >> 4));
+        queue.push_back(decoder.decode(byte & 15));
+    }
+    while (queue.size() > kSpeakerMaxQueue) queue.pop_front();
+}
+
+void mix_remote_speakers(std::span<RemoteSpeaker> speakers, uint32_t volume,
+                         std::span<int16_t, 2 * kAxFrameSamples> stereo) {
+    for (RemoteSpeaker& speaker : speakers) {
+        if (!speaker.on || !speaker.playing) continue;
+        // Packets arrive every 40 samples while frames take 18, so play starts one packet in.
+        if (!speaker.primed) speaker.primed = speaker.queue.size() >= kSpeakerPrimeSamples;
+        if (!speaker.primed) continue;
+        int16_t frame[kAxRemoteFrameSamples] = {};
+        const size_t available = std::min<size_t>(speaker.queue.size(), kAxRemoteFrameSamples);
+        std::copy_n(speaker.queue.begin(), available, frame);
+        speaker.queue.erase(speaker.queue.begin(), speaker.queue.begin() + static_cast<ptrdiff_t>(available));
+        if (available < kAxRemoteFrameSamples) speaker.primed = false;  // ran dry: wait for a packet
+        const int16_t start = std::exchange(speaker.last, frame[kAxRemoteFrameSamples - 1]);
+        if (speaker.muted) continue;
+        // Linear interpolation up to 32 kHz: output i lies 3i/16 samples into the frame,
+        // between the sample before that point and the one at it.
+        for (uint32_t i = 0; i < kAxFrameSamples; ++i) {
+            const uint32_t position = i * kAxRemoteFrameSamples;
+            const uint32_t index = position / kAxFrameSamples, fraction = position % kAxFrameSamples;
+            const int32_t left = index == 0 ? start : frame[index - 1], right = frame[index];
+            const int32_t value = left + (right - left) * static_cast<int32_t>(fraction) / int32_t{kAxFrameSamples};
+            const int32_t scaled = value * static_cast<int32_t>(volume) / 127;
+            stereo[2 * i] = clamp16(int32_t{stereo[2 * i]} + scaled);
+            stereo[2 * i + 1] = clamp16(int32_t{stereo[2 * i + 1]} + scaled);
+        }
+    }
 }
 
 }  // namespace redshell::hle

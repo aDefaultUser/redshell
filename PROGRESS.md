@@ -12,7 +12,7 @@ See the [README](README.md) for how to build and run it.
 | 4 | Audio, movies and races | Done | `██████████` 6/6 |
 | 5 | High-res rendering and frame interpolation | Done | `██████████` 6/6 |
 | 6 | Retro Rewind and Retro WFC | Done | `██████████` 8/8 |
-| 7 | Remaining work | Planned | `░░░░░░░░░░` 0/9 |
+| 7 | Multiplayer, accuracy and portability | In progress | `██████░░░░` 5/9 |
 
 ## Stage 1: Lifter
 
@@ -70,17 +70,32 @@ See the [README](README.md) for how to build and run it.
 - [x] Wii Wheel steering from a gamepad's left stick through the emulated accelerometer, with the d-pad kept separate for tricks
 - [x] Full-speed 60 Hz pacing, including while network requests are outstanding
 
-## Stage 7: Remaining work
+## Stage 7: Multiplayer, accuracy and portability
 
-- [ ] Retro WFC matchmaking
-- [ ] A completed online multiplayer race on Retro WFC
-- [ ] Retro Rewind frame interpolation: replay EFB scratch copies outside the previous display copy's cleared rectangle safely
-- [ ] Audio fidelity: biquad filters, surround panning, the master volume and the Wii Remote speaker
-- [ ] EFB-to-RAM CPU readback, so `GXCopyTex` results are written back to guest memory
-- [ ] Multiple controllers and local split-screen multiplayer
-- [ ] Other disc regions: `RMCE01`, `RMCJ01` and `RMCK01`
-- [ ] Windows and macOS ports
-- [ ] Bit-exact `frsqrte` and `fres` estimates, and single-precision stores that truncate like Broadway
+- [ ] Verify public Retro WFC matchmaking. Local peers can exchange datagrams through the address reported by IOS. Tests cover disconnects, refused connections, truncated datagrams and timeouts.
+- [ ] Complete a public Retro WFC race. No sessions in this test pass signed into a public server.
+- [x] Preserve EFB color and depth outside the display clear so Retro Rewind can interpolate races, including split-screen.
+- [x] Apply AX biquads, surround downmix and master volume. Mix up to four streamed Wii Remote speakers into stereo.
+- [x] Write texture copies to guest memory with `--efb-readback`. Interpolated frames leave guest memory alone.
+- [x] Support one to four local players. Scripted two-player and four-player Wii Remote races reached split-screen. Physical hotplug and controller LEDs still need a hardware check.
+- [ ] Verify USA, Japanese and Korean retail discs. Synthetic tests cover region detection, disc mismatches, PAL symbol translation, console settings and payload selection. Non-PAL Pulsar heap placement is unverified.
+- [ ] Verify native Windows and macOS builds. The x64 Windows build runs under Wine. Both macOS fiber implementations assemble for their target.
+- [x] Use Broadway estimate tables for `frsqrte` and `fres`, truncate single stores and check exact result bits against test vectors. No new hardware captures were made.
+
+## Local decompilation and native play
+
+- [x] Export the linked PowerPC ELF for REA, including the mod's branch targets.
+  REA resolved eight PAL and eleven Retro Rewind sample procedures.
+- [x] Generate C listings and native C++ links for all 26,896 PAL entries and
+  29,839 Retro Rewind entries. The mod build includes the patched base game,
+  2,806 Kamek functions and 576 inferred hook labels. Both exports reproduced
+  on a second run. See the [local guide](tools/DECOMPILATION.md).
+- [x] Test the native launcher in local PAL and Retro Rewind races above
+  100 presented FPS on average. The simulation remains near 60 Hz.
+- [ ] Validate inferred function signatures and indirect branches. The PAL
+  and Retro Rewind listings contain 519 and 731 indirect jump diagnostics
+  respectively. Some cover indirect tail calls. A decompiled body alone
+  does not establish equivalent behavior.
 
 ## Verified configurations
 
@@ -90,4 +105,10 @@ See the [README](README.md) for how to build and run it.
 | Retro Rewind v6.13.5, offline | Same settings, `--controller both` | Boots, saves settings and races custom tracks at a native 60 FPS |
 | Retro Rewind v6.13.5 with Retro WFC | Same settings, lifted `RMCPD00` payload, console `keys.bin` | Signs in to Retro WFC |
 | PS5 DualSense as a Wii Wheel | `--controller wiimote` or `both` | Left stick steers in proportion, d-pad tricks stay separate |
-| Automated tests | `cargo test`, and `ctest` in `build/cmake` and `build/cmake-rr-wfc` | 89 Rust tests pass; 245 of 246 C++ tests pass in each tree, and the Vulkan validation layer test is skipped where the layer is not installed |
+| PAL Retro Rewind offline | 4,730 retraces with WAV capture and five interpolation samples | Race rendered, all five samples moved, 90.47 seconds of stereo audio |
+| PAL Retro Rewind enhanced | 3x, 2x MSAA, 16x AF, widescreen, 60 Hz | All four sampled frames interpolated |
+| PAL Retro Rewind readback | 2x, 2x MSAA, `--efb-readback` | 21 of 21 texture copies written to guest RAM |
+| PAL Retro Rewind split-screen | Two scripted Wii Remotes on the WFC build offline and four on the standard mod build | Both reached an active race and interpolated |
+| Linux native race starts | RX 9070 XT, 1280×720, 2×, 1× MSAA, 8× AF, 165 FPS cap, muted | 12 seconds each, 144.0 presented FPS on PAL and 155.3 on Retro Rewind. Each produced 59.91 game frames per second. |
+| Linux automated tests | Cargo, Clippy and CTest with Vulkan validation | 98 Rust tests passed and 302 C++ tests passed in each of the vanilla, Retro Rewind and WFC builds |
+| Windows x64 cross-build | MinGW-w64 under Wine | 297 tests passed. Three symlink tests and the Windows Vulkan validation test were skipped. The PAL mod reached an offline race with interpolation and 65 seconds of WAV audio. |

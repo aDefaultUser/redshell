@@ -96,6 +96,16 @@ bool parse_screenshot(const std::string& spec, Screenshot* out, std::string* err
     return true;
 }
 
+std::string check_press_players(const std::vector<ScriptedPress>& presses, uint32_t players) {
+    for (const ScriptedPress& press : presses) {
+        if (press.player >= players) {
+            const std::string player = std::to_string(press.player + 1);
+            return "--press for player " + player + " needs --players " + player + " or more";
+        }
+    }
+    return {};
+}
+
 Session::Session() : mem_(std::make_unique<Memory>()) { mem_->map_hardware_scratch(); }
 
 Session::~Session() = default;
@@ -118,7 +128,7 @@ bool Session::load(const System::Options& requested) {
                 options.riivolution_root.value_or(default_riivolution_root(*options.riivolution));
             RiivolutionDisc disc = apply_riivolution(*options.riivolution, root, options.riivolution_choices, fst);
             std::printf("[boot] Riivolution %s: %zu files replaced, %zu added (FST %zu -> %zu bytes)\n",
-                        options.riivolution->c_str(), disc.replaced, disc.added, fst.size(), disc.fst.size());
+                        options.riivolution->string().c_str(), disc.replaced, disc.added, fst.size(), disc.fst.size());
             for (const std::string& note : disc.notes) std::printf("[boot] Riivolution: %s (skipped)\n", note.c_str());
             options.fst = std::move(disc.fst);
             options.disc_files = std::move(disc.files);
@@ -177,6 +187,11 @@ bool Session::load(const System::Options& requested) {
                 static_cast<unsigned long long>(system_->wii_number()),
                 system_->es().has_keys() ? ("keys.bin " + options.keys_bin->string()).c_str()
                                          : "no keys.bin (online sign-in unavailable)");
+    const InputHle& input = system_->input();
+    const char* controllers = input.mode == ControllerMode::GameCube    ? "GameCube controller"
+                              : input.mode == ControllerMode::WiiRemote ? "Wii Remote"
+                                                                        : "GameCube controller and Wii Remote";
+    std::printf("[boot] %u player%s, each with a %s\n", input.players, input.players == 1 ? "" : "s", controllers);
     return true;
 }
 
@@ -190,9 +205,12 @@ int Session::run(uint32_t frames, unsigned watchdog_seconds) {
     system_->vi().stop_after = frames;
     install_diagnostics(*mem_);
     start_watchdog(*kernel_, watchdog_seconds);
-    kernel_->boot(guest::guest_layout().entry);
+    struct WatchdogGuard {
+        ~WatchdogGuard() { stop_watchdog(); }
+    } guard;
     int status = 0;
     try {
+        kernel_->boot(guest::guest_layout().entry);
         kernel_->run();
     } catch (const GuestFault& fault) {
         kernel_->stop(std::string("guest fault: ") + fault.what(), true);
@@ -203,7 +221,6 @@ int Session::run(uint32_t frames, unsigned watchdog_seconds) {
         kernel_->stop(std::string("runtime error: ") + error.what(), true);
         status = 3;
     }
-    stop_watchdog();
     if (status == 0 && (kernel_->failed() || (frames != 0 && system_->vi().retraces < frames))) status = 1;
     return status;
 }
@@ -238,7 +255,7 @@ void Session::print_summary(double host_seconds, const gx::VkRenderer* renderer)
     print_list("files", dvd.opened, 40);
 
     const Nand::Stats& nand = system.nand().stats();
-    std::printf("NAND (%s): %llu bytes read, %llu bytes written\n", system.options().nand_dir.c_str(),
+    std::printf("NAND (%s): %llu bytes read, %llu bytes written\n", system.options().nand_dir.string().c_str(),
                 ull(nand.bytes_read), ull(nand.bytes_written));
     print_list("created", nand.created, 10);
     print_list("opened", nand.opened, 10);
@@ -264,13 +281,16 @@ void Session::print_summary(double host_seconds, const gx::VkRenderer* renderer)
     if (renderer) {
         const gx::VkRenderer::Stats& r = renderer->stats();
         std::printf("Vulkan: %llu draws (%llu triangles, %llu skipped), %llu pipelines, %llu submits, %llu display "
-                    "copies, %llu EFB->texture copies (%llu sampled), %llu EFB format changes\n",
+                    "copies, %llu EFB->texture copies (%llu sampled, %llu read back), %llu EFB format changes\n",
                     ull(r.draws), ull(r.triangles), ull(r.skipped_draws), ull(r.pipelines), ull(r.submits),
-                    ull(r.display_copies), ull(r.efb_copies), ull(r.efb_copy_samples), ull(r.format_changes));
+                    ull(r.display_copies), ull(r.efb_copies), ull(r.efb_copy_samples), ull(r.copy_readbacks),
+                    ull(r.format_changes));
         std::printf("Resolution: %ux EFB (%ux%u)", renderer->scale(), renderer->efb_width(), renderer->efb_height());
         if (r.recorded_frames) {
-            std::printf("; interpolation: %llu frames recorded, %llu interpolated frames (%llu draws moved)",
-                        ull(r.recorded_frames), ull(r.interpolated_frames), ull(r.interpolated_draws));
+            std::printf("; interpolation: %llu frames recorded (%llu with preserved starts), %llu interpolated "
+                        "frames (%llu draws moved)",
+                        ull(r.recorded_frames), ull(r.preserved_starts), ull(r.interpolated_frames),
+                        ull(r.interpolated_draws));
         }
         std::printf("\n");
         static const char* kFormats[16] = {"I4", "I8", "IA4", "IA8", "RGB565", "RGB5A3", "RGBA8", "?7",
@@ -322,7 +342,7 @@ bool save_screenshot(gx::VkRenderer& renderer, const std::filesystem::path& path
     }
     std::printf("[screenshot] retrace %u: %s (%ux%u), %.1f%% non-black, %zu distinct colors, mean RGB (%.0f, %.0f, "
                 "%.0f)\n",
-                retrace, path.c_str(), renderer.display_width(), renderer.display_height(),
+                retrace, path.string().c_str(), renderer.display_width(), renderer.display_height(),
                 100.0 * static_cast<double>(lit) / static_cast<double>(pixels), colors.size(),
                 static_cast<double>(sum[0]) / pixels, static_cast<double>(sum[1]) / pixels,
                 static_cast<double>(sum[2]) / pixels);

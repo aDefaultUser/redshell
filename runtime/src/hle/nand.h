@@ -4,7 +4,8 @@
 // absolute ("/title/00010004/524d4350/data/rksys.dat") or relative to the current
 // directory, which starts at the title's data directory. Results use the NAND
 // library's codes (NAND_RESULT_*). Paths are limited to 64 bytes with the terminator,
-// and symbolic links inside the sandbox are never followed.
+// and symbolic links (on Windows, any reparse point, junctions included) inside the
+// sandbox are never followed.
 
 #include <cstdint>
 #include <filesystem>
@@ -16,6 +17,14 @@
 #include <vector>
 
 namespace redshell::hle {
+
+// Host file names on Windows: bytes Windows rejects or reinterprets (reserved
+// characters, '%', control and non-ASCII bytes, a trailing dot or space, and the first
+// letter of a device name such as CON or COM1) become %XX, so a guest name can neither
+// form host path syntax nor collide with another. Unescaping accepts only the
+// canonical spelling, so the mapping is one to one. Other hosts use guest names as is.
+std::string escape_windows_name(std::string_view guest);
+std::optional<std::string> unescape_windows_name(std::string_view host);
 
 class Nand {
 public:
@@ -77,7 +86,7 @@ public:
 
 private:
     struct OpenFile {
-        int host_fd;
+        intptr_t host_file;  // a POSIX descriptor or a Windows HANDLE
         std::string path;
         uint8_t access;
     };

@@ -264,7 +264,13 @@ TEST(HleNand, NeverFollowsSymbolicLinksInsideTheSandbox) {
     write_file(outside.path() / "secret.txt", "secret");
     Nand nand(dir.path(), 0x524D4350);
     const fs::path data = dir.path() / "title/00010004/524d4350/data";
-    fs::create_symlink(outside.path() / "secret.txt", data / "link.dat");
+    std::error_code ec;
+    fs::create_symlink(outside.path() / "secret.txt", data / "link.dat", ec);
+    if (ec == std::errc::function_not_supported || ec == std::errc::operation_not_permitted ||
+        ec == std::errc::permission_denied || ec.value() == 1314) {
+        GTEST_SKIP() << "Host cannot create symlinks: " << ec.message();
+    }
+    ASSERT_FALSE(ec) << ec.message();
     fs::create_directory_symlink(outside.path(), data / "linkdir");
 
     uint8_t type = 0;
@@ -286,6 +292,71 @@ TEST(HleNand, NeverFollowsSymbolicLinksInsideTheSandbox) {
     EXPECT_TRUE(fs::is_regular_file(outside.path() / "secret.txt"));
     EXPECT_FALSE(fs::exists(outside.path() / "new.txt"));
     EXPECT_FALSE(fs::exists(outside.path() / "mine.dat"));
+}
+
+TEST(HleNand, RemovingADirectoryNeverDescendsIntoALinkedDirectory) {
+    TempDir dir;
+    TempDir outside;
+    write_file(outside.path() / "keep.txt", "keep");
+    Nand nand(dir.path(), 0x524D4350);
+    ASSERT_EQ(nand.create_dir("victim"), Nand::kOk);
+    std::error_code ec;
+    fs::create_directory_symlink(outside.path(), dir.path() / "title/00010004/524d4350/data/victim/link", ec);
+    if (ec == std::errc::function_not_supported || ec == std::errc::operation_not_permitted ||
+        ec == std::errc::permission_denied || ec.value() == 1314) {
+        GTEST_SKIP() << "Host cannot create symlinks: " << ec.message();
+    }
+    ASSERT_FALSE(ec) << ec.message();
+
+    EXPECT_EQ(nand.remove("victim"), Nand::kOk);
+    uint8_t type = 0;
+    EXPECT_EQ(nand.type("victim", &type), Nand::kNoExists);
+    EXPECT_TRUE(fs::is_regular_file(outside.path() / "keep.txt"));
+}
+
+TEST(HleNand, BackslashesColonsAndDotsAreNameCharactersNotHostPathSyntax) {
+    TempDir dir;
+    Nand nand(dir.path(), 0x524D4350);
+    for (const char* name : {"..\\..\\escape.dat", "C:evil.dat", "trailing.", "NUL", "100%"}) {
+        SCOPED_TRACE(name);
+        const std::string path = std::string("/tmp/") + name;
+        ASSERT_EQ(nand.create(path), Nand::kOk);
+        const int32_t fd = nand.open(path, Nand::kAccessWrite);
+        ASSERT_GT(fd, 0);
+        EXPECT_EQ(nand.write(fd, bytes("data")), 4);
+        EXPECT_EQ(nand.close(fd), Nand::kOk);
+        EXPECT_TRUE(fs::is_regular_file(nand.host_path(path)));
+    }
+    std::vector<std::string> names;
+    ASSERT_EQ(nand.read_dir("/tmp", &names), Nand::kOk);
+    EXPECT_EQ(names, (std::vector<std::string>{"..\\..\\escape.dat", "100%", "C:evil.dat", "NUL", "trailing."}));
+    EXPECT_FALSE(fs::exists(dir.path() / "escape.dat"));
+    EXPECT_FALSE(fs::exists(dir.path().parent_path() / "escape.dat"));
+    EXPECT_FALSE(fs::exists(dir.path() / "trailing"));
+}
+
+TEST(HleNand, WindowsHostNamesEscapeHostSyntaxOneToOne) {
+    EXPECT_EQ(escape_windows_name("rksys.dat"), "rksys.dat");
+    EXPECT_EQ(escape_windows_name("a:b"), "a%3Ab");
+    EXPECT_EQ(escape_windows_name("..\\x"), "..%5Cx");
+    EXPECT_EQ(escape_windows_name("100%"), "100%25");
+    EXPECT_EQ(escape_windows_name("end."), "end%2E");
+    EXPECT_EQ(escape_windows_name("end "), "end%20");
+    EXPECT_EQ(escape_windows_name("CON"), "%43ON");
+    EXPECT_EQ(escape_windows_name("nul.txt"), "%6Eul.txt");
+    EXPECT_EQ(escape_windows_name("Com1 .x"), "%43om1 .x");
+    EXPECT_EQ(escape_windows_name("CONSOLE"), "CONSOLE");
+    EXPECT_EQ(escape_windows_name("\xE9t\x01"), "%E9t%01");
+
+    for (const char* guest : {"rksys.dat", "a:b", "100%", "end.", "CON", "nul.txt", "\xE9t\x01"}) {
+        EXPECT_EQ(unescape_windows_name(escape_windows_name(guest)), guest);
+    }
+    EXPECT_EQ(unescape_windows_name("%41BC"), std::nullopt);  // not the canonical spelling of "ABC"
+    EXPECT_EQ(unescape_windows_name("a%3a"), std::nullopt);   // hex digits are uppercase
+    EXPECT_EQ(unescape_windows_name("a%3"), std::nullopt);
+    EXPECT_EQ(unescape_windows_name("a%00"), std::nullopt);
+    EXPECT_EQ(unescape_windows_name("CON"), std::nullopt);  // a device, which no guest name maps to
+    EXPECT_EQ(unescape_windows_name("end."), std::nullopt);
 }
 
 Handler handler(const char* name) {
@@ -723,9 +794,9 @@ TEST_F(HleSystem, PadReadReportsTheGameCubeControllerInPortZero) {
     constexpr uint32_t kStatus = 0x80100000;
     options.controllers = ControllerMode::GameCube;
     auto system = make_system();
-    system->input().host.buttons = button::kA | button::kStart;
-    system->input().host.stick_x = 1.0f;
-    system->input().host.trigger_r = 1.0f;
+    system->input().host[0].buttons = button::kA | button::kStart;
+    system->input().host[0].stick_x = 1.0f;
+    system->input().host[0].trigger_r = 1.0f;
     call("PADRead", {kStatus});
     EXPECT_EQ(ctx.r[3], 0x80000000u);  // port 0 was read
     EXPECT_EQ(mem.read16(kStatus), 0x1100);
@@ -751,7 +822,7 @@ TEST_F(HleSystem, KpadReadLatchesButtonEdgesOncePerRetrace) {
     constexpr uint32_t kSamples = 0x80100000, kWpad = 0x80100400;
     options.controllers = ControllerMode::WiiRemote;
     auto system = make_system();
-    InputState& host = system->input().host;
+    InputState& host = system->input().host[0];
     host.buttons = button::kA;
     system->vi().retraces = 10;
     call("KPADRead", {0, kSamples, 16});
@@ -783,7 +854,7 @@ TEST_F(HleSystem, KpadAndWpadTiltTheWiiWheelWithTheStick) {
     constexpr uint32_t kSamples = 0x80100000, kWpad = 0x80100400;
     options.controllers = ControllerMode::Both;
     auto system = make_system();
-    InputState& host = system->input().host;
+    InputState& host = system->input().host[0];
     auto expect_tilt = [&](float steer) {
         const Accel acc = wii_wheel_accel(steer);
         call("KPADRead", {0, kSamples, 16});
@@ -847,12 +918,137 @@ TEST_F(HleSystem, KpadAndWpadRejectEmptyBuffersAndUnknownChannels) {
     EXPECT_EQ(ctx.r[3], 1u);
 }
 
+TEST_F(HleSystem, PadReadReportsEachPlayersGameCubeController) {
+    constexpr uint32_t kStatus = 0x80100000;
+    options.controllers = ControllerMode::GameCube;
+    options.players = 3;
+    auto system = make_system();
+    system->input().host[0].buttons = button::kA;
+    system->input().host[1].buttons = button::kB;
+    system->input().host[1].stick_y = -1.0f;
+    system->input().host[2].buttons = button::kStart;
+    system->input().host[2].trigger_l = 1.0f;
+    system->input().host[3].buttons = button::kX;  // no fourth player: never reported
+    call("PADRead", {kStatus});
+    EXPECT_EQ(ctx.r[3], 0xE0000000u);  // ports 0-2 were read
+    EXPECT_EQ(mem.read16(kStatus), 0x0100);
+    EXPECT_EQ(mem.read16(kStatus + 12), 0x0200);
+    EXPECT_EQ(static_cast<int8_t>(mem.read8(kStatus + 12 + 3)), -100);
+    EXPECT_EQ(mem.read16(kStatus + 24), 0x1000);
+    EXPECT_EQ(mem.read8(kStatus + 24 + 6), 255);
+    for (uint32_t port = 0; port < 3; ++port) EXPECT_EQ(mem.read8(kStatus + 12 * port + 10), 0) << port;
+    EXPECT_EQ(mem.read16(kStatus + 36), 0);
+    EXPECT_EQ(static_cast<int8_t>(mem.read8(kStatus + 36 + 10)), -1);
+
+    // Wii Remotes only: no GameCube port is read, and each player's remote is there.
+    system->input().mode = ControllerMode::WiiRemote;
+    call("PADRead", {kStatus});
+    EXPECT_EQ(ctx.r[3], 0u);
+    for (uint32_t chan = 0; chan < 4; ++chan) {
+        call("WPADProbe", {chan, kStatus + 0x40});
+        EXPECT_EQ(static_cast<int32_t>(ctx.r[3]), chan < 3 ? 0 : -1) << chan;
+    }
+}
+
+TEST_F(HleSystem, KpadAndWpadReadEachPlayersWiiRemoteSeparately) {
+    constexpr uint32_t kSamples = 0x80100000, kWpad = 0x80100400, kInfo = 0x80100800;
+    options.controllers = ControllerMode::WiiRemote;
+    options.players = 4;
+    auto system = make_system();
+    InputHle& in = system->input();
+    in.host[0].buttons = button::kA;
+    in.host[2].buttons = button::kTwo;
+    in.host[3].stick_x = 1.0f;
+    system->vi().retraces = 5;
+    for (uint32_t chan = 0; chan < 4; ++chan) {
+        call("KPADRead", {chan, kSamples + 0x100 * chan, 16});
+        EXPECT_EQ(ctx.r[3], 1u) << chan;
+    }
+    EXPECT_EQ(mem.read32(kSamples + 0x000), 0x0800u);  // player 1: A
+    EXPECT_EQ(mem.read32(kSamples + 0x100), 0u);       // player 2: nothing held
+    EXPECT_EQ(mem.read32(kSamples + 0x200), 0x0100u);  // player 3: 2
+    EXPECT_EQ(mem.read32(kSamples + 0x204), 0x0100u);  // ...pressed this retrace
+    // Only player 4 turns the wheel.
+    EXPECT_EQ(mem.read_f32(kSamples + 0x014), 0.0f);
+    EXPECT_EQ(mem.read_f32(kSamples + 0x314), wii_wheel_accel(1.0f).z);
+
+    // Each remote latches its own edges: player 1 lets go while player 3 keeps holding.
+    in.host[0].buttons = 0;
+    system->vi().retraces = 6;
+    call("KPADRead", {0, kSamples, 16});
+    EXPECT_EQ(mem.read32(kSamples + 0x08), 0x0800u);  // release
+    call("KPADRead", {2, kSamples, 16});
+    EXPECT_EQ(mem.read32(kSamples + 0x00), 0x0100u);
+    EXPECT_EQ(mem.read32(kSamples + 0x04), 0u);  // held, not newly pressed
+    call("WPADRead", {2, kWpad});
+    EXPECT_EQ(mem.read16(kWpad), 0x0100);
+    EXPECT_EQ(mem.read8(kWpad + 0x29), 0);
+
+    // Data formats are per channel, and each remote lights its own player LED.
+    call("WPADSetDataFormat", {3, 7});
+    call("KPADRead", {3, kSamples, 16});
+    EXPECT_EQ(mem.read8(kSamples + 0x5F), 7);
+    call("KPADRead", {1, kSamples, 16});
+    EXPECT_EQ(mem.read8(kSamples + 0x5F), 0);
+    call("WPADGetInfoAsync", {2, kInfo, 0});
+    EXPECT_EQ(ctx.r[3], 0u);
+    EXPECT_EQ(mem.read8(kInfo + 0x15), 0x04);
+}
+
+TEST_F(HleSystem, WiiRemoteSpeakersStreamOnlyToTheSelectedChannel) {
+    constexpr uint32_t packet = 0x80100000;
+    options.controllers = ControllerMode::WiiRemote;
+    options.players = 2;
+    auto system = make_system();
+    AudioState& audio = system->audio();
+    auto& speaker = audio.speakers[1];
+    call("WPADControlSpeaker", {2, 1, 0});
+    EXPECT_EQ(static_cast<int32_t>(ctx.r[3]), -1);
+    call("WPADSendStreamData", {1, packet, 20});
+    EXPECT_EQ(static_cast<int32_t>(ctx.r[3]), -2);
+    call("WPADControlSpeaker", {1, 1, 0});
+    call("WPADIsSpeakerEnabled", {1});
+    EXPECT_EQ(ctx.r[3], 1u);
+    call("WPADGetInfoAsync", {1, packet + 32, 0});
+    EXPECT_EQ(mem.read32(packet + 36), 1u);
+    call("WPADControlSpeaker", {1, 4, 0});
+    call("WPADCanSendStreamData", {1});
+    EXPECT_EQ(ctx.r[3], 1u);
+    call("WPADSendStreamData", {1, packet, 21});
+    EXPECT_EQ(static_cast<int32_t>(ctx.r[3]), -4);
+    call("WPADSendStreamData", {1, 0, 20});
+    EXPECT_EQ(static_cast<int32_t>(ctx.r[3]), -4);
+    call("WPADSetSpeakerVolume", {255});
+    call("WPADGetSpeakerVolume", {});
+    EXPECT_EQ(ctx.r[3], 127u);
+    mem.write8(packet, 0x18);
+    call("WPADSendStreamData", {1, packet, 20});
+    EXPECT_EQ(ctx.r[3], 0u);
+    ASSERT_EQ(speaker.queue.size(), 40u);
+    EXPECT_EQ(speaker.queue[0], 46);
+    EXPECT_EQ(speaker.queue[1], 31);
+    EXPECT_TRUE(audio.speakers[0].queue.empty());
+    int16_t stereo[2 * kAxFrameSamples] = {};
+    call("WPADControlSpeaker", {1, 2, 0});
+    mix_remote_speakers(audio.speakers, audio.speaker_volume, stereo);
+    EXPECT_EQ(speaker.queue.size(), 22u);
+    EXPECT_EQ(stereo[2], 0);
+    call("WPADControlSpeaker", {1, 3, 0});
+    mix_remote_speakers(audio.speakers, audio.speaker_volume, stereo);
+    EXPECT_GT(stereo[2], 0);
+    EXPECT_EQ(stereo[2], stereo[3]);
+    call("WPADControlSpeaker", {1, 0, 0});
+    EXPECT_FALSE(speaker.on);
+    EXPECT_TRUE(speaker.queue.empty());
+    EXPECT_EQ(speaker.decoder.predictor, 0);
+}
+
 TEST_F(HleSystem, PadReadClampsAnalogTriggers) {
     constexpr uint32_t kStatus = 0x80100000;
     options.controllers = ControllerMode::GameCube;
     auto system = make_system();
-    system->input().host.trigger_l = 2.5f;
-    system->input().host.trigger_r = -1.0f;
+    system->input().host[0].trigger_l = 2.5f;
+    system->input().host[0].trigger_r = -1.0f;
     call("PADRead", {kStatus});
     EXPECT_EQ(mem.read8(kStatus + 6), 255);
     EXPECT_EQ(mem.read8(kStatus + 7), 0);
@@ -1069,6 +1265,17 @@ TEST_F(HleSystem, TheWiiConnect24ConfigurationHasARegisteredWiiNumber) {
     EXPECT_EQ(mem.read32(kOut), 0u);
     EXPECT_EQ(uint64_t{mem.read32(kOut + 4)} << 32 | mem.read32(kOut + 8), system->wii_number());
     EXPECT_EQ(mem.read32(kOut + 12), kNwc24StageRegistered);
+}
+
+TEST_F(HleSystem, NewWiiNumbersUseTheConsoleArea) {
+    for (const auto& [id, area] : {std::pair{"RMCP01", 2}, {"RMCE01", 1}, {"RMCJ01", 0}, {"RMCK01", 7}}) {
+        env.game_id = id;
+        options.nand_dir = dir.path() / id;
+        auto system = make_system();
+        call("SCGetProductArea", {});
+        EXPECT_EQ(ctx.r[3], static_cast<uint32_t>(area));
+        EXPECT_EQ(system->wii_number(), make_nwc24_user_id(system->identity().device_id, 0, 1, area)) << id;
+    }
 }
 
 TEST_F(HleSystem, OlderNandsGetAWiiNumberAndRegisteredNumbersAreKept) {

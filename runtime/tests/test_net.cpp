@@ -2,7 +2,12 @@
 // SO* and NCD* functions drive them: IOS_Ioctl(v) from guest threads (host functions in the
 // dispatch table) under the cooperative kernel, so blocking requests park their thread.
 #include <gtest/gtest.h>
+
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -28,6 +33,15 @@ namespace {
 constexpr uint32_t kLoopback = 0x7F000001;
 constexpr uint32_t kSockStream = 1, kSockDgram = 2;
 constexpr uint32_t kPollRdNorm = 0x01, kPollWrNorm = 0x08, kPollNval = 0x80;
+constexpr int32_t kSoEAgain = -6;
+
+int process_id() {
+#ifdef _WIN32
+    return ::_getpid();
+#else
+    return ::getpid();
+#endif
+}
 
 Handler ios_handler(const char* name) {
     for (const HandlerEntry& entry : ios_handlers()) {
@@ -114,12 +128,15 @@ struct So {
     }
 
     int32_t send_to(int32_t s, const std::string& text, std::optional<uint16_t> port = std::nullopt) {
+        return port ? send_to(s, text, kLoopback, *port) : send(s, text, std::nullopt);
+    }
+    int32_t send_to(int32_t s, const std::string& text, uint32_t address, uint16_t port) {
+        return send(s, text, sockaddr(address, port));
+    }
+    int32_t send(int32_t s, const std::string& text, std::optional<std::vector<uint8_t>> to) {
         mem.copy_in(data(), std::span(reinterpret_cast<const uint8_t*>(text.data()), text.size()));
-        std::vector<uint8_t> params = words({static_cast<uint32_t>(s), 0, port ? 1u : 0u});
-        if (port) {
-            const auto addr = sockaddr(kLoopback, *port);
-            params.insert(params.end(), addr.begin(), addr.end());
-        }
+        std::vector<uint8_t> params = words({static_cast<uint32_t>(s), 0, to ? 1u : 0u});
+        if (to) params.insert(params.end(), to->begin(), to->end());
         params.resize(40, 0);
         mem.copy_in(in(), params);
         set_vectors({{data(), static_cast<uint32_t>(text.size())}, {in(), 40}});
@@ -162,6 +179,38 @@ struct So {
         return ios(ctx, mem, "IOS_Ioctl", {fd, 0x0B, in(), 8, out(), static_cast<uint32_t>(12 * fds.size())});
     }
     uint32_t revents(size_t index) const { return mem.read32(out() + 12 * static_cast<uint32_t>(index) + 8); }
+
+    int32_t set_option(int32_t s, uint32_t level, uint32_t name, uint32_t value) {
+        std::vector<uint8_t> input = words({static_cast<uint32_t>(s), level, name, 4, value});
+        input.resize(36, 0);
+        return ioctl(0x09, input);
+    }
+    // SOGetSockOpt: {s, level, name}; the length at +0xC of the output, the value at +0x10.
+    int32_t option(int32_t s, uint32_t level, uint32_t name) {
+        EXPECT_EQ(ioctl(0x08, words({static_cast<uint32_t>(s), level, name}), 0x20), 0);
+        return static_cast<int32_t>(mem.read32(out() + 0x10));
+    }
+    // SOGetInterfaceOpt(SO_SOL_CONFIG, name, out(), length, &length): the length written back.
+    uint32_t interface_option(uint32_t name, uint32_t length) {
+        mem.copy_in(in(), words({0xFFFE, name}));
+        mem.write32(from(), length);
+        set_vectors({{in(), 8}, {out(), length}, {from(), 4}});
+        EXPECT_EQ(ios(ctx, mem, "IOS_Ioctlv", {fd, 0x1C, 1, 2, vectors()}), 0);
+        return mem.read32(from());
+    }
+
+    // A GT2 socket as GameSpy makes one for peer traffic: a datagram socket with its buffer
+    // sizes set, made nonblocking through F_GETFL and F_SETFL, bound to 0.0.0.0:port.
+    int32_t gt2_socket() {
+        const int32_t s = socket(kSockDgram);
+        EXPECT_GE(s, 0);
+        EXPECT_EQ(set_option(s, 0xFFFF, 0x1002, 0x10000), 0);  // SO_RCVBUF
+        EXPECT_EQ(set_option(s, 0xFFFF, 0x1001, 0x10000), 0);  // SO_SNDBUF
+        const int32_t flags = fcntl(s, 3, 0);
+        EXPECT_EQ(fcntl(s, 4, static_cast<uint32_t>(flags) | 4), 0);
+        EXPECT_EQ(bind(s, 0, 0), 0);
+        return s;
+    }
 };
 
 constexpr uint32_t kBoot = 0x80001000, kSecond = 0x80001100, kCallback = 0x80001200;
@@ -220,7 +269,7 @@ protected:
         g_socket = -1;
         g_second_done = false;
         g_callback = {};
-        dir = fs::temp_directory_path() / ("redshell-net-" + std::to_string(::getpid()));
+        dir = fs::temp_directory_path() / ("redshell-net-" + std::to_string(process_id()));
         fs::remove_all(dir);
         fs::create_directories(dir / "extracted/files");
         options.extracted = dir / "extracted";
@@ -716,4 +765,160 @@ TEST_F(HleNet, NcdReportsAWiredLinkAndThePersistentMac) {
     system.reset();
     system = std::make_unique<System>(mem, layout, LoadedImage{}, env, options);
     EXPECT_EQ(system->identity().mac, mac);
+}
+
+TEST_F(HleNet, GameSpyPeersReachEachOtherAtTheReportedLocalAddress) {
+    So host = this->so();
+    // getlocalhost(): the number of addresses, then {address, netmask, broadcast} for each.
+    ASSERT_EQ(host.interface_option(0x4002, 4), 4u);
+    const uint32_t count = mem.read32(host.out());
+    ASSERT_EQ(count, 1u);
+    ASSERT_EQ(host.interface_option(0x4003, 12 * count), 12u);
+    const uint32_t local = mem.read32(host.out()), netmask = mem.read32(host.out() + 4);
+    EXPECT_EQ(mem.read32(host.out() + 8), local | ~netmask);
+    EXPECT_EQ(static_cast<uint32_t>(host.ioctl(0x10, {})), local);  // SOGetHostID agrees
+
+    // Two consoles, each with its own /dev/net/ip/top, and a third peer (a NAT negotiation
+    // server, say) that the host's one socket also talks to.
+    const uint32_t guest_ip = open_device(ctx, mem, "/dev/net/ip/top", 0x80180100);
+    So guest{ctx, mem, guest_ip, kSecondScratch};
+    const int32_t host_socket = host.gt2_socket(), guest_socket = guest.gt2_socket();
+    const int32_t server_socket = guest.gt2_socket();
+    const uint16_t host_port = host.port_of(host_socket), guest_port = guest.port_of(guest_socket),
+                   server_port = guest.port_of(server_socket);
+    EXPECT_EQ(mem.read32(host.out() + 4), 0u);  // bound to every address
+
+    EXPECT_EQ(host.send_to(host_socket, "ping", local, guest_port), 4);
+    EXPECT_EQ(host.send_to(host_socket, "init", local, server_port), 4);
+    // The guest waits for the datagram, then checks the way GSISocketSelect does: no timeout.
+    EXPECT_EQ(guest.poll({{guest_socket, kPollRdNorm}}, 1000), 1);
+    EXPECT_EQ(guest.poll({{guest_socket, kPollRdNorm | kPollWrNorm}}, 0), 1);
+    EXPECT_EQ(guest.revents(0), kPollRdNorm | kPollWrNorm);
+    int32_t n = guest.recv_from(guest_socket);
+    EXPECT_EQ(guest.received(n), "ping");
+    const std::vector<uint8_t> host_address = guest.sender();
+    EXPECT_EQ(host_address, sockaddr(local, host_port));
+    EXPECT_EQ(guest.recv_from(guest_socket), kSoEAgain);  // drained
+
+    // Replies go to the address each datagram came from.
+    EXPECT_EQ(guest.send(guest_socket, "pong", host_address), 4);
+    EXPECT_EQ(guest.poll({{server_socket, kPollRdNorm}}, 1000), 1);
+    n = guest.recv_from(server_socket);
+    EXPECT_EQ(guest.received(n), "init");
+    EXPECT_EQ(guest.send(server_socket, "init ack", guest.sender()), 8);
+
+    std::vector<std::pair<std::string, std::vector<uint8_t>>> replies;
+    while (replies.size() < 2 && host.poll({{host_socket, kPollRdNorm}}, 1000) == 1) {
+        n = host.recv_from(host_socket);
+        ASSERT_GT(n, 0);
+        replies.emplace_back(host.received(n), host.sender());
+    }
+    std::ranges::sort(replies);
+    EXPECT_EQ(replies, (std::vector<std::pair<std::string, std::vector<uint8_t>>>{
+                           {"init ack", sockaddr(local, server_port)}, {"pong", sockaddr(local, guest_port)}}));
+    EXPECT_EQ(host.recv_from(host_socket), kSoEAgain);
+    for (const int32_t s : {guest_socket, server_socket}) EXPECT_EQ(guest.close(s), 0);
+    EXPECT_EQ(host.close(host_socket), 0);
+}
+
+TEST_F(HleNet, UnreachablePeerLeavesTheUdpSocketWorking) {
+    // A datagram to a port nobody listens on draws an ICMP port unreachable. As on the Wii,
+    // an unconnected socket never reports it: GT2 and NAT negotiation keep using the socket
+    // after a peer leaves.
+    So so = this->so();
+    const int32_t s = so.gt2_socket(), gone = so.socket(kSockDgram), live = so.socket(kSockDgram);
+    ASSERT_EQ(so.bind(gone, kLoopback, 0), 0);
+    const uint16_t gone_port = so.port_of(gone);
+    EXPECT_EQ(so.close(gone), 0);
+    EXPECT_EQ(so.send_to(s, "probe", gone_port), 5);
+    EXPECT_EQ(so.poll({{s, kPollRdNorm}}, 100), 0);
+    EXPECT_EQ(so.recv_from(s), kSoEAgain);
+
+    EXPECT_EQ(so.send_to(live, "still here", so.port_of(s)), 10);
+    EXPECT_EQ(so.poll({{s, kPollRdNorm}}, 1000), 1);
+    const int32_t n = so.recv_from(s);
+    EXPECT_EQ(so.received(n), "still here");
+    EXPECT_EQ(so.close(s), 0);
+    EXPECT_EQ(so.close(live), 0);
+}
+
+TEST_F(HleNet, OversizedDatagramIsTruncatedToTheBuffer) {
+    So so = this->so();
+    const int32_t a = so.socket(kSockDgram), b = so.socket(kSockDgram);
+    ASSERT_EQ(so.bind(b, kLoopback, 0), 0);
+    ASSERT_EQ(so.fcntl(b, 4, 4), 0);
+    const std::string datagram = "0123456789abcdef and the rest is discarded";
+    EXPECT_EQ(so.send_to(a, datagram, so.port_of(b)), static_cast<int32_t>(datagram.size()));
+    EXPECT_EQ(so.poll({{b, kPollRdNorm}}, 1000), 1);
+    const int32_t n = so.recv_from(b, 16);
+    EXPECT_EQ(n, 16);
+    EXPECT_EQ(so.received(n), datagram.substr(0, 16));
+    EXPECT_EQ(so.recv_from(b), kSoEAgain);  // nothing left of it
+    EXPECT_EQ(so.close(a), 0);
+    EXPECT_EQ(so.close(b), 0);
+}
+
+TEST_F(HleNet, RefusedConnectionReportsEconnrefused) {
+    So so = this->so();
+    const int32_t closed = so.socket(kSockStream);
+    ASSERT_EQ(so.bind(closed, kLoopback, 0), 0);  // bound, never listening
+    const uint16_t port = so.port_of(closed);
+
+    // Blocking: the connect waits for the outcome.
+    const int32_t blocking = so.socket(kSockStream);
+    EXPECT_EQ(so.connect(blocking, kLoopback, port), -14);  // SO_ECONNREFUSED
+
+    // Nonblocking: SOPoll reports the socket done, SO_ERROR how.
+    const int32_t s = so.socket(kSockStream);
+    ASSERT_EQ(so.fcntl(s, 4, 4), 0);
+    const int32_t connected = so.connect(s, kLoopback, port);
+    if (connected == -26) {
+        EXPECT_EQ(so.poll({{s, kPollWrNorm}}, 1000), 1);
+        EXPECT_EQ(so.option(s, 0xFFFF, 0x1009), 14);  // SO_ERROR, then cleared
+    } else {
+        EXPECT_EQ(connected, -14);
+    }
+    EXPECT_EQ(so.option(s, 0xFFFF, 0x1009), 0);
+    for (const int32_t fd : {closed, blocking, s}) EXPECT_EQ(so.close(fd), 0);
+}
+
+TEST_F(HleNet, InetAtoNAcceptsTheBsdForms) {
+    So so = this->so();
+    const auto inet_aton = [&](const char* text) -> std::optional<uint32_t> {
+        if (so.ioctl(0x15, std::vector<uint8_t>(text, text + std::strlen(text) + 1), 4) != 1) return std::nullopt;
+        return mem.read32(so.out());
+    };
+    EXPECT_EQ(inet_aton("192.168.1.20"), 0xC0A80114u);
+    EXPECT_EQ(inet_aton("10.1"), 0x0A000001u);
+    EXPECT_EQ(inet_aton("10.1.2"), 0x0A010002u);
+    EXPECT_EQ(inet_aton("0x7f.1"), 0x7F000001u);
+    EXPECT_EQ(inet_aton("010.0.0.1"), 0x08000001u);
+    EXPECT_EQ(inet_aton("4294967295"), 0xFFFFFFFFu);
+    EXPECT_EQ(inet_aton("1.2.3.4 port"), 0x01020304u);
+    for (const char* bad : {"", "1.2.3.256", "1.2.3.4.5", "1..2", "1.2.", "0x", "08.1.1.1", "4294967296", "10.1.65536",
+                            "a.b.c.d", " 1.2.3.4"}) {
+        EXPECT_EQ(inet_aton(bad), std::nullopt) << bad;
+    }
+}
+
+TEST_F(HleNet, NumericHostAddrInfoNeverLooksANameUp) {
+    // SOGetAddrInfo with AI_NUMERICHOST (4): a literal resolves, a name fails at once.
+    constexpr uint32_t kNode = kAsyncScratch + 0x800, kHints = kNode + 0x40, kVectors = kNode + 0x80,
+                       kResult = kAsyncScratch + 0x1000;
+    const auto lookup = [&](const char* node) {
+        mem.copy_in(kNode, std::span(reinterpret_cast<const uint8_t*>(node), std::strlen(node) + 1));
+        mem.copy_in(kHints, words({4, 2, kSockDgram, 0, 0, 0, 0, 0}));
+        uint32_t at = kVectors;
+        for (const IoVector v : {IoVector{kNode, static_cast<uint32_t>(std::strlen(node))}, IoVector{0, 0},
+                                 IoVector{kHints, 32}, IoVector{kResult, 0x834}}) {
+            mem.write32(at, v.base);
+            mem.write32(at + 4, v.length);
+            at += 8;
+        }
+        return ios(ctx, mem, "IOS_Ioctlv", {g_ip, 0x18, 3, 1, kVectors});
+    };
+    ASSERT_EQ(lookup("127.0.0.1"), 0);
+    EXPECT_EQ(mem.read32(kResult + 0x08), kSockDgram);
+    EXPECT_EQ(mem.read32(kResult + 0x460 + 4), kLoopback);
+    EXPECT_EQ(lookup("localhost"), -305);
 }

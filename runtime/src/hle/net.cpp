@@ -1,17 +1,9 @@
 #include "hle/net.h"
 
-#include <arpa/inet.h>
-#include <ifaddrs.h>
-#include <net/if.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <poll.h>
-#include <sys/eventfd.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#include "hle/net_platform.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -20,15 +12,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
-#include <fstream>
 #include <functional>
 #include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -42,6 +33,9 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 using Bytes = std::vector<uint8_t>;
+using host_net::Ipv4;
+using HostSocket = host_net::Socket;
+using host_net::PollFd;
 
 constexpr int32_t kIosInvalid = -4;
 
@@ -106,19 +100,31 @@ constexpr std::pair<int, int32_t> kErrnoToSo[] = {
     {E2BIG, 1},           {EACCES, 2},         {EADDRINUSE, 3},       {EADDRNOTAVAIL, 4},  {EAFNOSUPPORT, 5},
     {EAGAIN, 6},          {EALREADY, 7},       {EBADF, 8},            {EBADMSG, 9},        {EBUSY, 10},
     {ECANCELED, 11},      {ECHILD, 12},        {ECONNABORTED, 13},    {ECONNREFUSED, 14},  {ECONNRESET, 15},
-    {EDEADLK, 16},        {EDESTADDRREQ, 17},  {EDOM, 18},            {EDQUOT, 19},        {EEXIST, 20},
+    {EDEADLK, 16},        {EDESTADDRREQ, 17},  {EDOM, 18},            {EEXIST, 20},
     {EFAULT, 21},         {EFBIG, 22},         {EHOSTUNREACH, 23},    {EIDRM, 24},         {EILSEQ, 25},
     {EINPROGRESS, 26},    {EINTR, 27},         {EINVAL, 28},          {EIO, 29},           {EISCONN, 30},
     {EISDIR, 31},         {ELOOP, 32},         {EMFILE, 33},          {EMLINK, 34},        {EMSGSIZE, 35},
-    {EMULTIHOP, 36},      {ENAMETOOLONG, 37},  {ENETDOWN, 38},        {ENETRESET, 39},     {ENETUNREACH, 40},
+    {ENAMETOOLONG, 37},   {ENETDOWN, 38},      {ENETRESET, 39},       {ENETUNREACH, 40},
     {ENFILE, 41},         {ENOBUFS, 42},       {ENODATA, 43},         {ENODEV, 44},        {ENOENT, 45},
     {ENOEXEC, 46},        {ENOLCK, 47},        {ENOLINK, 48},         {ENOMEM, 49},        {ENOMSG, 50},
     {ENOPROTOOPT, 51},    {ENOSPC, 52},        {ENOSR, 53},           {ENOSTR, 54},        {ENOSYS, 55},
     {ENOTCONN, 56},       {ENOTDIR, 57},       {ENOTEMPTY, 58},       {ENOTSOCK, 59},      {ENOTTY, 61},
     {ENXIO, 62},          {EOPNOTSUPP, 63},    {EOVERFLOW, 64},       {EPERM, 65},         {EPIPE, 66},
     {EPROTO, 67},         {EPROTONOSUPPORT, 68}, {EPROTOTYPE, 69},    {ERANGE, 70},        {EROFS, 71},
-    {ESPIPE, 72},         {ESRCH, 73},         {ESTALE, 74},          {ETIME, 75},         {ETIMEDOUT, 76},
+    {ESPIPE, 72},         {ESRCH, 73},         {ETIME, 75},           {ETIMEDOUT, 76},
     {ETXTBSY, 77},        {EXDEV, 78},
+    // Distinct from EOPNOTSUPP on macOS and Windows.
+    {ENOTSUP, 63},
+    // Not defined by every host's <errno.h> (Windows lacks these).
+#ifdef EDQUOT
+    {EDQUOT, 19},
+#endif
+#ifdef EMULTIHOP
+    {EMULTIHOP, 36},
+#endif
+#ifdef ESTALE
+    {ESTALE, 74},
+#endif
 };
 
 int32_t so_error(int error) {
@@ -145,9 +151,6 @@ constexpr size_t kSockAddrSize = 8;  // {u8 len, u8 family, u16 port, u32 addres
 constexpr int32_t kFirstSocket = 1;
 constexpr size_t kMaxSockets = 64;
 constexpr size_t kDnsThreads = 2;
-
-// Host-order IPv4 address.
-using Ipv4 = uint32_t;
 
 uint16_t be16(std::span<const uint8_t> data, size_t offset) {
     return offset + 2 > data.size() ? 0 : static_cast<uint16_t>(data[offset] << 8 | data[offset + 1]);
@@ -198,17 +201,17 @@ Bytes wii_sockaddr(const sockaddr_in& address) {
 
 short host_poll_events(uint32_t wii) {
     short events = 0;
-    if (wii & kPollRdNorm) events |= POLLIN;
+    if (wii & kPollRdNorm) events |= host_net::kPollIn;
     if (wii & kPollRdBand) events |= POLLRDBAND;
     if (wii & kPollPri) events |= POLLPRI;
     if (wii & kPollWrNorm) events |= POLLOUT;
     if (wii & kPollWrBand) events |= POLLWRBAND;
-    return events;
+    return static_cast<short>(events & host_net::kPollSupported);
 }
 
 uint32_t wii_poll_events(short host) {
     uint32_t events = 0;
-    if (host & (POLLIN | POLLRDNORM)) events |= kPollRdNorm;
+    if (host & (host_net::kPollIn | POLLRDNORM)) events |= kPollRdNorm;
     if (host & POLLRDBAND) events |= kPollRdBand;
     if (host & POLLPRI) events |= kPollPri;
     if (host & (POLLOUT | POLLWRNORM)) events |= kPollWrNorm;
@@ -283,64 +286,92 @@ struct HostNetwork {
     Ipv4 broadcast() const { return address | ~netmask; }
 };
 
-std::vector<Ipv4> resolv_conf_servers() {
-    std::vector<Ipv4> servers;
-    std::ifstream file("/etc/resolv.conf");
-    std::string line;
-    while (std::getline(file, line)) {
-        char address[64];
-        in_addr parsed{};
-        if (std::sscanf(line.c_str(), " nameserver %63s", address) == 1 && ::inet_pton(AF_INET, address, &parsed) == 1) {
-            servers.push_back(ntohl(parsed.s_addr));
-        }
-    }
-    return servers;
-}
-
 HostNetwork probe_host_network() {
     HostNetwork net;
     // The address the host would reach the Internet from; connecting a UDP socket sends nothing.
-    if (const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0); fd >= 0) {
-        sockaddr_in probe{};
-        probe.sin_family = AF_INET;
-        probe.sin_port = htons(53);
-        probe.sin_addr.s_addr = htonl(0x08080808);
+    int error = 0;
+    if (const HostSocket probe = host_net::open_socket(SOCK_DGRAM, 0, &error); probe != host_net::kInvalidSocket) {
+        sockaddr_in remote{};
+        remote.sin_family = AF_INET;
+        remote.sin_port = htons(53);
+        remote.sin_addr.s_addr = htonl(0x08080808);
         sockaddr_in local{};
-        socklen_t size = sizeof(local);
-        if (::connect(fd, reinterpret_cast<sockaddr*>(&probe), sizeof(probe)) == 0 &&
-            ::getsockname(fd, reinterpret_cast<sockaddr*>(&local), &size) == 0) {
+        if (host_net::connect(probe, remote) == 0 && host_net::local_name(probe, &local) == 0) {
             net.address = ntohl(local.sin_addr.s_addr);
         }
-        ::close(fd);
+        host_net::close_socket(probe);
     }
-    ifaddrs* interfaces = nullptr;
-    if (::getifaddrs(&interfaces) == 0) {
-        for (const ifaddrs* at = interfaces; at != nullptr; at = at->ifa_next) {
-            if (at->ifa_addr == nullptr || at->ifa_addr->sa_family != AF_INET || at->ifa_netmask == nullptr) continue;
-            const Ipv4 address = ntohl(reinterpret_cast<const sockaddr_in*>(at->ifa_addr)->sin_addr.s_addr);
-            const Ipv4 netmask = ntohl(reinterpret_cast<const sockaddr_in*>(at->ifa_netmask)->sin_addr.s_addr);
-            const bool usable = (at->ifa_flags & IFF_UP) && !(at->ifa_flags & IFF_LOOPBACK);
-            if (address == net.address || (net.address == INADDR_LOOPBACK && usable)) {
-                net.address = address;
-                net.netmask = netmask;
-                if (address != INADDR_LOOPBACK) break;
-            }
-        }
-        ::freeifaddrs(interfaces);
+    // That interface, or with no route, the first one that is up.
+    const std::vector<host_net::Interface> interfaces = host_net::interfaces();
+    const auto chosen = std::ranges::find_if(interfaces, [&net](const host_net::Interface& candidate) {
+        return candidate.address == net.address;
+    });
+    if (chosen != interfaces.end()) {
+        net.netmask = chosen->netmask;
+        net.dns = chosen->dns;
+    } else if (net.address == INADDR_LOOPBACK && !interfaces.empty()) {
+        net.address = interfaces.front().address;
+        net.netmask = interfaces.front().netmask;
+        net.dns = interfaces.front().dns;
     }
-    net.dns = resolv_conf_servers();
+    if (net.dns.empty()) net.dns = host_net::system_dns_servers();
     for (const Ipv4 fallback : {Ipv4{0x08080808}, Ipv4{0x08080404}}) {
         if (net.dns.size() < 2) net.dns.push_back(fallback);
     }
     return net;
 }
 
+// inet_aton(3): an address in one to four parts, each decimal, octal (leading 0) or hex
+// (leading 0x), the last filling the bytes the others leave. Text from the first space on
+// is ignored, as BSD and glibc do.
+std::optional<Ipv4> parse_inet_aton(std::string_view text) {
+    text = text.substr(0, text.find_first_of(" \t\n\v\f\r"));
+    uint32_t parts[4];
+    size_t count = 0;
+    for (;;) {
+        if (count == 4 || text.empty() || !std::isdigit(static_cast<unsigned char>(text[0]))) return std::nullopt;
+        uint32_t base = 10;
+        if (text.size() > 1 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
+            base = 16;
+            text.remove_prefix(2);
+        } else if (text[0] == '0') {
+            base = 8;
+        }
+        uint64_t value = 0;
+        size_t digits = 0;
+        for (; digits < text.size() && text[digits] != '.'; ++digits) {
+            const char c = static_cast<char>(std::tolower(static_cast<unsigned char>(text[digits])));
+            const uint32_t digit = std::isdigit(static_cast<unsigned char>(c)) ? static_cast<uint32_t>(c - '0')
+                                   : c >= 'a' && c <= 'f'                    ? static_cast<uint32_t>(c - 'a' + 10)
+                                                                              : base;
+            if (digit >= base) return std::nullopt;
+            value = value * base + digit;
+            if (value > 0xFFFFFFFF) return std::nullopt;
+        }
+        if (digits == 0 && base == 16) return std::nullopt;  // "0x" alone
+        parts[count++] = static_cast<uint32_t>(value);
+        if (digits == text.size()) break;
+        text.remove_prefix(digits + 1);
+    }
+    Ipv4 address = 0;
+    for (size_t i = 0; i + 1 < count; ++i) {
+        if (parts[i] > 0xFF) return std::nullopt;
+        address |= parts[i] << (24 - 8 * i);
+    }
+    const uint32_t last = parts[count - 1];
+    if (count > 1 && last > (0xFFFFFFFFu >> (8 * (count - 1)))) return std::nullopt;
+    return address | last;
+}
+
 // ---------------------------------------------------------------- requests
 
 struct DnsQuery {
     std::string node, service;  // empty: none
-    int flags = 0, socktype = 0, protocol = 0;
+    uint32_t flags = 0;         // the Wii's AI_* bits
+    int socktype = 0, protocol = 0;
 };
+
+constexpr uint32_t kAiPassive = 0x1, kAiNumericHost = 0x4;
 
 struct DnsAnswer {
     int error = 0;  // EAI_*
@@ -357,8 +388,10 @@ struct DnsAnswer {
 DnsAnswer resolve(const DnsQuery& query) {
     addrinfo hints{};
     hints.ai_family = AF_INET;  // the Wii's stack is IPv4 only
-    // glibc rejects AI_CANONNAME without a node name (a service-only lookup).
-    hints.ai_flags = query.flags | (query.node.empty() ? 0 : AI_CANONNAME);
+    // The canonical name is asked for whenever there is a node: glibc rejects AI_CANONNAME
+    // without one (a service-only lookup).
+    hints.ai_flags = ((query.flags & kAiPassive) ? AI_PASSIVE : 0) |
+                     ((query.flags & kAiNumericHost) ? AI_NUMERICHOST : 0) | (query.node.empty() ? 0 : AI_CANONNAME);
     hints.ai_socktype = query.socktype;
     hints.ai_protocol = query.protocol;
     addrinfo* list = nullptr;
@@ -380,7 +413,7 @@ DnsAnswer resolve(const DnsQuery& query) {
 
 // What a blocked operation waits for before it is retried.
 struct Wait {
-    std::vector<pollfd> fds;
+    std::vector<PollFd> fds;
     std::optional<Clock::time_point> deadline;
     std::optional<DnsQuery> dns;
 };
@@ -443,7 +476,9 @@ void dns_worker(std::shared_ptr<Link> link);
 class Poller {
 public:
     explicit Poller(std::shared_ptr<Link> link) : link_(std::move(link)) {}
-    ~Poller() {
+    ~Poller() { stop(); }
+
+    void stop() {
         if (thread_.joinable()) {
             {
                 std::lock_guard lock(mutex_);
@@ -452,15 +487,13 @@ public:
             wake();
             thread_.join();
         }
-        if (wake_fd_ >= 0) ::close(wake_fd_);
     }
 
     void add(uint64_t id, Wait wait) {
         {
             std::lock_guard lock(mutex_);
             if (!thread_.joinable()) {
-                wake_fd_ = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-                if (wake_fd_ < 0) throw std::runtime_error("eventfd failed");
+                wake_signal_ = std::make_unique<host_net::WakeSignal>();
                 thread_ = std::thread(&Poller::loop, this);
             }
             waits_[id] = std::move(wait);
@@ -468,21 +501,24 @@ public:
         wake();
     }
 
+    // Stops waiting for `id`. Returns once the poller thread is out of any poll() that
+    // included its sockets, so they may be closed: Winsock leaves closing a socket that
+    // another thread polls undefined, and elsewhere its descriptor could be reused.
     void remove(uint64_t id) {
-        bool removed = false;
-        {
-            std::lock_guard lock(mutex_);
-            removed = waits_.erase(id) != 0;
-        }
-        if (removed) wake();
+        std::unique_lock lock(mutex_);
+        if (waits_.erase(id) == 0) return;
+        const uint64_t cycle = cycle_;
+        lock.unlock();
+        wake();
+        lock.lock();
+        cycle_started_.wait(lock, [&] { return cycle_ != cycle; });
     }
 
 private:
+    // Only the kernel thread calls add, remove and the destructor, so wake_signal_ is
+    // never replaced under a reader.
     void wake() {
-        const uint64_t one = 1;
-        if (wake_fd_ >= 0 && ::write(wake_fd_, &one, sizeof(one)) < 0) {
-            // The counter is saturated, so the poller is awake anyway.
-        }
+        if (wake_signal_) wake_signal_->notify();
     }
 
     void loop();
@@ -490,8 +526,10 @@ private:
     std::shared_ptr<Link> link_;
     std::mutex mutex_;
     std::map<uint64_t, Wait> waits_;
+    uint64_t cycle_ = 0;  // counts the poller's passes, each starting from the current waits_
+    std::condition_variable cycle_started_;
     bool stop_ = false;
-    int wake_fd_ = -1;
+    std::unique_ptr<host_net::WakeSignal> wake_signal_;
     std::thread thread_;
 };
 
@@ -503,6 +541,7 @@ class NetBackend {
 public:
     NetBackend(Memory& mem, const std::array<uint8_t, 6>& mac)
         : mem_(mem), mac_(mac), link_(std::make_shared<Link>()), poller_(link_) {
+        if (!host_net::startup()) log("network: the host's socket library failed to start");
         link_->backend = this;
     }
 
@@ -514,11 +553,12 @@ public:
             link_->dns_jobs.clear();
         }
         link_->dns_wake.notify_all();
+        poller_.stop();  // No thread may be polling a socket while it is closed.
         // Guest threads parked on a request stay parked: the system is going away.
         if (Kernel::active()) {
             for (size_t i = 0; i < pending_.size(); ++i) Kernel::get().end_host_io();
         }
-        for (const auto& [fd, socket] : sockets_) ::close(socket.host);
+        for (const auto& [fd, socket] : sockets_) host_net::close_socket(socket.host);
     }
 
     int32_t call(const NetRequest& request) {
@@ -594,9 +634,10 @@ public:
 
 private:
     struct Socket {
-        int host = -1;
+        HostSocket host = host_net::kInvalidSocket;
         bool nonblocking = false;
         int32_t owner = 0;  // the IOS descriptor it was made through
+        bool refusal_reported = false;
     };
 
     std::shared_ptr<Pending> make_pending(const NetRequest& request) {
@@ -673,7 +714,7 @@ private:
                         std::chrono::ceil<std::chrono::milliseconds>(*wait.deadline - Clock::now()).count(), 0,
                         std::numeric_limits<int>::max()));
                 }
-                ::poll(wait.fds.data(), wait.fds.size(), timeout);
+                host_net::poll(wait.fds.data(), wait.fds.size(), timeout);
             }
             wait = Wait{};
             if (const auto result = attempt(pending, &wait)) return *result;
@@ -737,9 +778,9 @@ private:
         return it == sockets_.end() ? nullptr : &it->second;
     }
 
-    std::optional<int32_t> add_socket(int host, int32_t owner) {
+    std::optional<int32_t> add_socket(HostSocket host, int32_t owner) {
         if (sockets_.size() >= kMaxSockets) {
-            ::close(host);
+            host_net::close_socket(host);
             return std::nullopt;
         }
         int32_t fd = kFirstSocket;
@@ -752,14 +793,15 @@ private:
         const auto it = sockets_.find(fd);
         if (it == sockets_.end()) return;
         cancel_if([fd](const Pending& p) { return p.socket == fd; }, -kSoECanceled);
-        // Closing a host descriptor does not wake a poll() on it, so polls that include the
-        // socket are retried once it is gone: they complete with SO_POLLNVAL for it.
+        // Closing a host socket does not wake a poll() on it, so polls that include the
+        // socket are retried once it is gone: they complete with SO_POLLNVAL for it. The
+        // poller lets go of them first: no host poll may still use the socket afterwards.
         std::vector<uint64_t> polls;
         for (const auto& [id, pending] : pending_) {
             if (polls_socket(*pending, fd)) polls.push_back(id);
         }
         for (const uint64_t id : polls) poller_.remove(id);
-        ::close(it->second.host);
+        host_net::close_socket(it->second.host);
         sockets_.erase(it);
         for (const uint64_t id : polls) resume(id);
     }
@@ -870,14 +912,13 @@ private:
                 close_socket(static_cast<int32_t>(be32(in, 0)));
                 return 0;
             case kShutdown: return with_socket(in, [&](Socket& s) {
-                return ::shutdown(s.host, static_cast<int>(be32(in, 4))) == 0 ? 0 : so_error(errno);
+                return status(host_net::shutdown(s.host, static_cast<int>(be32(in, 4))));
             });
             case kBind: return with_socket(in, [&](Socket& s) {
                 const auto address = read_sockaddr(in, 8);
                 if (in.size() < 8 + kSockAddrSize || be32(in, 4) == 0) return -kSoEInval;
                 if (!address) return -kSoEAfNoSupport;
-                return ::bind(s.host, reinterpret_cast<const sockaddr*>(&*address), sizeof(*address)) == 0
-                           ? 0 : so_error(errno);
+                return status(host_net::bind(s.host, *address));
             });
             case kConnect: {
                 const std::optional<int32_t> result = so_connect(p, in, wait);
@@ -885,7 +926,7 @@ private:
                 return result;
             }
             case kListen: return with_socket(in, [&](Socket& s) {
-                return ::listen(s.host, static_cast<int>(be32(in, 4))) == 0 ? 0 : so_error(errno);
+                return status(host_net::listen(s.host, static_cast<int>(be32(in, 4))));
             });
             case kAccept: return so_accept(p, in, wait);
             case kFcntl: return so_fcntl(in);
@@ -908,6 +949,9 @@ private:
         }
     }
 
+    // A host call's 0 or negated errno as a Wii result.
+    static int32_t status(int host_status) { return host_status == 0 ? 0 : so_error(-host_status); }
+
     template <typename Body>
     int32_t with_socket(const Bytes& in, Body body) {
         Socket* socket = in.size() >= 4 ? find_socket(static_cast<int32_t>(be32(in, 0))) : nullptr;
@@ -919,9 +963,10 @@ private:
         if (be32(in, 0) != kAfInet) return -kSoEAfNoSupport;
         const uint32_t type = be32(in, 4);
         if (type != kSockStream && type != kSockDgram) return -kSoEProtoType;
-        const int host = ::socket(AF_INET, (type == kSockStream ? SOCK_STREAM : SOCK_DGRAM) | SOCK_NONBLOCK | SOCK_CLOEXEC,
-                                  static_cast<int>(be32(in, 8)));
-        if (host < 0) return so_error(errno);
+        int error = 0;
+        const HostSocket host =
+            host_net::open_socket(type == kSockStream ? SOCK_STREAM : SOCK_DGRAM, static_cast<int>(be32(in, 8)), &error);
+        if (host == host_net::kInvalidSocket) return so_error(error);
         const auto fd = add_socket(host, p.ios_fd);
         return fd ? *fd : -kSoEMFile;
     }
@@ -937,20 +982,21 @@ private:
                 trace("connect socket %d to %s:%u", static_cast<int32_t>(be32(in, 0)),
                       ipv4_text(ntohl(address->sin_addr.s_addr)).c_str(), ntohs(address->sin_port));
             }
-            if (::connect(s->host, reinterpret_cast<const sockaddr*>(&*address), sizeof(*address)) == 0) return 0;
-            if (errno != EINPROGRESS) return so_error(errno);
+            const int connected = host_net::connect(s->host, *address);
+            s->refusal_reported = connected == -ECONNREFUSED;
+            if (connected != -EINPROGRESS) return status(connected);
             if (s->nonblocking) return -kSoEInProgress;
             p.connecting = true;
         }
         // A blocking connect finishes when the socket becomes writable; SO_ERROR tells how.
-        pollfd fd{s->host, POLLOUT, 0};
-        if (::poll(&fd, 1, 0) == 0) {
+        PollFd fd{s->host, POLLOUT, 0};
+        if (host_net::poll(&fd, 1, 0) == 0) {
             wait->fds = {fd};
             return std::nullopt;
         }
         int error = 0;
-        socklen_t size = sizeof(error);
-        if (::getsockopt(s->host, SOL_SOCKET, SO_ERROR, &error, &size) != 0) return so_error(errno);
+        if (const int failed = host_net::pending_error(s->host, &error); failed != 0) return status(failed);
+        s->refusal_reported = error == ECONNREFUSED;
         return error == 0 ? 0 : so_error(error);
     }
 
@@ -958,10 +1004,10 @@ private:
         Socket* s = in.size() >= 4 ? find_socket(static_cast<int32_t>(be32(in, 0))) : nullptr;
         if (s == nullptr) return -kSoEBadF;
         sockaddr_in peer{};
-        socklen_t size = sizeof(peer);
-        const int host = ::accept4(s->host, reinterpret_cast<sockaddr*>(&peer), &size, SOCK_NONBLOCK | SOCK_CLOEXEC);
-        if (host < 0) {
-            if (!would_block(errno) || s->nonblocking) return so_error(errno);
+        int error = 0;
+        const HostSocket host = host_net::accept_socket(s->host, &peer, &error);
+        if (host == host_net::kInvalidSocket) {
+            if (!would_block(error) || s->nonblocking) return so_error(error);
             wait->fds = {{s->host, POLLIN, 0}};
             return std::nullopt;
         }
@@ -987,11 +1033,9 @@ private:
         return with_socket(in, [&](Socket& s) {
             if (p.out.empty() || p.out[0].length < kSockAddrSize) return -kSoEInval;
             sockaddr_in address{};
-            socklen_t size = sizeof(address);
-            const int status = p.command == kGetSockName
-                                   ? ::getsockname(s.host, reinterpret_cast<sockaddr*>(&address), &size)
-                                   : ::getpeername(s.host, reinterpret_cast<sockaddr*>(&address), &size);
-            if (status != 0) return so_error(errno);
+            const int named = p.command == kGetSockName ? host_net::local_name(s.host, &address)
+                                                        : host_net::peer_name(s.host, &address);
+            if (named != 0) return status(named);
             write(p.out[0], wii_sockaddr(address));
             return 0;
         });
@@ -1001,7 +1045,11 @@ private:
     static std::optional<std::pair<int, int>> host_option(uint32_t level, uint32_t name) {
         if (level == kSolSocket) {
             switch (name) {
+#ifndef _WIN32
+                // Winsock's SO_REUSEADDR lets a socket take over a port another one is bound
+                // to, which no BSD stack allows; there the option is accepted without effect.
                 case 0x0004: return std::pair{SOL_SOCKET, SO_REUSEADDR};
+#endif
                 case 0x0008: return std::pair{SOL_SOCKET, SO_KEEPALIVE};
                 case 0x0020: return std::pair{SOL_SOCKET, SO_BROADCAST};
                 case 0x0080: return std::pair{SOL_SOCKET, SO_LINGER};
@@ -1029,15 +1077,14 @@ private:
                 return 0;
             }
             const std::span<const uint8_t> value(in.data() + 16, length);
-            int status;
             if (option->second == SO_LINGER) {
-                const linger setting{static_cast<int>(be32(value, 0)), static_cast<int>(be32(value, 4))};
-                status = ::setsockopt(s.host, option->first, option->second, &setting, sizeof(setting));
-            } else {
-                const int number = length >= 4 ? static_cast<int>(be32(value, 0)) : length == 1 ? value[0] : 0;
-                status = ::setsockopt(s.host, option->first, option->second, &number, sizeof(number));
+                linger setting{};
+                setting.l_onoff = static_cast<decltype(setting.l_onoff)>(be32(value, 0));
+                setting.l_linger = static_cast<decltype(setting.l_linger)>(be32(value, 4));
+                return status(host_net::set_option(s.host, option->first, option->second, &setting, sizeof(setting)));
             }
-            return status == 0 ? 0 : so_error(errno);
+            const int number = length >= 4 ? static_cast<int>(be32(value, 0)) : length == 1 ? value[0] : 0;
+            return status(host_net::set_option(s.host, option->first, option->second, &number, sizeof(number)));
         });
     }
 
@@ -1049,10 +1096,17 @@ private:
             const auto option = host_option(be32(request, 4), be32(request, 8));
             if (!option) return -kSoEInval;
             int value = 0;
-            socklen_t size = sizeof(value);
-            if (::getsockopt(s.host, option->first, option->second, &value, &size) != 0) return so_error(errno);
-            // SO_ERROR reports the pending error as a positive SO_E* number.
-            if (option->second == SO_ERROR && value != 0) value = -so_error(value);
+            if (option->second == SO_ERROR) {
+                // The pending error, as a positive SO_E* number.
+                if (const int failed = host_net::pending_error(s.host, &value); failed != 0) return status(failed);
+                // Some Winsock hosts keep returning the same failed connect. IOS
+                // consumes the refusal once, until the next connect attempt.
+                if (value == ECONNREFUSED && std::exchange(s.refusal_reported, true)) value = 0;
+                if (value != 0) value = -so_error(value);
+            } else if (const int failed = host_net::get_option(s.host, option->first, option->second, &value);
+                       failed != 0) {
+                return status(failed);
+            }
             write(p.out[0], word(4), 0xC);
             write(p.out[0], word(static_cast<uint32_t>(value)), 0x10);
             return 0;
@@ -1071,18 +1125,21 @@ private:
                 p.deadline = Clock::now() + std::chrono::milliseconds(std::min(timeout_ms, kMaxPollTimeoutMs));
             }
         }
-        std::vector<pollfd> host(count);
-        std::vector<bool> known(count);
+        // Unknown sockets stay out of the host poll (Winsock fails it for an invalid socket)
+        // and answer SO_POLLNVAL.
+        std::vector<PollFd> host;
+        std::vector<std::optional<size_t>> host_index(count);
         for (size_t i = 0; i < count; ++i) {
-            const Socket* s = find_socket(static_cast<int32_t>(be32(fds, i * kPollFdSize)));
-            known[i] = s != nullptr;
-            host[i] = {s != nullptr ? s->host : -1, host_poll_events(be32(fds, i * kPollFdSize + 4)), 0};
+            if (const Socket* s = find_socket(static_cast<int32_t>(be32(fds, i * kPollFdSize)))) {
+                host_index[i] = host.size();
+                host.push_back({s->host, host_poll_events(be32(fds, i * kPollFdSize + 4)), 0});
+            }
         }
-        ::poll(host.data(), host.size(), 0);
+        host_net::poll(host.data(), host.size(), 0);
         Bytes out(count * kPollFdSize);
         int32_t ready = 0;
         for (size_t i = 0; i < count; ++i) {
-            const uint32_t revents = known[i] ? wii_poll_events(host[i].revents) : kPollNval;
+            const uint32_t revents = host_index[i] ? wii_poll_events(host[*host_index[i]].revents) : kPollNval;
             std::copy_n(fds.begin() + i * kPollFdSize, 8, out.begin() + i * kPollFdSize);
             put32(out, i * kPollFdSize + 8, revents);
             if (revents != 0) ++ready;
@@ -1101,28 +1158,27 @@ private:
         Socket* s = find_socket(static_cast<int32_t>(be32(p.in[0], 0)));
         if (s == nullptr) return -kSoEBadF;
         const uint32_t flags = be32(p.in[0], 4);
-        int host_flags = MSG_DONTWAIT;
+        int host_flags = 0;
         if (flags & kMsgOob) host_flags |= MSG_OOB;
         if (flags & kMsgPeek) host_flags |= MSG_PEEK;
         const IoVector buffer = p.out[0];
         sockaddr_in from{};
-        socklen_t from_size = sizeof(from);
-        const ssize_t received = ::recvfrom(s->host, buffer.length != 0 ? mem_.host(buffer.base) : nullptr, buffer.length,
-                                            host_flags, reinterpret_cast<sockaddr*>(&from), &from_size);
+        const int64_t received = host_net::receive_from(
+            s->host, buffer.length != 0 ? mem_.host(buffer.base) : nullptr, buffer.length, host_flags, &from);
         if (received < 0) {
-            if (!would_block(errno) || s->nonblocking || (flags & kMsgDontWait)) return so_error(errno);
+            const int error = static_cast<int>(-received);
+            if (!would_block(error) || s->nonblocking || (flags & kMsgDontWait)) return so_error(error);
             wait->fds = {{s->host, POLLIN, 0}};
             return std::nullopt;
         }
         if (tracing() && received > 0) {
-            trace("socket %d received %zd bytes: %s", static_cast<int32_t>(be32(p.in[0], 0)), received,
-                  printable(mem_.host(buffer.base), static_cast<size_t>(received)).c_str());
+            trace("socket %d received %lld bytes from %s:%u: %s", static_cast<int32_t>(be32(p.in[0], 0)),
+                  static_cast<long long>(received), ipv4_text(ntohl(from.sin_addr.s_addr)).c_str(),
+                  ntohs(from.sin_port), printable(mem_.host(buffer.base), static_cast<size_t>(received)).c_str());
         }
         if (p.out.size() > 1 && p.out[1].length >= kSockAddrSize) {
-            if (from_size == 0 || from.sin_family != AF_INET) {
-                from_size = sizeof(from);
-                ::getpeername(s->host, reinterpret_cast<sockaddr*>(&from), &from_size);
-            }
+            // A connected stream socket names no sender: its peer sent the data.
+            if (from.sin_family != AF_INET) host_net::peer_name(s->host, &from);
             write(p.out[1], wii_sockaddr(from));
         }
         return static_cast<int32_t>(received);
@@ -1140,17 +1196,19 @@ private:
             if (!to) return -kSoEAfNoSupport;
         }
         const Bytes& data = p.in[0];
-        const ssize_t sent = ::sendto(s->host, data.data(), data.size(),
-                                      MSG_DONTWAIT | MSG_NOSIGNAL | ((flags & kMsgOob) ? MSG_OOB : 0),
-                                      to ? reinterpret_cast<const sockaddr*>(&*to) : nullptr, to ? sizeof(*to) : 0);
+        const int64_t sent = host_net::send_to(s->host, data.data(), data.size(), (flags & kMsgOob) ? MSG_OOB : 0,
+                                               to ? &*to : nullptr);
         if (sent < 0) {
-            if (!would_block(errno) || s->nonblocking || (flags & kMsgDontWait)) return so_error(errno);
+            const int error = static_cast<int>(-sent);
+            if (!would_block(error) || s->nonblocking || (flags & kMsgDontWait)) return so_error(error);
             wait->fds = {{s->host, POLLOUT, 0}};
             return std::nullopt;
         }
         if (tracing() && sent > 0) {
-            trace("socket %d sent %zd bytes: %s", static_cast<int32_t>(be32(params, 0)), sent,
-                  printable(data.data(), static_cast<size_t>(sent)).c_str());
+            const std::string destination =
+                to ? " to " + ipv4_text(ntohl(to->sin_addr.s_addr)) + ":" + std::to_string(ntohs(to->sin_port)) : "";
+            trace("socket %d sent %lld bytes%s: %s", static_cast<int32_t>(be32(params, 0)), static_cast<long long>(sent),
+                  destination.c_str(), printable(data.data(), static_cast<size_t>(sent)).c_str());
         }
         return static_cast<int32_t>(sent);
     }
@@ -1203,10 +1261,10 @@ private:
     // SOInetAtoN(name, &address): 1 and the address for an IPv4 literal, else 0 (no lookup).
     int32_t so_inet_aton(Pending& p) {
         if (p.in.empty() || p.out.empty() || p.out[0].length < 4) return -kSoEInval;
-        in_addr address{};
-        if (::inet_aton(c_string(p.in[0]).c_str(), &address) == 0) return 0;
+        const std::optional<Ipv4> address = parse_inet_aton(c_string(p.in[0]));
+        if (!address) return 0;
         Bytes out(4);
-        put32(out, 0, ntohl(address.s_addr));
+        put32(out, 0, *address);
         write(p.out[0], out);
         return 1;
     }
@@ -1222,7 +1280,7 @@ private:
             const Bytes& hints = p.in[2];
             const uint32_t family = be32(hints, 4);
             if (family != 0 && family != kAfInet) return -kSoEAfNoSupport;
-            wait->dns = DnsQuery{c_string(p.in[0]), c_string(p.in[1]), static_cast<int>(be32(hints, 0) & 0x7),
+            wait->dns = DnsQuery{c_string(p.in[0]), c_string(p.in[1]), be32(hints, 0),
                                  static_cast<int>(be32(hints, 8)), static_cast<int>(be32(hints, 12))};
             return std::nullopt;
         }
@@ -1303,12 +1361,14 @@ namespace {
 
 void Poller::loop() {
     for (;;) {
-        std::vector<pollfd> fds{{wake_fd_, POLLIN, 0}};
+        std::vector<PollFd> fds{wake_signal_->poll_entry()};
         std::vector<std::pair<uint64_t, size_t>> starts;
         std::optional<Clock::time_point> earliest;
         {
             std::lock_guard lock(mutex_);
             if (stop_) return;
+            ++cycle_;
+            cycle_started_.notify_all();
             for (const auto& [id, wait] : waits_) {
                 starts.emplace_back(id, fds.size());
                 fds.insert(fds.end(), wait.fds.begin(), wait.fds.end());
@@ -1320,11 +1380,11 @@ void Poller::loop() {
             const auto left = std::chrono::ceil<std::chrono::milliseconds>(*earliest - Clock::now()).count();
             timeout = static_cast<int>(std::clamp<long long>(left, 0, 60'000));
         }
-        ::poll(fds.data(), fds.size(), timeout);
-        if (fds[0].revents != 0) {
-            uint64_t count = 0;
-            [[maybe_unused]] const auto read = ::read(wake_fd_, &count, sizeof(count));
-        }
+        // A failed poll (out of memory, say) retries every request rather than leave it stuck.
+        const int status = host_net::poll(fds.data(), fds.size(), timeout);
+        const bool failed = status < 0 && status != -EINTR;
+        if (failed) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (fds[0].revents != 0) wake_signal_->drain();
         const auto now = Clock::now();
         std::vector<uint64_t> ready;
         {
@@ -1334,8 +1394,8 @@ void Poller::loop() {
                 const size_t end = i + 1 < starts.size() ? starts[i + 1].second : fds.size();
                 const auto it = waits_.find(id);
                 if (it == waits_.end()) continue;
-                const bool signalled = std::any_of(fds.begin() + start, fds.begin() + end,
-                                                   [](const pollfd& fd) { return fd.revents != 0; });
+                const bool signalled = failed || std::any_of(fds.begin() + start, fds.begin() + end,
+                                                             [](const PollFd& fd) { return fd.revents != 0; });
                 if (signalled || (it->second.deadline && now >= *it->second.deadline)) {
                     ready.push_back(id);
                     waits_.erase(it);

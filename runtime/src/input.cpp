@@ -43,6 +43,12 @@ std::optional<ControllerMode> parse_controller_mode(std::string_view name) {
     return std::nullopt;
 }
 
+std::optional<uint32_t> parse_player(std::string_view text) {
+    const auto number = parse_frame(text);
+    if (!number || *number < 1 || *number > kMaxPlayers) return std::nullopt;
+    return *number - 1;
+}
+
 std::optional<uint32_t> parse_button(std::string_view name) {
     static constexpr struct {
         const char* name;
@@ -63,10 +69,21 @@ std::optional<uint32_t> parse_button(std::string_view name) {
 }
 
 std::optional<ScriptedPress> parse_press(std::string_view spec, std::string* error) {
+    const std::string_view full = spec;  // `spec` loses its player prefix below
     auto fail = [&](const std::string& message) -> std::optional<ScriptedPress> {
-        if (error) *error = message + " in \"" + std::string(spec) + "\" (expected FIRST-LAST:BUTTON[+BUTTON...])";
+        if (error) {
+            *error = message + " in \"" + std::string(full) + "\" (expected [P1-4:]FIRST-LAST:BUTTON[+BUTTON...])";
+        }
         return std::nullopt;
     };
+    uint32_t player = 0;
+    if (!spec.empty() && (spec[0] == 'p' || spec[0] == 'P')) {
+        const size_t colon = spec.find(':');
+        const auto parsed = colon == std::string_view::npos ? std::nullopt : parse_player(spec.substr(1, colon - 1));
+        if (!parsed) return fail("bad player");
+        player = *parsed;
+        spec.remove_prefix(colon + 1);
+    }
     const size_t colon = spec.find(':');
     if (colon == std::string_view::npos) return fail("missing ':'");
     const std::string_view frames = spec.substr(0, colon);
@@ -75,7 +92,7 @@ std::optional<ScriptedPress> parse_press(std::string_view spec, std::string* err
     const auto last = dash == std::string_view::npos ? first : parse_frame(frames.substr(dash + 1));
     if (!first || !last || *last < *first) return fail("bad frame range");
 
-    ScriptedPress press{*first, *last, 0};
+    ScriptedPress press{*first, *last, 0, player};
     std::string_view names = spec.substr(colon + 1);
     while (!names.empty()) {
         // '+' separates buttons, but "+" alone (or a trailing "+") names the plus button.
@@ -92,17 +109,17 @@ std::optional<ScriptedPress> parse_press(std::string_view spec, std::string* err
     return press;
 }
 
-uint32_t scripted_buttons(const std::vector<ScriptedPress>& script, uint32_t retrace) {
+uint32_t scripted_buttons(const std::vector<ScriptedPress>& script, uint32_t retrace, uint32_t player) {
     uint32_t buttons = 0;
     for (const ScriptedPress& press : script) {
-        if (retrace >= press.first && retrace <= press.last) buttons |= press.buttons;
+        if (press.player == player && retrace >= press.first && retrace <= press.last) buttons |= press.buttons;
     }
     return buttons;
 }
 
-InputState scripted_state(const std::vector<ScriptedPress>& script, uint32_t retrace) {
+InputState scripted_state(const std::vector<ScriptedPress>& script, uint32_t retrace, uint32_t player) {
     InputState state;
-    state.buttons = scripted_buttons(script, retrace);
+    state.buttons = scripted_buttons(script, retrace, player);
     auto axis = [&state](uint32_t positive, uint32_t negative) {
         return static_cast<float>((state.buttons & positive) != 0) -
                static_cast<float>((state.buttons & negative) != 0);
@@ -110,6 +127,51 @@ InputState scripted_state(const std::vector<ScriptedPress>& script, uint32_t ret
     state.stick_x = axis(button::kRight, button::kLeft);
     state.stick_y = axis(button::kUp, button::kDown);
     return state;
+}
+
+InputState with_scripted(InputState live, const InputState& scripted) {
+    live.buttons |= scripted.buttons;
+    if (scripted.stick_x != 0) live.stick_x = scripted.stick_x;
+    if (scripted.stick_y != 0) live.stick_y = scripted.stick_y;
+    return live;
+}
+
+GamepadSlots::GamepadSlots(uint32_t players, std::optional<uint32_t> keyboard_player)
+    : slots_(std::clamp(players, 1u, kMaxPlayers)), keyboard_player_(keyboard_player) {}
+
+std::optional<uint32_t> GamepadSlots::connect(uint32_t id, std::string_view key) {
+    if (const auto player = player_of(id)) return player;
+    const auto take = [&](auto&& wanted) -> std::optional<uint32_t> {
+        for (uint32_t i = 0; i < slots_.size(); ++i) {
+            if (slots_[i].id || !wanted(i)) continue;
+            slots_[i] = {id, std::string(key)};
+            return i;
+        }
+        return std::nullopt;
+    };
+    const auto own = [this](uint32_t i) { return i != keyboard_player_; };
+    const auto unused = [this](uint32_t i) { return slots_[i].key.empty(); };
+    // Back where it was; then a player no gamepad has had, so one that is away for a
+    // moment finds its player free; then an absent gamepad's. The keyboard's player
+    // comes last each time.
+    if (auto player = take([&](uint32_t i) { return !key.empty() && slots_[i].key == key; })) return player;
+    if (auto player = take([&](uint32_t i) { return own(i) && unused(i); })) return player;
+    if (auto player = take(unused)) return player;
+    if (auto player = take(own)) return player;
+    return take([](uint32_t) { return true; });
+}
+
+std::optional<uint32_t> GamepadSlots::disconnect(uint32_t id) {
+    const auto player = player_of(id);
+    if (player) slots_[*player].id.reset();
+    return player;
+}
+
+std::optional<uint32_t> GamepadSlots::player_of(uint32_t id) const {
+    for (uint32_t i = 0; i < slots_.size(); ++i) {
+        if (slots_[i].id == id) return i;
+    }
+    return std::nullopt;
 }
 
 uint16_t gamecube_buttons(const InputState& state) {

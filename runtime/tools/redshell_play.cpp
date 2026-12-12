@@ -1,7 +1,7 @@
 // Plays a lifted game in a window: the GX command stream is rendered with Vulkan at a
 // multiple of the GX resolution, VI retraces are paced at the TV rate in real time,
-// the mixed audio plays through SDL3, the SDL3 keyboard and gamepad drive the guest's
-// controllers, and the window title shows the frame rate.
+// the mixed audio plays through SDL3, the SDL3 keyboard and gamepads drive the
+// controllers of up to four local players, and the window title shows the frame rate.
 //
 // Between two retraces the window shows as many frames as the display takes (or
 // --fps N), each interpolating the 3D scene between the game's last two frames, while
@@ -12,17 +12,18 @@
 //
 // The picture is enhanced by default with 16x anisotropic filtering, 2x MSAA and, above
 // 1x, no deflicker blur in the display copy (--af, --msaa and --copy-filter change that).
+// --efb-readback writes texture copies to guest memory too, for games that read them.
 //
 //   redshell_play --extracted build/extracted --generated build/generated
 //                 [--nand-dir build/nand] [--keys-bin keys/keys.bin] [--mod-dir DIR]
 //                 [--riivolution XML [--riivolution-root DIR] [--riivolution-choice OPTION=CHOICE]...]
-//                 [--controller gc|wiimote|both]
-//                 [--scale 1-4] [--af 1-16] [--msaa 1|2|4] [--copy-filter]
+//                 [--controller gc|wiimote|both] [--players 1-4] [--keyboard-player 1-4|none]
+//                 [--scale 1-4] [--af 1-16] [--msaa 1|2|4] [--copy-filter] [--efb-readback]
 //                 [--fps uncapped|native|N] [--no-interpolate]
 //                 [--60hz | --50hz] [--widescreen | --4:3]
 //                 [--vsync | --tear-free | --allow-tearing | --unlocked]
-//                 [--size WxH] [--aspect auto|4:3|16:9] [--frames N]
-//                 [--press FIRST-LAST:BUTTON]... [--screenshot FRAME:PATH.png]... [--mute]
+//                 [--size WxH] [--aspect auto|4:3|16:9] [--frames N] [--measure-from N]
+//                 [--press [P1-4:]FIRST-LAST:BUTTON[+BUTTON]]... [--screenshot FRAME:PATH.png]... [--mute]
 
 #include <algorithm>
 #include <cerrno>
@@ -58,6 +59,7 @@ namespace {
 struct Arguments {
     System::Options options;
     uint32_t frames = 0;  // 0: until the window is closed
+    uint32_t measure_from = 0;
     bool vsync = false;
     bool tear_free = false;
     bool allow_tearing = false;
@@ -70,6 +72,7 @@ struct Arguments {
     std::optional<float> aspect;  // default: the console's aspect ratio setting
     std::vector<tools::Screenshot> screenshots;
     std::vector<ScriptedPress> presses;
+    std::optional<uint32_t> keyboard_player = 0;  // nullopt: the keyboard drives no one
     bool mute = false;
 };
 
@@ -99,11 +102,12 @@ std::string game_title(const std::filesystem::path& extracted) {
         stderr,
         "%s\nusage: redshell_play --extracted DIR --generated DIR [--nand-dir DIR] [--keys-bin PATH] [--mod-dir DIR]\n"
         "                     [--riivolution XML [--riivolution-root DIR] [--riivolution-choice OPTION=CHOICE]...]\n"
-        "                     [--controller gc|wiimote|both] [--scale 1-4] [--af 1-16] [--msaa 1|2|4]\n"
-        "                     [--copy-filter] [--fps uncapped|native|N]\n"
+        "                     [--controller gc|wiimote|both] [--players 1-4] [--keyboard-player 1-4|none]\n"
+        "                     [--scale 1-4] [--af 1-16] [--msaa 1|2|4]\n"
+        "                     [--copy-filter] [--efb-readback] [--fps uncapped|native|N]\n"
         "                     [--no-interpolate] [--60hz | --50hz] [--widescreen | --4:3]\n"
         "                     [--vsync | --tear-free | --allow-tearing | --unlocked] [--size WxH]\n"
-        "                     [--aspect auto|4:3|16:9] [--frames N] [--press FIRST-LAST:BUTTON]...\n"
+        "                     [--aspect auto|4:3|16:9] [--frames N] [--measure-from N] [--press [P1-4:]FIRST-LAST:BUTTON[+BUTTON]]...\n"
         "                     [--screenshot FRAME:PATH.png]... [--mute]\n",
         message.c_str());
     std::exit(2);
@@ -151,6 +155,8 @@ Arguments parse(int argc, char** argv) {
             args.options.keys_bin = value();
         } else if (flag == "--frames") {
             args.frames = parse_count(flag, value(), 1);
+        } else if (flag == "--measure-from") {
+            args.measure_from = parse_count(flag, value(), 1);
         } else if (flag == "--vsync") {
             args.vsync = true;
         } else if (flag == "--tear-free") {
@@ -172,6 +178,8 @@ Arguments parse(int argc, char** argv) {
             }
         } else if (flag == "--copy-filter") {
             args.enhancements.copy_filter = true;
+        } else if (flag == "--efb-readback") {
+            args.enhancements.copy_readback = true;
         } else if (flag == "--fps") {
             const std::string fps = value();
             const auto rate = parse_fps(fps);
@@ -202,6 +210,14 @@ Arguments parse(int argc, char** argv) {
             const auto mode = parse_controller_mode(value());
             if (!mode) usage("--controller must be gc, wiimote or both");
             args.options.controllers = *mode;
+        } else if (flag == "--players") {
+            const auto players = parse_player(value());
+            if (!players) usage("--players must be 1 to 4");
+            args.options.players = *players + 1;
+        } else if (flag == "--keyboard-player") {
+            const std::string player = value();
+            args.keyboard_player = parse_player(player);
+            if (!args.keyboard_player && player != "none") usage("--keyboard-player must be 1 to 4 or none");
         } else if (flag == "--press") {
             const auto press = parse_press(value(), &error);
             if (!press) usage("--press: " + error);
@@ -217,8 +233,16 @@ Arguments parse(int argc, char** argv) {
         }
     }
     if (args.options.extracted.empty() || args.options.generated.empty()) usage("--extracted and --generated are required");
+    if (args.frames && args.measure_from >= args.frames) usage("--measure-from must be earlier than --frames");
     if (args.vsync + args.tear_free + args.allow_tearing + args.unlocked > 1) {
         usage("--vsync, --tear-free, --allow-tearing and --unlocked exclude each other");
+    }
+    if (args.keyboard_player >= args.options.players) {
+        usage("--keyboard-player " + std::to_string(*args.keyboard_player + 1) + " needs --players " +
+              std::to_string(*args.keyboard_player + 1) + " or more");
+    }
+    if (const std::string why = tools::check_press_players(args.presses, args.options.players); !why.empty()) {
+        usage(why);
     }
     args.rate = resolve_present_rate(args.rate, args.no_interpolate, args.unlocked);
     // A 16:9 console setting makes games render anamorphic frames for a 16:9 screen.
@@ -276,7 +300,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     renderer.set_interpolation(args.rate.interpolate);
-    SdlInput input;
+    SdlInput input(args.options.players, args.keyboard_player);
     input.init();
     std::string frames_shown = "native frames";
     if (args.rate.interpolate) {
@@ -284,12 +308,13 @@ int main(int argc, char** argv) {
             args.rate.fps ? "interpolated to " + std::to_string(args.rate.fps) + " FPS" : "interpolated, uncapped";
     }
     std::printf("[play] %s, %ux%u window, %ux internal resolution (%ux%u EFB), %ux MSAA, %ux AF, copy filter %s, "
-                "%s, %s present mode, %s; %s %s; close the window to quit\n",
+                "EFB readback %s, %s, %s present mode, %s; %s %s; close the window to quit\n",
                 host.device_name().c_str(), args.width, args.height, renderer.scale(), renderer.efb_width(),
                 renderer.efb_height(), renderer.msaa(), renderer.anisotropy(),
                 args.enhancements.copy_filter || renderer.scale() == 1 ? "on" : "off",
+                args.enhancements.copy_readback ? "on" : "off",
                 args.unlocked ? "unlocked" : "paced", present_mode_name(host.present_mode()), frames_shown.c_str(),
-                args.options.pal60 ? "60 Hz" : "50 Hz", args.options.widescreen ? "16:9" : "4:3");
+                (session.system().env().tv_format == 0 || args.options.pal60) ? "60 Hz" : "50 Hz", args.options.widescreen ? "16:9" : "4:3");
 
     System& system = session.system();
     Kernel& kernel = session.kernel();
@@ -406,6 +431,8 @@ int main(int argc, char** argv) {
     });
     session.attach_gpu(&backend);
 
+    std::optional<double> measure_start;
+    uint64_t start_presents = 0, start_frames = 0;
     system.vi().host_retrace = [&](uint32_t retrace) {
         const Clock::time_point retrace_start = Clock::now();
         const double guest = std::chrono::duration<double>(retrace_start - guest_start).count() - guest_presenting;
@@ -413,17 +440,19 @@ int main(int argc, char** argv) {
         guest_presenting = 0;
         between_failed = false;
         ++retraces;
+        if (args.measure_from && retrace == args.measure_from && !measure_start) {
+            measure_start = seconds(retrace_start);
+            start_presents = total_presents;
+            start_frames = renderer.stats().display_copies;
+        }
         if (!host.poll_events([&](const SDL_Event& event) { input.handle_event(event); })) {
             kernel.stop("window closed", false);
             return;  // no frame to show or pace
         }
-        InputState state = input.state();
-        const InputState scripted = scripted_state(args.presses, retrace);
-        state.buttons |= scripted.buttons;
-        // Axis by axis, so a scripted Up does not drop live steering.
-        if (scripted.stick_x != 0) state.stick_x = scripted.stick_x;
-        if (scripted.stick_y != 0) state.stick_y = scripted.stick_y;
-        system.input().host = state;
+        for (uint32_t player = 0; player < args.options.players; ++player) {
+            system.input().host[player] =
+                with_scripted(input.state(player), scripted_state(args.presses, retrace, player));
+        }
 
         for (const tools::Screenshot& shot : args.screenshots) {
             if (shot.frame == retrace) tools::save_screenshot(renderer, shot.path, retrace);
@@ -518,6 +547,17 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(total_presents), host_seconds,
                 host_seconds > 0 ? static_cast<double>(total_presents) / host_seconds : 0.0,
                 static_cast<unsigned long long>(renderer.stats().display_copies));
+    if (measure_start && host_seconds > *measure_start) {
+        const double elapsed = host_seconds - *measure_start;
+        const uint64_t shown = total_presents - start_presents;
+        const uint64_t drawn = renderer.stats().display_copies - start_frames;
+        std::printf("Measured from retrace %u: %llu presents in %.3f s (%.1f FPS), %llu game frames (%.2f FPS)\n",
+                    args.measure_from, static_cast<unsigned long long>(shown), elapsed,
+                    static_cast<double>(shown) / elapsed, static_cast<unsigned long long>(drawn),
+                    static_cast<double>(drawn) / elapsed);
+    } else if (args.measure_from) {
+        std::fprintf(stderr, "[play] no measurement, retrace %u was not reached\n", args.measure_from);
+    }
     if (audio.is_open()) {
         std::printf("Audio output: %llu frames queued, %llu dropped\n",
                     static_cast<unsigned long long>(audio.queued_frames()),

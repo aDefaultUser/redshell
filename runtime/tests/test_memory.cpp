@@ -88,4 +88,33 @@ TEST(Memory, HardwareScratchPagesAcceptStoresButAreNotRam) {
     EXPECT_EQ(mem.read16(0xCD006C00), 0x1234u);
     EXPECT_EQ(mem.read32(0xCD800000 + Memory::kHardwareBlockSize - 4), 0u);
     EXPECT_FALSE(Memory::is_mapped(0xCC008000, 4));
+    mem.map_hardware_scratch();  // mapping again keeps the contents
+    EXPECT_EQ(mem.read16(0xCD006C00), 0x1234u);
+}
+
+TEST(Memory, LockedCacheIsPrivateRamAndInstancesAreIndependent) {
+    Memory first;
+    first.write32(Memory::kLockedCacheBase, 0xAABBCCDD);
+    first.write32(Memory::kLockedCacheBase + Memory::kLockedCacheSize - 4, 7);
+    EXPECT_EQ(first.read32(Memory::kLockedCacheBase), 0xAABBCCDDu);
+    EXPECT_EQ(first.read32(Memory::kLockedCacheBase + Memory::kLockedCacheSize - 4), 7u);
+    first.write32(0x80005000, 1);
+    {
+        Memory second;
+        EXPECT_EQ(second.read32(0x80005000), 0u);
+        EXPECT_EQ(second.read32(Memory::kLockedCacheBase), 0u);
+        second.write32(0xC0005000, 2);
+        EXPECT_EQ(second.read32(0x00005000), 2u);
+    }
+    EXPECT_EQ(first.read32(0xC0005000), 1u);
+}
+
+TEST(Memory, ReleasesItsReservationForTheNextInstance) {
+    // Each instance reserves 4 GiB; leaking reservations or views would fail or slow this down.
+    for (int i = 0; i < 16; ++i) {
+        Memory mem;
+        mem.map_hardware_scratch();
+        mem.write32(0x90000000 + Memory::kMem2Size - 4, static_cast<uint32_t>(i));
+        EXPECT_EQ(mem.read32(0x10000000 + Memory::kMem2Size - 4), static_cast<uint32_t>(i));
+    }
 }

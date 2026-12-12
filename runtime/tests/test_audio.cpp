@@ -266,23 +266,93 @@ TEST_F(AxMixer, AuxSendsReachTheCallbackBufferAndReturnsMixBack) {
     EXPECT_EQ(out[0], 0);
 }
 
+TEST_F(AxMixer, BiquadDelaysAnImpulseAcrossFrameBoundaries) {
+    const auto pb = voice(0, axpb::kFormatPcm16, kData / 2, kData / 2 + 200);
+    pcm16(95, 2000);
+    const auto filter = pb + axpb::kBiquad;
+    mem.write16(filter, 1);
+    mem.write16(filter + 12, 0x4000);  // b1 = 1
+    mem.write16(filter + 16, 0x2000);  // a1 = 1/2
+    mix();
+    EXPECT_EQ(out[190], 0);
+    EXPECT_EQ(mem.read16(filter + 2), 2000);
+    mix();
+    EXPECT_EQ(out[0], 2000);
+    EXPECT_EQ(out[2], 1000);
+    EXPECT_EQ(out[4], 500);
+}
+
+TEST_F(AxMixer, MasterGainAppliesAfterTheSurroundDownmix) {
+    const auto pb = voice(0, axpb::kFormatPcm16, kData / 2, kData / 2 + 300);
+    for (int i = 0; i < 300; ++i) pcm16(i, 16384);
+    mem.write16(pb + axpb::kMix + 8 * 4, 0x8000);
+    mem.write16(pb + axpb::kMix + 6 * 4, 0x4000);
+    frame.master_volume = 0x4000;
+    mix();
+    EXPECT_EQ(out[0], 13984);
+    EXPECT_EQ(out[1], 13984);
+    frame.dpl2 = true;
+    mix();
+    EXPECT_EQ(out[0], 13984);
+    EXPECT_EQ(out[1], 11088);
+    frame.master_volume = 0;
+    mix();
+    EXPECT_EQ(out[0], 0);
+    EXPECT_EQ(out[1], 0);
+}
+
+TEST_F(AxMixer, RemoteSendsUseSeparateChannelsAndFilters) {
+    const auto pb = voice(0, axpb::kFormatPcm16, kData / 2, kData / 2 + 100);
+    for (int i = 0; i < 100; ++i) pcm16(i, 1000);
+    mem.write16(pb + axpb::kRemote, 1);
+    mem.write16(pb + axpb::kRemoteMix, 0x8000);
+    mem.write16(pb + axpb::kRemoteMix + 3 * 8, 0x4000);
+    mem.write16(pb + axpb::kRemoteFilter, axpb::kRemoteFilterLowPass);
+    mem.write16(pb + axpb::kRemoteFilter + 4, 0x4000);
+    AxRemoteFrame remote{};
+    mix_ax_frame(mem, frame, out, &remote);
+    EXPECT_EQ(out[0], 1000);
+    EXPECT_EQ(remote[0].front(), 500);
+    EXPECT_EQ(remote[1].front(), 0);
+    EXPECT_EQ(remote[2].back(), 0);
+    EXPECT_EQ(remote[3].back(), 250);
+}
+
+TEST(AxCommandList, RemoteOutputBeforeStereoChecksEachBuffer) {
+    Memory mem;
+    constexpr uint32_t list = 0x80120000;
+    mem.write16(list, 13);
+    mem.write32(list + 2, 0x80300000);
+    mem.write32(list + 6, 0x80300001);
+    mem.write32(list + 10, 0x817FFFF0);
+    mem.write32(list + 14, 0);
+    mem.write16(list + 18, 12);
+    mem.write16(list + 20, 0x4321);
+    mem.write32(list + 26, 0x802F7EA0);
+    mem.write16(list + 30, 14);
+    const auto output = ax_output(mem, list);
+    EXPECT_TRUE(output.dpl2);
+    EXPECT_EQ(output.master_volume, 0x4321);
+    EXPECT_EQ(output.remote, (std::array<uint32_t, 4>{0x80300000, 0, 0, 0}));
+}
+
 TEST(AxCommandList, TheOutputCommandNamesTheMixBuffer) {
     Memory mem;
     constexpr uint32_t kList = 0x80120000;
     // An earlier command whose arguments contain an output opcode, then the output and END.
     const uint16_t list[] = {0x0002, 0x000B, 0x0000, 0x0001, 0x000B, 0x8000, 0x802F, 0x7A20, 0x802F, 0x7EA0, 0x000E};
     for (uint32_t i = 0; i < std::size(list); ++i) mem.write16(kList + 2 * i, list[i]);
-    EXPECT_EQ(ax_output_buffer(mem, kList), 0x802F7EA0u);
+    EXPECT_EQ(ax_output(mem, kList).buffer, 0x802F7EA0u);
 
     mem.write16(kList + 2 * 4, 0x000C);  // the other output mode's opcode
-    EXPECT_EQ(ax_output_buffer(mem, kList), 0x802F7EA0u);
+    EXPECT_EQ(ax_output(mem, kList).buffer, 0x802F7EA0u);
 
     mem.write16(kList + 2 * 9, 0x7EA8);  // a buffer the DSP could not write is no output
-    EXPECT_EQ(ax_output_buffer(mem, kList), 0u);
+    EXPECT_EQ(ax_output(mem, kList).buffer, 0u);
     mem.write16(kList + 2 * 9, 0x7EA0);
     mem.write16(kList + 2 * 10, 0x0000);  // nor is an output command that does not end the list
-    EXPECT_EQ(ax_output_buffer(mem, kList), 0u);
-    EXPECT_EQ(ax_output_buffer(mem, 0x7FFFFFF0), 0u);  // unmapped
+    EXPECT_EQ(ax_output(mem, kList).buffer, 0u);
+    EXPECT_EQ(ax_output(mem, 0x7FFFFFF0).buffer, 0u);  // unmapped
 }
 
 TEST(AxCommandList, TheWiiRemoteOutputMayFollowTheOutputCommand) {
@@ -291,9 +361,10 @@ TEST(AxCommandList, TheWiiRemoteOutputMayFollowTheOutputCommand) {
     const uint16_t list[] = {0x000B, 0x8000, 0x802F, 0x7A20, 0x802F, 0x7EA0,
                              0x000D, 0x8030, 0x0000, 0x8030, 0x0100, 0x8030, 0x0200, 0x8030, 0x0300, 0x000E};
     for (uint32_t i = 0; i < std::size(list); ++i) mem.write16(kList + 2 * i, list[i]);
-    EXPECT_EQ(ax_output_buffer(mem, kList), 0x802F7EA0u);
+    EXPECT_EQ(ax_output(mem, kList).buffer, 0x802F7EA0u);
+    EXPECT_EQ(ax_output(mem, kList).remote[3], 0x80300300u);
     mem.write16(kList + 2 * 15, 0x0000);  // the remote output must still end the list
-    EXPECT_EQ(ax_output_buffer(mem, kList), 0u);
+    EXPECT_EQ(ax_output(mem, kList).buffer, 0u);
 }
 
 TEST(AxCommandList, ANullListHasNoOutputEvenOverMatchingLowMemory) {
@@ -301,7 +372,7 @@ TEST(AxCommandList, ANullListHasNoOutputEvenOverMatchingLowMemory) {
     // Physical MEM1 starts at 0, so a null list must not scan it.
     const uint16_t list[] = {0x000B, 0x8000, 0x802F, 0x7A20, 0x802F, 0x7EA0, 0x000E};
     for (uint32_t i = 0; i < std::size(list); ++i) mem.write16(2 * i, list[i]);
-    EXPECT_EQ(ax_output_buffer(mem, 0x00000000), 0u);
+    EXPECT_EQ(ax_output(mem, 0x00000000).buffer, 0u);
 }
 
 TEST(AxCommandList, ANullBufferDoesNotEndTheScan) {
@@ -311,7 +382,7 @@ TEST(AxCommandList, ANullBufferDoesNotEndTheScan) {
     const uint16_t list[] = {0x0002, 0x000B, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x000E,
                              0x000B, 0x8000, 0x802F, 0x7A20, 0x802F, 0x7EA0, 0x000E};
     for (uint32_t i = 0; i < std::size(list); ++i) mem.write16(kList + 2 * i, list[i]);
-    EXPECT_EQ(ax_output_buffer(mem, kList), 0x802F7EA0u);
+    EXPECT_EQ(ax_output(mem, kList).buffer, 0x802F7EA0u);
 }
 
 TEST(WavWriter, WritesAPcmHeaderWithTheFinalSizes) {
@@ -327,6 +398,7 @@ TEST(WavWriter, WritesAPcmHeaderWithTheFinalSizes) {
     }
     std::ifstream file(path, std::ios::binary);
     const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(file)), {});
+    file.close();
     std::filesystem::remove(path);
     ASSERT_EQ(bytes.size(), 44u + 8u);
     auto u32 = [&](size_t at) { return bytes[at] | bytes[at + 1] << 8 | bytes[at + 2] << 16 | uint32_t{bytes[at + 3]} << 24; };
