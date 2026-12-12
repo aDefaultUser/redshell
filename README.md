@@ -133,11 +133,15 @@ been tested locally, including controller input, menu transitions, HUD updates,
 race starts, checkpoints, kart movement and Retro Rewind rules. A headless
 replay matched 2,593 recorded race updates across the two versions.
 
-A separate local C++ program draws the opening and title directly from the
-supplied artwork, fonts and message files. It matched every display through
-title confirmation on two scripted runs, one per edition. The program ends
-before the next page. See the [frame and audio checks](PROGRESS.md#display-and-audio-comparisons)
-for the tested settings and remaining visual differences in races.
+A separate local C++20 program draws the menus directly from the supplied
+disc and mod files. It runs no translated code and reads no reference
+recordings. Clang and GCC builds each matched all 1,580 fixed-clock display
+retraces per edition, from the opening through engine class selection.
+Driver, vehicle and later screens are still in progress, so it cannot run
+a race yet. Course loading and track rendering have only been checked in
+isolation. See the [frame and audio checks](PROGRESS.md#display-and-audio-comparisons)
+for the tested routes and remaining visual differences in races.
+The frame rates above measure only the launcher builds.
 
 **The full game still uses static recompilation.** The playable builds call the
 new code through adapters and depend on generated C++ for the remaining

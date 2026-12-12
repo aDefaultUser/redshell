@@ -27,8 +27,10 @@ successful Vulkan presentations, including interpolated 3D motion. The extra
 frames leave game and audio timing unchanged. The compositor and monitor
 determine how many frames reach the screen.
 
-The [native launcher](tools/play-native) defaults to a 165 FPS cap. The Linux
-benchmarks used a Radeon RX 9070 XT, Vulkan mailbox mode, a 1280×720 window,
+The [native launcher](tools/play-native) defaults to a 165 FPS cap. These
+measurements cover only the launcher builds, which run translated PowerPC
+code on the Wii runtime. The standalone menu program has no frame rate
+results. The Linux benchmarks used a Radeon RX 9070 XT, Vulkan mailbox mode, a 1280×720 window,
 2× internal resolution, 1× MSAA and 8× anisotropic filtering.
 
 | Sample | Cap | PAL presented FPS | PAL game Hz | Retro Rewind presented FPS | Retro Rewind game Hz |
@@ -125,24 +127,33 @@ The reference for these tests is RedShell's unmodified local lift of each
 edition. The tests measure changes from that reference. They cannot establish
 equivalence to a retail console.
 
-**Standalone opening and title.** A separate C++20 program reads the supplied
-English archives, draws the original artwork, animates the prompt with the
-original font and handles confirmation. It uses no translated code or
-recorded frames. Each edition matched all 453 retraces through confirmation
-and all 1,310 retraces on a second run that let the opening time out.
-Both Clang and GCC passed at 608×456 widescreen with Mesa Zink on a Radeon
-RX 9070 XT. The default OpenGL driver produced small color differences.
-An additional 52 button schedules matched across 40,262 retraces with Clang.
-These tests include late confirmation during a loading delay. The standalone
-program uses measured loading delays and stops before the next page. Other
-title artwork, languages and aspect ratios remain unverified.
+**Standalone menus.** A separate C++20 program reads the supplied English
+archives, draws the original artwork, layouts, fonts and movies and handles
+menu input. It runs no translated code and reads no reference recordings.
+Release builds with Clang and GCC each matched all 1,580 fixed-clock display
+retraces per edition at 608×456 widescreen with Mesa Zink on a Radeon
+RX 9070 XT. The route runs from the opening and title through engine class
+selection. PAL creates a fresh Guest profile and passes its confirmation,
+saved message and notice. Retro Rewind starts from a saved profile. Both
+continue through the top menu, Single Player, Grand Prix and the class
+movies. Fresh profiles exist only for the session. Offline input and the
+Options and license settings pages were also verified in both editions.
+Driver and vehicle selection, later screens and races are still in progress.
+Other languages and aspect ratios remain unverified.
 
-The standalone audio decoder reads the title music and confirmation sound
-from the original sound archive. The four measured input sequences matched
-351,552 stereo sample frames in total. These checks use trigger times and
-volume changes measured on those routes. They cover the beginning of the
-music and the first 48 ms of the confirmation sound. Timing for arbitrary
-live input remains unverified.
+The standalone audio code decodes music, streams and menu cues from the
+original sound data. Clang, GCC and a sanitizer build matched every sample on
+98 schedules totaling 47,788,992 stereo frames. These cover the opening,
+title, license creation and selection, settings, records, Single Player and
+the first Grand Prix and Time Trials confirmations. The checks use trigger
+times and mixer start offsets measured on those routes. Arbitrary loader
+delays, live device timing and later menus remain unverified.
+
+**Isolated course checks.** A standalone loader opened all 394 supplied
+Grand Prix selections across both editions. A track and sky renderer matched five
+frames per edition exactly under Zink over RADV. These frames contain only
+the track and sky, without karts, racers, objects, effects or the HUD. They
+are not race screenshots, and the menu program does not use these parts yet.
 
 **Playable builds.** The [headless comparison](docs/guide.md#comparing-two-recordings)
 checks every retrace and every mixed stereo sample frame. The offline scripts
