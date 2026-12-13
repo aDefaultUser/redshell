@@ -1,0 +1,22 @@
+# PAL offline Grand Prix on the fixed 59.94 Hz clock: fresh license, default menu choices,
+# then a short confirm at 3430 that skips the course flyover (grid 3456, GO 3867).
+# The route ends there. Steering, throttle and everything after the skip come from
+# the live keyboard or gamepad.
+--fresh
+--press 185:A
+--press 450:A
+--press 1050-1055:A
+--press 1220-1225:A
+--press 1390-1395:A
+--press 1560-1565:A
+--press 1730-1735:A
+--press 1900-1905:A
+--press 2070-2075:A
+--press 2240-2245:A
+--press 2410-2415:A
+--press 2580-2585:A
+--press 2750-2755:A
+--press 2920-2925:A
+--press 3090-3095:A
+--press 3260-3265:A
+--press 3430-3435:A

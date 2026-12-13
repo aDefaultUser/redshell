@@ -5,154 +5,97 @@
 <h1 align="center">RedShell</h1>
 
 <p align="center">
-  Build and play Mario Kart Wii natively on Linux from your own PAL disc.
+  A native C++ Mario Kart Wii player for Linux that runs from your own PAL disc files.
 </p>
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
-  <a href="#retro-rewind-and-other-pulsar-mods">Retro Rewind</a> ·
+  <a href="#retro-rewind">Retro Rewind</a> ·
   <a href="docs/guide.md#controls">Controls</a> ·
-  <a href="#local-decompilation">Source recovery</a> ·
   <a href="docs/guide.md">Guide</a> ·
   <a href="PROGRESS.md">Progress</a>
 </p>
 
-RedShell translates the game's PowerPC code into C++20 on your machine.
-Clang compiles it into a native executable. The runtime handles Wii system
-calls, renders with Vulkan and uses SDL3 for audio, keyboards and gamepads.
+RedShell is a partial, readable C++20 implementation of the English widescreen
+PAL release (`RMCP01`) and of Retro Rewind 6.13.5 on top of it. It reads the
+game's own data files and draws them with OpenGL. It does not execute the
+original Wii binaries, uses no emulator and needs no console keys.
 
 ## Status
 
-**Playable on Linux.** PAL `RMCP01` runs through menus, movies and races with
-music and sound effects. Retro Rewind v6.13.5 loads custom tracks and saves
-settings. Scripted two- and four-player races reached split-screen.
+**Playable offline on Linux, with gaps.** The player covers the opening, the
+license screens, the menus, offline Grand Prix against eleven driving CPU
+racers, results, Time Trials with ghost replay, the pause menu, item boxes
+and mushrooms, tricks and kart handling. Game logic runs on a fixed 59.94 Hz
+clock. By default the window aims for 165 interpolated frames per second.
+That is a presentation target, and the rate you get depends on your display
+and machine.
 
-**Still in testing.** A separate [Retro WFC build](docs/guide.md#retro-wfc-online)
-signed in successfully. Public matchmaking, a completed online race, other
-[retail regions](docs/guide.md#disc-regions) and [native Windows and macOS runs](docs/guide.md#other-hosts)
-remain unverified. See the
-[support matrix](PROGRESS.md#support-matrix) and [known limitations](docs/guide.md#known-limitations).
+**Not included yet.** VS races, Battle, most items, a large part of the audio,
+online play and saving are missing. Results come from local Linux runs. They
+were not compared with physical Wii hardware and are not claimed to match the
+original exactly. See [PROGRESS.md](PROGRESS.md) for what was tested.
 
 ## Quick start
 
-Run these commands from the repository root on Linux. You'll need stable Rust
-with Cargo, CMake 3.25+, Ninja, Clang with C++20, a Vulkan driver and development
-packages for SDL3, Vulkan, shaderc, OpenSSL 3, zlib and GoogleTest.
+You need Linux, CMake 3.25 or newer, Ninja, Clang or GCC with C++20 support,
+and development packages for SDL3, OpenSSL 3, OpenGL 4.5 and EGL.
 
-1. Supply your own PAL disc ISO and put your console's Wii common key in
-   `keys/wii-common-key.bin` (16 raw bytes or 32 hex characters).
-2. Create `build/symbols/` for the two raw symbol maps from doldecomp/mkw.
-   In that directory, save [main.dol symbols](https://github.com/doldecomp/mkw/blob/main/config/RMCP01/symbols.txt)
-   as `symbols.txt` and [StaticR.rel symbols](https://github.com/doldecomp/mkw/blob/main/config/RMCP01/module/symbols.txt)
-   as `rel_symbols.txt`. Both are needed to boot.
-3. Replace the ISO path below and extract the disc once. Then choose
-   [PAL](#build-and-play-pal) or [Retro Rewind](#retro-rewind-and-other-pulsar-mods).
+1. Extract the PAL disc you own so that one folder holds its game files
+   (`Boot`, `Race`, `Scene`, `sound` and so on). Put that folder at
+   `build/extracted/files`, or pass it with `--files DIR`.
+2. Build and play. The launcher works from any directory, and the commands
+   in this README are run from the repository root.
 
 ```sh
-cargo build --release
-./target/release/redshell extract "/path/to/RMCP01.iso" --out build/extracted
+tools/play-standalone pal
+tools/play-standalone pal --route    # enter the first Grand Prix through the menus
 ```
 
-### Build and play PAL
+The launcher builds the player into `build/player` the first time and rebuilds
+whatever changed on later runs. `tools/play-standalone build --cxx g++` picks
+another compiler. The [guide](docs/guide.md#launcher) lists every option.
+
+### Retro Rewind
+
+Use the complete `RetroRewind6` folder of an existing Retro Rewind 6.13.5
+install, unchanged. Besides `UI`, `Assets`, `Tracks` and `strm`, the player
+reads the course configuration in `Binaries/ConfigRT.pul`, `ConfigCT.pul` and
+`ConfigBT.pul`, plus `CT/Tracks`, `Character` and `Ghosts`. It reads these
+files as data and does not execute any Wii binaries. Put the folder at
+`build/retrorewind/RetroRewind6`, or pass it with `--mod DIR`. It also needs
+the PAL files above.
 
 ```sh
-./target/release/redshell lift build/extracted --out build/generated \
-    --symbols build/symbols/symbols.txt --rel-symbols build/symbols/rel_symbols.txt \
-    --hle runtime/hle/imports.txt
-cmake -S . -B build/cmake -G Ninja -DCMAKE_CXX_COMPILER=clang++ \
-    -DCMAKE_BUILD_TYPE=Release -DREDSHELL_GENERATED_DIR="$PWD/build/generated"
-cmake --build build/cmake
-./tools/play-native pal
+tools/play-standalone retro --route
 ```
-
-### Retro Rewind and other Pulsar mods
-
-Use the same extraction and your own mod files. Follow the
-[Retro Rewind build steps](docs/guide.md#retro-rewind-and-other-pulsar-mods)
-to compile a separate player with the mod's patches. Launch it with the
-same Riivolution XML you used to build it.
-
-```sh
-./tools/play-native retro
-```
-
-The [launcher](tools/play-native) looks for `build/retrorewind/riivolution/RetroRewind6.xml`.
-Set `REDSHELL_RETRO_XML` if your XML lives elsewhere. Each build keeps its
-own saves under `build/play/`.
 
 ## Controls
 
-Press **Enter** to confirm on GameCube or **2** in Retro Rewind's Wii Remote
-menus. Steer with the arrow keys or a gamepad's left stick. See the
-[control map and multiplayer setup](docs/guide.md#controls).
+Keyboards and gamepads work at the same time. The player was tested with
+virtual SDL gamepads and has not been tried on a physical PS5 controller. The
+PS5 names below describe the button mapping. The left stick or D-pad steers,
+Cross accelerates and confirms, Circle goes back, L2 brakes, Square, R2 or R1
+drifts in a race, L1 uses an item and Options pauses. On a keyboard use the
+arrow keys to steer, Enter or A to confirm, Backspace or B to go back, S to
+brake, D, Shift or E to drift, Q for an item and Tab to pause. Tricks,
+costumes and the rest are in the [guide](docs/guide.md#controls).
 
-## Native play at high refresh rates
-
-The launcher targets 165 FPS by interpolating 3D motion between game frames.
-The simulation stays near 60 Hz. Append [`--fps 144`](docs/guide.md#windowed-player) to change the cap or
-`--fps native` to show only game frames.
-
-| Race start | Standard FPS | Recovered FPS | Optimized FPS | Optimized modules FPS | Module game Hz |
-|---|---:|---:|---:|---:|---:|
-| PAL | 126.2 | 82.6 | 150.4 | 157.3 | 59.91 |
-| Retro Rewind | 165.0 | 164.4 | 164.0 | 165.4 | 59.90 |
-
-These are 13-second averages on Linux with a Radeon RX 9070 XT, a 1280×720
-window, 2× internal resolution, 1× MSAA, 8× AF and SDL's dummy audio device.
-Presented FPS counts frames submitted successfully to Vulkan. Your monitor
-and compositor determine how many you see. Performance varies by race.
-The recovered and optimized runs included local replacements. The optimized
-runs used [profile-guided optimization](docs/guide.md#profile-guided-optimization)
-and CPU affinity on a Ryzen 9 9950X3D. See the [full results](PROGRESS.md#native-frame-rates)
-or [measure a run](docs/guide.md#measuring-performance).
-
-## Local decompilation
-
-After `redshell lift`, you can build a second player from more readable C++.
-The recovery tools turn branches into loops and conditionals, extract integer
-functions with ordinary C++ parameters and index every entry by source line.
-Use Python 3.10+ and choose the version you lifted.
+## Tests
 
 ```sh
-./tools/build-recovered pal
-./tools/play-native pal --recovered
-
-./tools/build-recovered retro
-./tools/play-native retro --recovered
+cmake -S . -B build/check -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/check
+ctest --test-dir build/check
 ```
 
-For a CPU-specific build, run `./tools/build-optimized pal` after recovery
-and launch with `./tools/play-native pal --optimized`. Substitute `retro`
-for the mod.
+CTest runs the eighteen gameplay module tests and the Time Trial, item and
+item HUD checks. None of them need game files.
 
-### Native gameplay modules
+## Legal notice
 
-The [standalone C++20 build](port/CMakeLists.txt) runs local gameplay modules
-without a Wii runtime, disc, lift or graphics driver. Eighteen modules have
-been tested locally, including controller input, menu transitions, HUD updates,
-race starts, checkpoints, kart movement and Retro Rewind rules. A headless
-replay matched 2,593 recorded race updates across the two versions.
-
-A separate local C++20 player runs from the menus through a first Grand
-Prix race using only the supplied disc and mod files. It runs no translated
-code and reads no reference recordings. The race has eleven moving CPU
-opponents, contacts, course objects, racers and the HUD. This player is
-independent of the module replay above. See the
-[player results](PROGRESS.md#standalone-native-player) for tested courses,
-build comparisons and offscreen frame rates, and the
-[frame and audio checks](PROGRESS.md#display-and-audio-comparisons) for
-remaining differences. The frame rates above measure only the launcher builds.
-
-**The full game still uses static recompilation.** The playable builds call the
-new code through adapters and depend on generated C++ for the remaining
-systems. Game-specific modules and recordings stay private. See the
-[measured coverage](PROGRESS.md#native-gameplay-modules),
-[module build instructions](tools/DECOMPILATION.md#standalone-gameplay-modules)
-and [runtime architecture](docs/guide.md#architecture).
-
-## Legal and clean-room notice
-
-RedShell is independent of Nintendo. This repository includes no game or mod
-files, console keys or generated game code. Use your own legally obtained
-copies and keep these files private. The [build instructions](docs/guide.md#build-inputs)
-use Git-ignored directories for keys (`keys/`) and local outputs (`build/`).
+RedShell is an independent project and is not affiliated with or endorsed by
+Nintendo or the Retro Rewind team. This repository contains no game or mod
+files, console keys, saves or captures. Use your own legally obtained copies
+and keep them out of the repository. The `.gitignore` covers `build/` and
+`keys/` for that reason.

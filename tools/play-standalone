@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Build if needed, then start the native player for PAL or Retro Rewind. See docs/guide.md.
+set -euo pipefail
+
+usage() {
+    cat >&2 <<'EOF'
+Usage: tools/play-standalone pal|retro [--route] [--files DIR] [--mod DIR] [PLAYER_OPTIONS...]
+       tools/play-standalone build [--cxx COMPILER] [-j JOBS]
+
+--route       Start with the fixed-clock Grand Prix menu inputs for that edition.
+--files DIR   The extracted disc's files folder (default build/extracted/files,
+              or $REDSHELL_FILES when set).
+--mod DIR     The RetroRewind6 folder for retro (default build/retrorewind/RetroRewind6,
+              or $REDSHELL_MOD when set).
+
+PLAYER_OPTIONS go to the player unchanged, for example --fps native, --fps 144,
+--fresh, --saved, --press 600:A, --hash 1300 185 450 or --wav out.wav with --hash.
+The player builds into build/player with clang++, or $CXX on the first build.
+Set REDSHELL_PLAYER_BUILD to use another folder.
+EOF
+    exit 2
+}
+
+fail() {
+    echo "play-standalone: $*" >&2
+    exit 1
+}
+
+root=$(readlink -f "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/..")
+build_dir=${REDSHELL_PLAYER_BUILD:-$root/build/player}
+[[ $build_dir == /* ]] || build_dir=$PWD/$build_dir
+player=$build_dir/native/startup
+
+# Configures on first use or a compiler change, then lets Ninja rebuild whatever changed.
+build() {
+    local cached compiler jobs=
+    cached=$(sed -n 's/^CMAKE_CXX_COMPILER:[A-Z]*=//p' "$build_dir/CMakeCache.txt" 2>/dev/null || true)
+    compiler=${cached:-${CXX:-clang++}}
+    while (($#)); do
+        case $1 in
+            --cxx) [[ $# -ge 2 ]] || usage; compiler=$2; shift 2 ;;
+            -j) [[ $# -ge 2 && $2 =~ ^[1-9][0-9]*$ ]] || usage; jobs=$2; shift 2 ;;
+            -j[1-9]*) [[ ${1#-j} =~ ^[0-9]+$ ]] || usage; jobs=${1#-j}; shift ;;
+            *) usage ;;
+        esac
+    done
+    local tool
+    for tool in cmake ninja flock "$compiler"; do
+        command -v "$tool" >/dev/null || fail "$tool was not found. Install it, or pick a compiler with --cxx."
+    done
+    local source
+    source=$(sed -n 's/^CMAKE_HOME_DIRECTORY:[A-Z]*=//p' "$build_dir/CMakeCache.txt" 2>/dev/null || true)
+    [[ -z $source || $(readlink -f "$source") == "$root" ]] ||
+        fail "$build_dir holds a CMake build of $source. Set REDSHELL_PLAYER_BUILD to an empty folder."
+    mkdir -p "$build_dir"
+    exec 9>"$build_dir/.lock"
+    flock 9
+    if [[ -z $cached || $(readlink -f "$cached") != $(readlink -f "$(command -v "$compiler")") ]]; then
+        cmake --fresh -S "$root" -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER="$compiler" >&2 ||
+            fail "CMake could not configure the player. Check that SDL3, OpenSSL 3, OpenGL and EGL development packages are installed."
+    fi
+    cmake --build "$build_dir" --target startup ${jobs:+-j "$jobs"} >&2 || fail "The player did not build."
+    exec 9>&-
+}
+
+require() {
+    local hint=$1 path
+    shift
+    for path in "$@"; do
+        [[ -e $path ]] || fail "Missing $path. $hint"
+    done
+}
+
+[[ $# -ge 1 ]] || usage
+game=$1
+shift
+case $game in
+    build) build "$@"; echo "Built $player" >&2; exit ;;
+    pal | retro) ;;
+    -h | --help) usage ;;
+    *) echo "play-standalone: unknown edition $game" >&2; usage ;;
+esac
+
+files=${REDSHELL_FILES:-$root/build/extracted/files}
+mod=${REDSHELL_MOD:-$root/build/retrorewind/RetroRewind6}
+route=()
+while (($#)); do
+    case $1 in
+        --route)
+            while read -r -a words; do
+                [[ ${#words[@]} -eq 0 || ${words[0]} == \#* ]] || route+=("${words[@]}")
+            done <"$root/tools/routes/$game.route"
+            shift ;;
+        --files) [[ $# -ge 2 ]] || usage; files=$2; shift 2 ;;
+        --mod) [[ $# -ge 2 ]] || usage; mod=$2; shift 2 ;;
+        -h | --help) usage ;;
+        --recovered | --optimized | --port | --extracted | --generated | --riivolution | --controller | \
+            --nand-dir | --keys-bin | --60hz | --size | --scale | --msaa | --af)
+            fail "$1 belonged to the removed recompiled player and is not supported." ;;
+        *) break ;;
+    esac
+done
+
+require "Extract your disc and pass its files folder with --files DIR." \
+    "$files/Boot/Strap/eu/English.szs" "$files/Scene/UI/Title.szs" "$files/sound/revo_kart.brsar" \
+    "$files/sound/strm" "$files/Race/Course"
+if [[ $game == retro ]]; then
+    require "Pass the RetroRewind6 folder of Retro Rewind 6.13.5 with --mod DIR." \
+        "$mod/UI/Title.szs" "$mod/Assets/ReplacedAssets.szs" "$mod/Tracks"
+else
+    mod=-
+fi
+
+build
+unset REDSHELL_KEYS_BIN REDSHELL_NET_TRACE
+export MESA_LOADER_DRIVER_OVERRIDE=${MESA_LOADER_DRIVER_OVERRIDE-zink}
+export EGL_PLATFORM=${EGL_PLATFORM-surfaceless}
+exec "$player" "$files" "$mod" "${route[@]}" "$@"

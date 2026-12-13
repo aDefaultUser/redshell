@@ -1,48 +1,6 @@
 #!/bin/sh
-# Start the local build with isolated saves and no automatic console key lookup.
+# Older name for tools/play-standalone. Starts Retro Rewind when no edition comes first.
 set -eu
-build=$(CDPATH='' cd -- "$(dirname -- "$0")/../build" && pwd)
-game=${1:-retro}
-if [ "$#" -gt 0 ]; then shift; fi
-variant=
-base=$build/native/$game
-case "${1:-}" in
-    --recovered) variant=cmake; shift ;;
-    --optimized) variant=optimized; shift ;;
-    --port)
-        base=$build/port/$game
-        variant=cmake
-        shift
-        if [ "${1:-}" = --optimized ]; then variant=optimized; shift; fi
-        ;;
-esac
-case "$game" in
-    pal) suffix= ;;
-    retro)
-        suffix=-rr
-        xml=${REDSHELL_RETRO_XML:-"$build/retrorewind/riivolution/RetroRewind6.xml"}
-        case "$xml" in /*) ;; *) xml=$PWD/$xml ;; esac
-        if [ ! -f "$xml" ]; then
-            echo "Set REDSHELL_RETRO_XML to your RetroRewind6.xml path." >&2
-            exit 1
-        fi
-        set -- --riivolution "$xml" --controller both "$@"
-        ;;
-    *) echo "Usage: tools/play-native [retro|pal] [--recovered|--optimized|--port [--optimized]] [redshell_play options]" >&2; exit 2 ;;
-esac
-
-player=$build/cmake$suffix/redshell_play
-generated=$build/generated$suffix
-if [ -n "$variant" ]; then
-    player=$base/$variant/redshell_play
-    generated=$base/src
-fi
-if [ ! -x "$player" ]; then
-    echo "Build $player first. See README.md." >&2
-    exit 1
-fi
-unset REDSHELL_KEYS_BIN REDSHELL_NET_TRACE
-mkdir -p "$build/play/$game"
-cd "$build/play/$game"
-exec "$player" --extracted "$build/extracted" --generated "$generated" \
-    --nand-dir nand --60hz --size 1280x720 --scale 2 --msaa 1 --af 8 --fps 165 "$@"
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+case "${1:--}" in -*) set -- retro "$@" ;; esac
+exec "$here/play-standalone" "$@"

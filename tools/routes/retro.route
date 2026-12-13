@@ -1,0 +1,18 @@
+# Retro Rewind offline Grand Prix on the fixed 59.94 Hz clock: saved license, default menu
+# choices, then a short confirm at 3050 that skips the course flyover (grid 3076,
+# GO 3487). The route ends there. Steering, throttle and everything after the skip
+# come from the live keyboard or gamepad.
+--saved
+--press 180:2
+--press 450:2
+--press 1000-1005:2
+--press 1150-1155:2
+--press 1350-1355:2
+--press 1550-1555:2
+--press 1750-1755:2
+--press 2000-2005:2
+--press 2250-2255:2
+--press 2450-2455:2
+--press 2650-2655:2
+--press 2850-2855:2
+--press 3050-3055:2

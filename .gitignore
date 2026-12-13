@@ -1,10 +1,11 @@
-# Build output: extracted disc data, generated C++, CMake and Cargo artifacts.
+# Build output, extracted game files, mod folders and local checks.
 /build/
 /target/
 /out/
 /cmake-build-*/
+Testing/
 
-# Never track disc images or console keys.
+# Never track disc images, console keys or saves.
 *.iso
 *.wbfs
 *.rvz
@@ -12,31 +13,36 @@
 *.ciso
 *.gcm
 *.nkit.*
-/keys/*
-!/keys/README.md
+/keys/
+nand*/
+*.sav
+*.rkg
 
-# Never track raw game binaries or archives that may be copied around by hand.
+# Never track game binaries or archives copied around by hand.
 *.dol
 *.rel
 *.szs
 *.arc
 *.brres
+*.brsar
+*.brstm
+*.thp
 *.bin
 *.img
+*.wad
+*.pul
 
-# Audio dumps (--dump-wav) wherever they are written.
+# Audio, frame and hash captures (--wav, --hash) wherever they are written.
 *.wav
+*.pam
+*.tsv
+*.png
+!/assets/*.png
 
-# Editor/OS noise.
+# Editor, tool and OS noise.
 .vscode/
 .idea/
 .cache/
+.serena/
 compile_commands.json
 .DS_Store
-
-# Local NAND sandboxes (game saves).
-nand*/
-
-# Screenshots (--screenshot) wherever they are written; the project's own assets stay.
-*.png
-!/assets/*.png
