@@ -51,7 +51,8 @@ struct Sun {
     Triple position{}, color{}, ambient{};
     bool directional{};
 
-    Sun(const Archive& members, const Archive& common) {
+    // Light `index` of the course lighting. The scene is lit by light 0.
+    Sun(const Archive& members, const Archive& common, unsigned index = 0) {
         const auto local = members.find("posteffect/posteffect.blight");
         const Resource light{local == members.end() ? common.at("lightset/default.blight") : local->second};
         require(light.word(0) == 0x4c474854 && light.word(4) <= light.bytes.size() && light.bytes.at(8) == 2,
@@ -65,14 +66,15 @@ struct Sun {
         const unsigned length = ambience + ambients * 8;
         require(ambients && length <= light.bytes.size() && (!light.word(4) || light.word(4) >= length),
                 "truncated lighting resource");
-        require(
-            count && light.word(first) == 0x4c4f424a && light.word(first + 4) == 80 && light.bytes.at(first + 18) <= 2,
-            "invalid light");
-        directional = light.bytes.at(first + 18) == 2;
+        const unsigned entry = first + 80 * index;
+        require(index < count && light.word(entry) == 0x4c4f424a && light.word(entry + 4) == 80 &&
+                    light.bytes.at(entry + 18) <= 2,
+                "invalid light");
+        directional = light.bytes.at(entry + 18) == 2;
         for (unsigned i = 0; i < 3; ++i) {
-            position[i] = light.number(first + 24 + 4 * i);
-            if (directional) position[i] -= light.number(first + 36 + 4 * i);
-            const float intensity = light.number(first + 48) * light.bytes.at(first + 52 + i);
+            position[i] = light.number(entry + 24 + 4 * i);
+            if (directional) position[i] -= light.number(entry + 36 + 4 * i);
+            const float intensity = light.number(entry + 48) * light.bytes.at(entry + 52 + i);
             color[i] = int(std::clamp(intensity, 0.f, 255.f)) / 255.f;
             ambient[i] = light.bytes.at(ambience + i) / 255.f;
         }
@@ -474,7 +476,9 @@ struct Mesh {
             auto& surface = surfaces.emplace_back(material);
             for (const auto& layer : material.samplers) {
                 require(layer.minFilter < 6 && layer.magFilter < 2, "invalid sampler");
-                require((layer.mapping <= 2 || layer.mapping == 4) && (layer.mapping || layer.uvSet <= 7),
+                // A light mapping that names a camera follows that camera instead.
+                require(layer.mapping <= 4 && (layer.mapping || layer.uvSet <= 7) &&
+                            (layer.mapping != 3 || (layer.cameraRef >= 32 && layer.lightRef < 128)),
                         "unsupported texture coordinates");
                 auto& id = surface.samplers.at(layer.unit);
                 glCreateSamplers(1, &id);
@@ -533,7 +537,7 @@ struct Mesh {
         glVertexArrayAttribIFormat(vertices, 12, 1, GL_UNSIGNED_INT, offsetof(Vertex, matrix));
     }
 
-    void draw(Model& model, const View& view, float tick) {
+    void draw(Model& model, const View& view, float tick, const std::map<unsigned, Sun>& lights) {
         if (batches.empty()) return;
         animate(model, tick);
         for (const auto& bone : model.bones) transforms.at(bone.matrix) = combined(view.view, bone.bind);
@@ -556,12 +560,20 @@ struct Mesh {
                             material.lightSet >= 0 && (channel.colorControl & 2));
             }
             std::array<int, 8> sources{};
-            std::array<float, 48> matrices{};
+            std::array<float, 64> matrices{};
             for (const auto& sampler : material.samplers) {
                 const unsigned i = sampler.unit;
                 if (const auto item = images.find(sampler.name); item != images.end()) {
                     glBindTextureUnit(i, item->second);
                     glBindSampler(i, surface.samplers.at(i));
+                }
+                auto* rows = matrices.data() + i * 8;
+                if (sampler.mapping == 3) {
+                    sources[i] = 11;
+                    const auto light = lights.at(sampler.lightRef).eyePosition(view.view);
+                    const auto m = lightTextureMatrix(sampler, light, view.view);
+                    std::copy(m.begin(), m.end(), rows);
+                    continue;
                 }
                 auto m = textureMatrix(sampler);
                 sources[i] = sampler.uvSet;
@@ -580,10 +592,11 @@ struct Mesh {
                         m[row + 1] *= -halfY;
                     }
                 }
-                std::copy(m.begin(), m.end(), matrices.begin() + i * 6);
+                std::copy(m.begin(), m.begin() + 3, rows);
+                std::copy(m.begin() + 3, m.end(), rows + 4);
             }
             glUniform1iv(20, 8, sources.data());
-            glUniform3fv(4, 16, matrices.data());
+            glUniform4fv(4, 16, matrices.data());
             toggle(GL_CULL_FACE, material.cull != 0);
             glCullFace(material.cull == 1 ? GL_FRONT : material.cull == 3 ? GL_FRONT_AND_BACK : GL_BACK);
             glDrawArrays(GL_TRIANGLES, batch.start, batch.count);
@@ -595,11 +608,17 @@ struct Mesh {
 struct CourseRenderer::Impl {
     Models models;
     Sun sun;
+    std::map<unsigned, Sun> lights;  // By the light mappings' references.
     Mesh road, sky;
     CourseEffects effects;
     GLuint program{}, display{}, target{}, color{}, depth{}, output{}, result{};
     Impl(const Archive& members, const Archive& common, bool glow)
-        : models(loadCourseModels(members)), sun(members, common), effects(members, glow) {}
+        : models(loadCourseModels(members)), sun(members, common), effects(members, glow) {
+        for (const auto* model : {&models.road, &models.sky})
+            for (const auto& material : model->materials)
+                for (const auto& sampler : material.samplers)
+                    if (sampler.mapping == 3) lights.try_emplace(sampler.lightRef, members, common, sampler.lightRef);
+    }
     ~Impl() {
         glDeleteProgram(display);
         glDeleteFramebuffers(1, &output);
@@ -658,8 +677,8 @@ struct CourseRenderer::Impl {
         glUniform3fv(28, 1, sun.eyePosition(view.view).data());
         glUniform3fv(29, 1, sun.color.data());
         glUniform3fv(30, 1, sun.ambient.data());
-        sky.draw(models.sky, view, tick);
-        road.draw(models.road, view, tick);
+        sky.draw(models.sky, view, tick, lights);
+        road.draw(models.road, view, tick, lights);
     }
 };
 

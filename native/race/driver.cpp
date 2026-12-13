@@ -5,8 +5,12 @@
 #include <limits>
 #include <numbers>
 #include <stdexcept>
+#include <utility>
 
+#include "contact_grip.hpp"
+#include "landing_turn.hpp"
 #include "physics_math.hpp"
+#include "yaw_gate.hpp"
 
 namespace native::course {
 using namespace math;
@@ -143,6 +147,15 @@ Orientation cannonTurn(Orientation rotation, Position3 aim, Position3 up) {
     return rolled;
 }
 
+// A turn of the body rotation about the up vector, world up if that is degenerate (0x80731148).
+Orientation axisTurn(Orientation rotation, Position3 up, float radians) {
+    if (squared(up) <= epsilon) up = {0, 1, 0};
+    const auto [s, c] = sinCosIndex(.5f * radians * 40.7436637878418f);
+    auto result = product({up[0] * s, up[1] * s, up[2] * s, c}, rotation);
+    result.normalize();
+    return result;
+}
+
 struct Launch {
     float maxCharge;
     unsigned duration;
@@ -168,6 +181,11 @@ float sample(float ratio, const std::array<float, N>& values, const std::array<f
         lower = knots[i];
     }
     return values.back();
+}
+
+// KartMove+0x2C, which a bullet sets to 145 times the class scale (0x805858AC, 0x808B59F8).
+float hardSpeedLimit(const DriverStats& stats, bool bullet) {
+    return bullet ? stats.bulletSpeed : stats.hardSpeedLimit;
 }
 }  // namespace
 
@@ -201,8 +219,13 @@ Position3 respawnPosition(Position3 marker, Position3 rotationDegrees, unsigned 
 }
 
 DriverStats::DriverStats(BytesView kartTable, BytesView driverTable, unsigned vehicle, unsigned driver,
-                         SpeedClass speedClass, unsigned transmission, bool autoTransmission, bool retroRules)
-    : automatic(autoTransmission), retro(retroRules) {
+                         SpeedClass speedClass, unsigned transmission, bool autoTransmission, bool retroRules,
+                         RetroHandling options)
+    : automatic(autoTransmission),
+      retro(retroRules),
+      ultraMiniTurbo(retroRules && options.ultraMiniTurbo),
+      brakeDrift(retroRules && brakeDriftAllowed(speedClass.heavy, options.brakeDrift, speedClass.timeTrial)),
+      fastFall(retroRules && speedClass.heavy) {
     const auto kart = parameterRow(kartTable, vehicle);
     if (driver >= 24) driver = driver < 41 ? 23 + (driver - 23) / 6 : 23;
     const auto bonus = parameterRow(driverTable, driver);
@@ -242,7 +265,10 @@ DriverStats::DriverStats(BytesView kartTable, BytesView driverTable, unsigned ve
     hardSpeedLimit = 120 * scale;
     boostAcceleration = 3 * scale;
     performance = speedClass.performance;
-    boostFloor = (115 * scale) * speedClass.performance;
+    panelFloor = rawPanelFloor(scale, speedClass.timeTrial);
+    starFloor = 105 * scale;
+    megaFloor = 95 * scale;
+    bulletSpeed = 145 * scale;
     if (scale > 1) driftThreshold = .55f * (1 / scale);
     maxLift = scalar(kart, 0x180);
     turnSpeed = parameter(0x1c);
@@ -264,19 +290,25 @@ DriverStats::DriverStats(BytesView kartTable, BytesView driverTable, unsigned ve
 }
 
 Driver::Driver(const CoursePhysics& map, const KartGeometry& kart, const DriverStats& controls, Position3 grid,
-               Position3 rotationDegrees)
-    : course(map), geometry(kart), stats(controls), body(kart) {
+               Position3 rotationDegrees, unsigned racer)
+    : course(map, racer), geometry(kart), stats(controls), body(kart) {
     reset(grid, rotationDegrees);
 }
 
 void Driver::reset(Position3 grid, Position3 rotationDegrees) {
-    place(course.spawnPosition(grid, geometry.clearance), rotationDegrees);
+    place(course.physics().spawnPosition(grid, geometry.clearance), rotationDegrees);
+    waterCurrent.reset();
     started = false;
     stallScale = 1;
     rescueState = Rescue::none;
     fallTicks = lowerCount = earlyWindow = lateWindow = 0;
+    lowering = {};
+    frozen = ghost = false;
     rescueArmed = acceleratePrevious = false;
     smoothedBack = 0;
+    solidFalls.clear();
+    fallArea = -1;
+    cornerPeak = 0;
 }
 
 void Driver::place(Position3 position, Position3 rotationDegrees) {
@@ -287,18 +319,23 @@ void Driver::place(Position3 position, Position3 rotationDegrees) {
     continuedWall = false;
     cornerPush = 0;
     cornerFrames = 0;
+    softWall = {};
     correction = {};
     collisionCooldown = 0;
     lateralGrip = .8f;
     current = {};
     current.hasHandlebarYaw = geometry.bike;
     chassis = {};
+    // The kart stands at full height and its body sweeps start from the new pose.
+    items.pressY = items.travelScale = 1;
     probes = body.centers(geometry);
     updatePose();
     current.direction = driveDirection = current.forward;
     current.travelDirection = driveDirection * -1.f;
     smoothedUp = body.up;
     directionDelta = groundNormal = {};
+    landingTurn = 0;
+    landingDirection.reset();
     charge = pitch = turn = slip = 0;
     contacts = age = airFrames = driftFrames = 0;
     // The grid and every relocation start from the selected controls.
@@ -309,6 +346,7 @@ void Driver::place(Position3 position, Position3 rotationDegrees) {
     spinning = standstillReady = false;
     hopping = sliding = slipDrift = driftHeld = false;
     hopFrames = turboCharge = superCharge = 0;
+    ultraBoost = false;
     hopSide = 0;
     hopUp = hopForward = previousForward = {};
     hopVelocity = hopHeight = driftBonus = manualSlip = filteredTurn = 0;
@@ -340,43 +378,93 @@ void Driver::place(Position3 position, Position3 rotationDegrees) {
     stickyRoad = trickableFloor = false;
     roadVelocity = {};
     tireRampFloor = tireOrdinaryFloor = previousRampFloor = directionSkipped = false;
+    lowestTire.reset();
+    inSea = false;
+    // A respawn keeps the water area and segment but loses the current's velocity.
+    waterCurrent.clearVelocity();
     for (unsigned i = 0; i < hubs.size(); ++i) hubs[i].reset(geometry.wheels[i], transform);
 }
 
 void Driver::startFall() {
-    // Ignored while the earlier fall still counts down (status +4 bit 4), and by a cannon, which
-    // carries the kart over boundaries and away from the CPU route checks.
-    if (rescueState == Rescue::falling || inCannon()) return;
+    // Ignored while the earlier fall still counts down (status +4 bit 4), while the relocated kart
+    // is lowered, and by a cannon, which carries the kart over boundaries and away from the CPU
+    // route checks.
+    if (rescueState == Rescue::falling || rescueState == Rescue::lowering || inCannon()) return;
     rescueState = Rescue::falling;
-    fallTicks = 130;
+    fallTicks = fallUpdates;
     rescueArmed = false;
     earlyWindow = lateWindow = 0;
 }
 
 bool Driver::fallExpired() {
+    // PlayerSub18_updateRespawn (0x80573ED4) first starts a fall for a kart that ended the last
+    // update below y = 0 (0x80573F04), and the same update then counts it, so the kart moves to
+    // its marker 130 updates (190 in a battle) after the first one that ended below zero.
+    if (body.position[1] < 0) startFall();
     if (rescueState != Rescue::falling || !fallTicks) return false;
     return --fallTicks == 0;
 }
 
-void Driver::relocate(Position3 position, float yawDegrees) {
+void Driver::relocate(Position3 position, float yawDegrees, Lowering descent) {
     // The kart keeps only the marker's yaw. The launch has already happened.
     place(position, {0, yawDegrees, 0});
     rescueState = Rescue::lowering;
     lowerCount = 0;
+    lowering = descent;
+    frozen = false;
+    solidFalls.clear();
 }
 
-void Driver::checkFallBoundary() {
-    // KartCollide 0x80571634 queries two spheres after each contact pass, and both calls
-    // (0x805718D4) smooth the body's forward lean against the smoothed up vector. The second
-    // sphere, radius 80 and mask 0x05070000, finds the type 16 fall boundary (0x80571D98).
+void Driver::checkFallBoundary(Position3 previousPosition, bool againstWall) {
+    // KartCollide 0x80571634 runs after the body's collision push and before the wheel
+    // corrections and the pose update, so the pose still holds the last update's up vector and
+    // position. It queries two spheres, and each call (0x805718D4) first smooths the body's forward
+    // lean against the smoothed up vector. The first sphere, radius 100 and mask 0xE0F8BDFF, stays
+    // in place and counts solid fall faces. The second, radius 80 and mask 0x05070000, sweeps from
+    // the last position and finds the type 16 fall boundary (0x80571D98) and type 18.
     const auto forward = body.rotation.rotate({0, 0, 1});
     const float lean = dot(forward, smoothedUp);
-    for (int call = 0; call < 2; ++call) smoothedBack += .3f * (lean - smoothedBack);
     const auto base = body.position + current.up * (.3f * -geometry.clearance);
-    // KartPhysics+0xFC holds 50 from construction.
-    const auto center = base + forward * (1.8f * (smoothedBack * -50.f));
-    const auto hit = course.sphere(center, body.position, 80, 0x05070000u);
+    const auto sensor = [&] {
+        smoothedBack += .3f * (lean - smoothedBack);
+        return base + forward * (1.8f * (smoothedBack * -geometry.halfLength));
+    };
+    constexpr float stationary = std::numeric_limits<float>::infinity();
+    const auto first = course.sphere(sensor(), {stationary, stationary, stationary}, 100, 0xe0f8bdffu);
+    if (solidFalls.update(first.types & (1u << 10), first.types & CoursePhysics::wallMask)) startFall();
+    const auto hit = course.sphere(sensor(), previousPosition, 80, 0x05070000u);
+    current.routeTrigger = hit.types & (1u << 18);
     if (hit.types & (1u << 16)) startFall();
+    // Then a kart that met a wall on the last update, unless it is a bullet, tests a third sphere
+    // of its own radius (KartCollide+0x14), stationary at the pushed body position. Only a
+    // variant 7 face as its deepest type 16 starts the fall (0x80571D98 with its third argument
+    // set).
+    if (againstWall && !items.bullet) {
+        const auto face = course.sphere(body.position, {stationary, stationary, stationary}, geometry.radius, 1u << 16)
+                              .fallBoundary;
+        if (face && face.variant() == 7) startFall();
+    }
+    checkFallArea();
+}
+
+void Driver::useFallAreas(const race::CourseRoute& route, bool retro) {
+    const bool any = std::ranges::any_of(route.areas, [](const race::CourseArea& area) { return area.type == 10; });
+    fallAreas = any ? std::span(route.areas) : std::span<const race::CourseArea>{};
+    retroFallAreas = retro;
+}
+
+// The same update ends with the course map's fall areas at the body's position (0x80516808),
+// keeping the last accepted area while it still holds the kart. An area Retro Rewind rejects
+// (803CBB60) leaves that one as it was.
+void Driver::checkFallArea() {
+    if (fallAreas.empty()) return;
+    const auto& at = body.position;
+    const int found = race::areaAt(fallAreas, {at[0], at[1], at[2]}, 10, fallArea);
+    if (found < 0) return;
+    if (retroFallAreas && !race::fallAreaApplies(fallAreas[std::size_t(found)], progress.checkpoint, progress.key))
+        return;
+    fallArea = found;
+    startFall();
 }
 
 void Driver::updateRespawnBoost(bool pressed) {
@@ -416,12 +504,12 @@ void Driver::updatePose() {
 }
 
 Trick::Air Driver::trickAir() const {
-    return {airFrames, rampType, contacts > 0, ramp, surfaces.ramp};
+    return {airFrames, rampType, contacts > 0, ramp, surfaces.ramp, items.action.locked};
 }
 
 bool Driver::directionHeld() const { return airFrames > 5 || holdsDirection() || trickState.holdsDirection(trickAir()); }
 
-void Driver::updateDirection(bool landing, float previousSpeed, Position3 previousDrive) {
+void Driver::updateDirection(bool landing, float previousSpeed, Position3 previousDrive, bool previousRamp) {
     body.stabilization = .1f;
     // 0x8057D398: a landing after three or more airborne updates sets both up vectors to the
     // ground normal and skips the contact smoothing and its descent stabilization. A hop above
@@ -441,12 +529,20 @@ void Driver::updateDirection(bool landing, float previousSpeed, Position3 previo
         const auto normal = crest ? body.up : groundNormal;
         body.up = normal;
         // A mushroom raises the boost flag (+4 0x100000) when used, so its first update counts.
-        const float response = current.boosting || mushroomTicks || current.wheelie
+        // The boost ramp flag (+4 bit 31) is read before this update's ramp timer refresh, so
+        // it counts from the update after the first ramp contact through the one that clears it.
+        // Half-pipe ground (+8 0x200) skips every fixed response flag (0x8057D630).
+        const bool fixedResponse =
+            !halfPipe.touched() && (current.boosting || mushroomTicks || current.wheelie || previousRamp);
+        const float response = fixedResponse
                                    ? .8f
                                    : std::clamp(.8f - 6 * std::abs(dot(normal, current.forward)), .3f, .8f);
         smoothedUp = normalized(smoothedUp + (normal - smoothedUp) * response);
         const float descent = -dot(current.forward, smoothedUp);
         if (descent > .1f) body.stabilization += std::min(.2f, .5f * descent);
+        // A boost ramp under a wheel at the last update's floor queries replaces it with .4
+        // (0x8057D7D4). Neither a body-only ramp contact nor the 60-update ramp boost counts.
+        if (surfaces.wheelRamp) body.stabilization = .4f;
     }
     previousRampFloor = tireRampFloor;
 
@@ -465,8 +561,10 @@ void Driver::updateDirection(bool landing, float previousSpeed, Position3 previo
     // Only the automatic drift update sets this lean (0x8057E300), so manual controls keep the
     // last one. That is none for a racer that never drove automatic.
     if (automatic) body.extra = Orientation{lean[0], lean[1], lean[2], c};
-    const auto axis = smoothedUp * s;
-    const Orientation turnRotation{axis[0], axis[1], axis[2], c};
+    // The steering target alone also turns by the landing correction (0x8057A318).
+    const auto [turnSine, turnCosine] = sinCosDegrees((slip + (manualSlip + landingTurn)) * .5f);
+    const auto axis = smoothedUp * turnSine;
+    const Orientation turnRotation{axis[0], axis[1], axis[2], turnCosine};
     const auto target = onPlane(mapVector(turnRotation.transform({}), hopping ? hopForward : forward), smoothedUp);
     current.direction = onPlane(forward, body.up);
     // A jump pad skips steering and the ground projection (0x8057A140) unless it allows steering,
@@ -484,6 +582,12 @@ void Driver::updateDirection(bool landing, float previousSpeed, Position3 previo
         driveDirection = target;
         directionDelta = {};
     }
+}
+
+// The end of the direction update (0x8057A724) runs even when the step was skipped, and after a
+// trick start has lifted the drive direction.
+void Driver::updateLandingTurn() {
+    landingTurn = easeLandingTurn(landingTurn, driveDirection, landingDirection, smoothedUp);
 }
 
 // 0x80583B88, between the direction step and the off-road check. On a sticky road, moving water
@@ -596,12 +700,17 @@ float Driver::accelerate(DriverInput input, bool drifting, bool boosting) {
             current.speed *= .999f;
     } else if (boosting) {
         // The later slot wins. Panels (slot 2) keep 7 in every class, and slot 4, a trick or
-        // half-pipe landing, 6; the slot 0 boost scales with it.
-        acceleration = zipperTicks ? 6 : panelTicks ? 7 : stats.boostAcceleration;
+        // half-pipe landing, 6; the slot 0 boost scales with it. A Star, Mega, cloud or bullet
+        // is no slot, and a real boost's acceleration wins over theirs.
+        constexpr std::array<float, 6> slotAcceleration{0, 5, 7, 10, 6, 3};
+        acceleration = current.boostSlot ? slotAcceleration[current.boostSlot] : stats.boostAcceleration;
     } else if (ramp || jump.maximum > 0) {
         acceleration = 7;
     } else {
-        if (input.accelerate) {
+        if (input.accelerate && items.powered()) {
+            // A Star, Mega or cloud accelerates by 3 whatever the speed or drift (0x8057AB68).
+            acceleration = 3;
+        } else if (input.accelerate) {
             const float ratio = speedLimit > 0 ? current.speed / speedLimit : 1;
             acceleration = ratio < 0  ? 1
                            : drifting ? sample(ratio, stats.driftAcceleration, std::array{stats.driftKnot})
@@ -627,6 +736,16 @@ float Driver::accelerate(DriverInput input, bool drifting, bool boosting) {
             current.speed *=
                 stats.turnSpeed + (1 - stats.turnSpeed) * (1 - std::abs(filteredTurn) * current.speedRatio);
     }
+    // Retro Rewind's brake drift. The drift button has already made its controls manual.
+    if (stats.brakeDrift && brakeDrifting({.dedicated = input.brakeDrift,
+                                           .accelerate = input.accelerate,
+                                           .brake = input.brake,
+                                           .drift = input.drift,
+                                           .manual = !automatic,
+                                           .grounded = contacts > 0,
+                                           .boosting = boosting,
+                                           .ramp = ramp}))
+        acceleration = -1.5f;
     const float previous = current.speed;
     if (acceleration < 0) acceleration = std::max(acceleration, std::min(0.f, -20 - current.speed));
     current.speed += acceleration;
@@ -640,11 +759,27 @@ float Driver::accelerate(DriverInput input, bool drifting, bool boosting) {
     return previous;
 }
 
+// The minimum soft speed limit (0x8057B9BC) from the active boost slot's raw floor (KartMove+0x128;
+// only the panel and mushroom slot has one), or zero for none. A Star raises it to 105 and Mega or a
+// cloud to 95 (class scaled); the larger raw floor is then scaled once by the shrink, the engine
+// factor and the surface. The shrink does not apply on a boost ramp or on half-pipe ground or flight
+// (status +4 bit 31, +8 bits 9 and 10; +8 bit 12 is not ported).
+float Driver::speedFloor(float slotFloor, float surface) const {
+    const float status = items.star ? stats.starFloor : items.mega || items.cloud ? stats.megaFloor : 0;
+    const float raw = std::max(slotFloor, status);
+    return raw > 0 ? effectiveFloor(raw, items.topFactor, stats.performance, surface,
+                                    ramp || halfPipe.touched() || halfPipe.flying())
+                   : 0;
+}
+
 // Retro Rewind's two hooks in the manual update (803A0320 ending a drift, 803A0354 on the ground
 // without a hop or drift) return a racer that selected automatic controls to them.
 void Driver::restoreAutomatic() {
     if (stats.retro && stats.automatic) automatic = true;
 }
+
+// The mini-turbo rules for this chassis and drift type (retro_handling.hpp).
+TurboRules Driver::turboRules() const { return {stats.retro, geometry.bike, stats.ultraMiniTurbo, stats.driftType}; }
 
 void Driver::updateDrift(DriverInput input, float stick, bool driftPressed) {
     const auto& manual = stats.controls(false);
@@ -658,6 +793,11 @@ void Driver::updateDrift(DriverInput input, float stick, bool driftPressed) {
         else if (!hopSide) {
             hopSide = side;
             slipDrift = true;
+            // Entering the drift in the air clears a manual bike's wheelie state as a hop does below.
+            if (geometry.bike && !automatic) {
+                current.wheelie = false;
+                liftDecay = 0;
+            }
         }
     }
     if (contacts && ((hopping && hopFrames >= 3) || slipDrift)) {
@@ -671,9 +811,10 @@ void Driver::updateDrift(DriverInput input, float stick, bool driftPressed) {
         if (sliding) driftBonus = .5f * (current.speedRatio * manual.driftRate);
     } else if (contacts && driftPressed) {
         hopping = true;
-        // A hop (0x8057DA5C) cancels a bike's wheelie through 0x80588B30 and 0x805883C4:
-        // the flag and lift decay are cleared and no cooldown starts.
-        if (geometry.bike && current.wheelie) {
+        // A hop (0x8057DA5C) cancels a bike's wheelie through 0x80588B30, which with manual
+        // controls calls 0x805883C4 whether or not a wheelie is active: the flag and lift decay
+        // are cleared and no cooldown starts.
+        if (geometry.bike && !automatic) {
             current.wheelie = false;
             liftDecay = 0;
         }
@@ -704,8 +845,10 @@ void Driver::updateDrift(DriverInput input, float stick, bool driftPressed) {
     if (sliding) {
         const bool fast = current.speed > stats.driftThreshold * stats.topSpeed;
         if (!input.drift || !input.accelerate || !fast) {
-            if (!input.brake && fast && turboCharge > 270)
-                boostTicks = std::max(boostTicks, stats.miniTurbo * (superCharge > 300 ? 3u : 1u));
+            if (!input.brake && fast && turboCharge > 270 && !boostsRefused())
+                boostTicks = std::max(
+                    boostTicks, releaseDuration(turboStage(turboRules(), turboCharge, superCharge), stats.miniTurbo,
+                                                ultraBoost));
             sliding = false;
             hopSide = 0;
             turboCharge = superCharge = 0;
@@ -719,9 +862,7 @@ void Driver::updateDrift(DriverInput input, float stick, bool driftPressed) {
                     angle = std::min(manual.driftLimit, angle + 150 * manual.driftRate);
                 manualSlip = -hopSide * angle;
             }
-            const unsigned gain = stick * hopSide < -.4f ? 5 : 2;
-            if (turboCharge <= 270) turboCharge += gain;
-            if (turboCharge > 270 && !stats.driftType && superCharge <= 300) superCharge += gain;
+            chargeTurbo(turboRules(), turboCharge, superCharge, stick * hopSide < -.4f ? 5 : 2);
         }
     } else if (contacts && !hopping && !slipDrift) {
         hopSide = 0;
@@ -736,23 +877,31 @@ void Driver::updateControls(DriverInput input) {
     const bool landed = contacts && airFrames > 0;
     // Landing and air time also count during the countdown, where a wheelie can lift a bike.
     const bool landing = contacts && airFrames >= 3;
+    const bool previousRamp = ramp;
+    landingDirection.reset();
     if (landing) {
         const auto flat = onPlane(driveDirection, groundNormal);
         directionDelta = flat * dot(flat, flat);
+        landingDirection = flat;
     }
     airFrames = contacts ? 0 : airFrames + 1;
+    current.airStart = airFrames == 1;
     // The contact pass ends a trick on landing (0x80594BD4) and, unless the kart is falling,
     // extends boost slot 4 to the landing duration (0x8057F7A8).
     const auto trickLanding = trickState.contact(contacts > 0, trickableGround);
     if (trickLanding.settle) body.stuntDecay = body.stuntDecay * *trickLanding.settle;
-    if (trickLanding.boost && rescueState != Rescue::falling) zipperTicks = std::max(zipperTicks, trickLanding.boost);
+    if (trickLanding.boost && !boostsRefused()) zipperTicks = std::max(zipperTicks, trickLanding.boost);
     halfPipe.update(course, {body, smoothedUp, driveDirection, geometry.clearance, hopHeight, airFrames});
+    updateFastFall();
     if (!input.racing) {
+        if (!airFrames) fallDelayed = false;
         current.boosting = false;
-        updateDirection(landing, previousSpeed, previousDrive);
+        updateDirection(landing, previousSpeed, previousDrive, previousRamp);
+        updateLandingTurn();
         current.travelDirection = driveDirection * -1.f;
         handling = nextHandling;
-        if (input.accelerate && !input.cpu)
+        // CPUs charge too (0x8059487C), but launch at their drawn level.
+        if (input.accelerate)
             charge = std::min(1.f, charge + (.02f - (.02f - .002f) * charge));
         else
             charge *= .96f;
@@ -772,6 +921,7 @@ void Driver::updateControls(DriverInput input) {
             body.angular[0] += pitch;
             body.external[0] = body.external[2] = 0;
         }
+        checkSea();
         // The stick is not read before the race starts (0x8059487C).
         updateDive(0);
         body.drive = {};
@@ -790,6 +940,7 @@ void Driver::updateControls(DriverInput input) {
     // The hop takes a fresh press (status +4 bit 7), whatever the controls were before it.
     const bool driftPressed = input.drift && !driftHeld;
     driftHeld = input.drift;
+    if (!airFrames) fallDelayed = driftPressed;
     if (stats.retro) {
         // Retro Rewind keeps the drift button flags for automatic controls (80594A60) and then
         // switches to manual while drift is pressed or held (803A03B0).
@@ -834,7 +985,7 @@ void Driver::updateControls(DriverInput input) {
         hopHeight += hopVelocity;
         if (hopHeight < 0) hopHeight = hopVelocity = 0;
     }
-    updateDirection(landing, previousSpeed, previousDrive);
+    updateDirection(landing, previousSpeed, previousDrive, previousRamp);
     // KartMove+0x74, the drive direction that the sticky road may move into its own plane.
     auto projected = directionHeld() ? driveDirection : onPlane(driveDirection, smoothedUp);
     // 0x80575D7C requests a start after the direction update. Off a jump pad (status +4 bit 30)
@@ -851,8 +1002,10 @@ void Driver::updateControls(DriverInput input) {
             liftDecay = 0;
         }
     }
+    updateLandingTurn();
     handling = nextHandling;
     updateStickyRoad(projected);
+    checkSea();
     // Retro Rewind (803A02CC) also runs the manual update for automatic karts, and for automatic
     // outside drift bikes outside an automatic drift.
     const bool manualUpdate =
@@ -860,9 +1013,13 @@ void Driver::updateControls(DriverInput input) {
     if (manualUpdate) updateDrift(input, stick, driftPressed);
     const bool drifting = autoDrifting || sliding;
     if (geometry.bike) updateWheelie(input, stick, projected[1]);
+    // The highest active KartBoost type sets the factor, acceleration and floor: 0 mini-turbo,
+    // 2 panel or mushroom, 4 trick or half-pipe landing. Types 1, 3 and 5 never start.
     const bool boosting = boostTicks > 0 || panelTicks > 0 || zipperTicks > 0;
     current.boosting = boosting;
-    current.boostSlot = zipperTicks ? 4 : panelTicks ? 2 : 0;
+    current.boostSlot = zipperTicks ? 4u : panelTicks ? 2u : 0u;
+    // 803D2F58: the ultra mark lasts until an update without any boost.
+    if (!boosting) ultraBoost = false;
     if (zipperDrive) {
         // After a half-pipe landing the kart accelerates by itself for 50 updates, not counting
         // a later flight, and does not yaw while the count is below 10.
@@ -873,24 +1030,36 @@ void Driver::updateControls(DriverInput input) {
         }
         if (zipperCount < 10) body.angular[1] = 0;
     }
-    const float previous = accelerate(input, drifting, boosting);
+    // 0x8057B9BC: a bullet sets its speed to its hard limit times the engine factor, skipping
+    // the acceleration, the boost slots and the speed floors.
+    const float previous = items.bullet ? std::exchange(current.speed, stats.bulletSpeed * stats.performance)
+                                        : accelerate(input, drifting, boosting);
     // 0x8057BC54: out of bounds the speed decays by 0.95 per update.
     if (rescueState == Rescue::falling) current.speed *= .95f;
+    current.speed *= items.action.speedScale;
     current.travelDirection = driveDirection * (current.speed > 0 ? 1.f : -1.f);
-    // A CPU's rubber band cap (KartMove+0x1c) stands in for the kart's base speed here only.
-    const float topSpeed = input.cpu && input.cpu->speedCap ? *input.cpu->speedCap : stats.topSpeed;
+    // A CPU's rubber band cap (KartMove+0x1c) stands in for the kart's base speed here only,
+    // and only on the ground (status +4 bit 18, 0x8057B9BC). A bullet drives at base speed.
+    const float topSpeed =
+        (input.cpu && input.cpu->speedCap && contacts && !items.bullet ? *input.cpu->speedCap : stats.topSpeed) *
+        items.topFactor;
     // The later boost slot wins and a wheelie adds to it: a boosting wheelie is capped at
     // top * (1.2f + .15f), as observed on the Mario Circuit staff bike (106.258499). The panel
     // also raises the limit to its floor, a ramp to 100, and a jump pad replaces top speed.
-    // A slot 4 landing boost has no floor and overrides the panel's.
-    const float slot = zipperTicks ? 1.3f : panelTicks ? 1.4f : boostTicks ? 1.2f : 1.f;
-    const float factor = slot + (current.wheelie ? .15f : 0.f);
-    float target = topSpeed * (factor * surfaceLimit);
+    // A slot 4 landing boost has no floor and overrides the panel's. Speed factors per KartBoost
+    // type from 0x808B5C90 onward.
+    constexpr std::array<float, 6> slotFactor{1.2f, 1.25f, 1.4f, 1.7f, 1.3f, 1.25f};
+    const unsigned slot = current.boostSlot;
+    const float boostFactor = slot ? slotFactor[slot] : miniTurboFactor(ultraBoost, stats.driftType);
+    const float factor = (boosting ? boostFactor : 1.f) + (current.wheelie ? .15f : 0.f);
+    const float surface = surfaceFactor();
+    float target = topSpeed * (factor * surface);
     if (jump.maximum > 0)
-        target = jump.maximum * (jump.mushroom ? 1.f : factor * surfaceLimit);
-    else if (panelTicks && !zipperTicks)
-        target = std::max(target, stats.boostFloor);
+        target = jump.maximum * (jump.mushroom ? 1.f : factor * surface);
+    else if (const float floor = speedFloor(boosting && slot == 2 ? stats.panelFloor : 0, surface); floor > 0)
+        target = std::max(target, floor);
     if (ramp) target = std::max(target, 100.f);
+    if (items.bullet) target = current.speed;
     if (boostTicks) --boostTicks;
     if (panelTicks) --panelTicks;
     if (zipperTicks) --zipperTicks;
@@ -912,6 +1081,8 @@ void Driver::updateControls(DriverInput input) {
     } else {
         speedLimit = std::max(target, speedLimit - 3);
     }
+    // 0x8057BFD4: the soft limit (+0x18) is capped by the hard one before the speed is.
+    speedLimit = std::min(speedLimit, hardSpeedLimit(stats, items.bullet));
     current.speed = std::clamp(current.speed, -speedLimit, speedLimit);
     if (jump.maximum > 0) current.speed = std::max(current.speed, jump.minimum);
     const bool bounce = newImpact && retention < .9f && previous - current.speed > 30;
@@ -954,6 +1125,12 @@ void Driver::updateControls(DriverInput input) {
     }
     if (automatic && std::abs(stick) > .3f)
         yaw += ((std::abs(stick) - .3f) / .7f) * ((yaw * (drifting ? .2f : .5f)) * current.speedRatio);
+    if (!items.action.locked)
+        yaw = gateYaw(yaw, {.grounded = contacts > 0,
+                            .rampWindow = ramp && trickState.rampWindowOpen(),
+                            .steerablePad = jump.steerable,
+                            .airtime = airFrames,
+                            .degrees = gateDegrees(body, driveDirection)});
     body.steering[1] = current.wheelie ? yaw * .2f : yaw;
     // 0x8057D1D4: the mushroom flag raises the response from .08 to .25, halved in a wheelie.
     float targetPitch = std::clamp(previous - speed, -3.f, 3.f) * .15f * (mushroomTicks ? .25f : .08f);
@@ -1007,6 +1184,22 @@ void Driver::updateControls(DriverInput input) {
     body.drive[1] = std::min(body.drive[1], halfPipe.flying() ? 65.f : 90.f);
 }
 
+float Driver::surfaceFactor() const { return items.ignoreSurface ? 1.f : surfaceLimit; }
+
+// The panel and mushroom floor as 0x8057B9BC applies it.
+float Driver::panelFloor() const {
+    return effectiveFloor(stats.panelFloor, items.topFactor, stats.performance, surfaceFactor(),
+                          ramp || halfPipe.touched() || halfPipe.flying());
+}
+
+// Retro Rewind's fast fall (retro_handling.hpp), after this update's air count and half-pipe step.
+void Driver::updateFastFall() {
+    if (!stats.fastFall) return;
+    const auto gravity = fastFallGravity(airFrames, fallDelayed, rawVertical, halfPipe.flying());
+    body.gravity = gravity.dynamics;
+    wheelGravity = gravity.wheels;
+}
+
 // 0x805869DC, after the vehicle's own rotation. The accumulator decays on every update. In the
 // air the vertical stick, scaled in over the first 50 airborne updates, adds to it, and a centered
 // stick after that eases it toward a slight nose drop. It turns the body about its X axis. From
@@ -1035,12 +1228,12 @@ void Driver::updateDive(float vertical) {
 // until the next landing or other ground. Landing on a pad starts its own entry at once, after
 // the previous pad's end and delayed impulse (0x80582530, then 0x8057FD18).
 void Driver::updateSurfaces(bool landed) {
-    if (surfaces.panel) {
+    if (surfaces.panel && !boostsRefused()) {
         // A mushroom's longer remaining time in the same slot is kept.
         panelTicks = std::max(panelTicks, 60u);
         immunityTicks = std::max(immunityTicks, 60u);
     }
-    if (surfaces.ramp) {
+    if (surfaces.ramp && !boostsRefused()) {
         rampTicks = 60;
         immunityTicks = std::max(immunityTicks, 60u);
     }
@@ -1067,6 +1260,19 @@ void Driver::updateSurfaces(bool landed) {
     if (surfaces.jumpPad && !jump.maximum) startJump();
 }
 
+// 0x8058677C closes 0x8057C3D4, after the sticky road and before the manual drift. A tire more than
+// 260 below the level starts the fall at once, and any depth slows the kart toward the vehicle's
+// type 3 surface speed, fully at 100 deep, in place of the speed factor the ground left.
+void Driver::checkSea() {
+    inSea = false;
+    const auto level = course.physics().seaLevel();
+    if (!level || !lowestTire) return;
+    const auto contact = seaContact(*level, *lowestTire, immune || items.surfaceProof, stats.surfaceSpeed[3]);
+    if (contact.falls) startFall();
+    inSea = contact.wet;
+    if (contact.speedFactor) surfaceLimit = *contact.speedFactor;
+}
+
 void Driver::startJump() {
     // Minimum and maximum speed and vertical impulse at 808B5BD0. Retro Rewind's variant 7 is
     // stronger.
@@ -1075,9 +1281,13 @@ void Driver::startJump() {
     if (jumpVariant >= std::size(pads)) return;
     jump = jumpVariant == 7 && stats.retro ? JumpPad{85, 85, 75} : pads[jumpVariant];
     // The mushrooms switch to 808B5C38 after a boost above 1.3 or a floor above 110 times the
-    // engine factor. Only the panel's 1.4 and its floor qualify here.
-    const float multiplier = zipperTicks ? 1.3f : panelTicks ? 1.4f : boostTicks ? 1.2f : 1.f;
-    const float floor = panelTicks && !zipperTicks ? stats.boostFloor : 0;
+    // engine factor. The panel's 1.4 and its effective floor qualify, and so does an ultra marked
+    // mini-turbo's 1.32.
+    const float multiplier = zipperTicks  ? 1.3f
+                             : panelTicks ? 1.4f
+                             : boostTicks ? miniTurboFactor(ultraBoost, stats.driftType)
+                                          : 1.f;
+    const float floor = panelTicks && !zipperTicks ? panelFloor() : 0;
     if (jump.mushroom && (multiplier > 1.3f || floor > 110 * stats.performance)) {
         jump.minimum = jump.maximum = 100;
         jump.vertical = jumpVariant == 3 ? 70 : 65;
@@ -1204,7 +1414,8 @@ Transform3 Driver::forkPose() const {
 // A wheel pushed past its anchor bottoms out (0x80599690). The per-axis extremes of those
 // overshoots, both starting at zero, move the whole body once (0x805979EC, 0x80596CFC). Without
 // a chassis floor the bottomed wheels also give the body a landing impact of their own, which is
-// not counted as another surface. Returns the correction, which the suspensions add to their pivot.
+// not counted as another surface, and their normal becomes the body record's floor (bottomFloor).
+// Returns the correction, which the suspensions add to their pivot.
 Position3 Driver::bottomOut(const std::array<Suspension, 4>& casts, const std::array<Position3, 4>& arms) {
     Position3 low{}, high{}, arm{}, velocity{}, normal{};
     unsigned bottomed = 0;
@@ -1216,9 +1427,10 @@ Position3 Driver::bottomOut(const std::array<Suspension, 4>& casts, const std::a
             low[axis] = std::min(low[axis], push[axis]);
             high[axis] = std::max(high[axis], push[axis]);
         }
-        // Each wheel query carries the impact velocity 10 * -1.3 downward (0x8059A278).
+        // Each wheel query carries the impact velocity of ten updates of the wheel gravity
+        // downward (0x8059A278).
         arm = arm + arms[i];
-        velocity = velocity + Position3{0, 10.f * -1.3f, 0};
+        velocity = velocity + Position3{0, 10.f * wheelGravity, 0};
         normal = normal + casts[i].contact.floorNormal;
         ++bottomed;
     }
@@ -1233,6 +1445,7 @@ Position3 Driver::bottomOut(const std::array<Suspension, 4>& casts, const std::a
         landing.velocity = velocity * share;
         landing.floorNormal = normalized(normal);
         landing.floor = true;
+        bottomFloor = landing.floorNormal;
         // 0x80572F4C: no bounce while boosting, inside a respawn boost window, on a half-pipe floor
         // touched this update (status +8 0x200) or in a half-pipe flight (+8 0x400), and after more
         // than 20 updates airborne a fast fall levers the impact only through its height.
@@ -1246,6 +1459,8 @@ Position3 Driver::bottomOut(const std::array<Suspension, 4>& casts, const std::a
 }
 
 void Driver::updateContacts(Position3 previousRight) {
+    // 0x80596CFC skips the body query while a half-pipe flight is held by its wall probe.
+    const bool bodySkipped = halfPipe.holding();
     contacts = 0;
     // The body's queries run before the wheels' (0x805980D8).
     surfaces = chassis.surfaces;
@@ -1259,18 +1474,21 @@ void Driver::updateContacts(Position3 previousRight) {
     float limit = 1;
     const auto heading = body.orientation.rotate({0, 0, 1});
     // 0x80596CFC sums the body's floor contact before the wheels'.
-    BeltContacts belts;
-    if (chassis.floor) belts.add(chassis.types & beltType, chassis.belt);
+    FloorContacts floors;
+    if (chassis.floor) floors.add(chassis.types & beltType, chassis.movement, chassis.water);
     // Every wheel casts from the same pose before any spring or grip (0x80596CFC). The contact
     // arms are measured from the body before the suspension correction.
     std::array<Suspension, 4> casts{};
     std::array<Position3, 4> arms{};
+    const WheelPress press{items.pressY, items.travelScale};
     for (const unsigned i : geometry.activeHubs()) {
         const auto& axle = geometry.wheels[i];
         // The bike's tire probe uses the bank angle and the prior frame's right axis.
         const auto lateral = previousRight * (.3f * (axle.contactRadius * bank));
         const auto pose = geometry.bike && i == 0 ? forkPose() : transform;
-        casts[i] = Suspension::cast(course, axle, hubs[i], pose, 1, lateral);
+        // 0x80599850: after a soft wall the wheel queries sweep from the kart's position.
+        if (softWall.contact) hubs[i].previousProbe = body.position;
+        casts[i] = Suspension::cast(course, axle, hubs[i], pose, 1, lateral, press);
         // Tires skip the course after a cannon until the body lands (0x805A5D70).
         if (afterCannon) casts[i].contact = {};
         arms[i] = casts[i].probe - body.position;
@@ -1278,16 +1496,23 @@ void Driver::updateContacts(Position3 previousRight) {
         if ((casts[i].contact.types & CoursePhysics::floorMask) && (casts[i].contact.types & halfPipeType))
             halfPipe.touchRamp();
     }
+    bottomFloor.reset();
     const auto suspensionCorrection = bottomOut(casts, arms);
+    const bool sea = course.physics().seaLevel().has_value();
+    lowestTire.reset();
     for (const unsigned i : geometry.activeHubs()) {
         auto& wheel = hubs[i];
         const auto& axle = geometry.wheels[i];
         const auto& cast = casts[i];
+        if (sea) {
+            const float bottom = cast.tireBottom(wheel.tireRadius)[1];
+            if (!lowestTire || bottom < *lowestTire) lowestTire = bottom;
+        }
         const auto previous = wheel.center;
-        const auto spring = cast.resolve(axle, wheel, body.external[1], stats.maxLift, suspensionCorrection);
+        const auto spring = cast.resolve(axle, wheel, body.external[1], stats.maxLift, suspensionCorrection, 1, press);
         if (!(cast.contact.types & CoursePhysics::floorMask)) continue;
         surfaces.add(cast.contact, true);
-        belts.add(cast.contact.types & beltType, cast.contact.belt);
+        floors.add(cast.contact.types & beltType, cast.contact.movement, waterFlags(cast.contact.waterVariant));
         if (cast.contact.types & stickyTypes) stickyRoad = true;
         if (cast.contact.floorAttribute & trickableAttribute) trickableFloor = true;
         ++contacts;
@@ -1307,8 +1532,9 @@ void Driver::updateContacts(Position3 previousRight) {
         // Wheel slip excludes both the chassis-only correction and the
         // total displacement applied during collision resolution.
         velocity = velocity - shift - (correction + shift);
-        body.applyGrip({cast.contact.floorNormal, velocity + Position3{0, body.gravity * 10, 0}, arms[i], velocity,
-                        heading, driveDirection, .1f, lateralGrip, lift == 0});
+        // 0x8059A8EC: tires barely grip while a soft wall shoves the kart.
+        body.applyGrip({cast.contact.floorNormal, velocity + Position3{0, wheelGravity * 10, 0}, arms[i], velocity,
+                        heading, driveDirection, .1f, softWall.pushing ? .01f : lateralGrip, lift == 0});
     }
     if (chassis.floor) {
         if (chassis.types & stickyTypes) stickyRoad = true;
@@ -1318,33 +1544,77 @@ void Driver::updateContacts(Position3 previousRight) {
         limit = std::min(limit, stats.surfaceSpeed[type]);
         traction += stats.surfaceHandling[type];
         ++contacts;
+    } else if (bottomFloor) {
+        // The bottomed wheels' floor joins the ground normal after the wheels (0x80594E84) and
+        // lands a half-pipe flight, but adds no surface, carried object, boost or contact.
+        groundNormal = groundNormal + *bottomFloor;
     }
     // A body floor always lands a half-pipe flight. Wheels land it unless the last wall probe
     // touched only type 28.
-    if (chassis.floor || (contacts && !halfPipe.wallOnly())) landHalfPipe();
+    if (chassis.floor || bottomFloor || (contacts && !halfPipe.wallOnly())) landHalfPipe();
     if (surfaces.jumpPad) jumpVariant = unsigned(surfaces.jumpVariant);
     // processFloor (0x8056EA04) runs for the body, then each wheel. The last floor query sets the
     // boost ramp variant or -1, and attribute 0x2000 or a jump pad marks trickable ground.
     if (surfaces.floor) rampType = surfaces.rampVariant;
     trickableGround = trickableFloor || surfaces.jumpPad;
-    if (contacts) {
+    if (contacts || bottomFloor) {
         groundNormal = normalized(groundNormal);
-        nextHandling = traction / (contacts + (chassis.floor && contacts > 1 ? 1 : 0));
+        // The bottomed wheels' floor never lowers the wheels' speed factor.
+        if (bottomFloor)
+            nextHandling = bottomedHandling(traction, tireContacts, chassis.touched || bodySkipped);
+        else
+            nextHandling = traction / (contacts + (chassis.floor && contacts > 1 ? 1 : 0));
         surfaceLimit = limit;
-        afterCannon = false;
+        if (contacts) afterCannon = false;
     }
-    // The port has no Star, Mega, Thunder Cloud or Bullet Bill state, so those rules stay off.
-    body.conveyor = updateMovingRoad(roadVelocity, belts,
-                                     {.direction = driveDirection, .airFrames = airFrames, .cpu = cpuControlled});
+    // A route correction or a bullet detaches the kart from the road (status +8 bit 26, +0xC
+    // bit 27). Off-road immunity (+8 bit 7) plays no part.
+    body.conveyor = updateMovingRoad(roadVelocity, floors,
+                                     {.direction = driveDirection,
+                                      .airFrames = airFrames,
+                                      .cpu = cpuControlled,
+                                      .detached = correcting || items.bullet,
+                                      .powered = items.powered()});
+    updateWater(floors);
+    updateSoftWall(casts);
+}
+
+// The next contact pass (0x80594BD4) reads this update's soft walls before anything moves.
+void Driver::updateSoftWall(const std::array<Suspension, 4>& casts) {
+    SoftWallContacts seen{.bike = geometry.bike,
+                          .bodySoft = chassis.soft,
+                          .bodyWall = chassis.sideWall,
+                          .bodyWallNormal = chassis.wallNormal,
+                          .bodyLift = chassis.sideWall && !chassis.floor ? chassis.displacement : Position3{},
+                          .cornerPeak = cornerPeak};
+    for (const unsigned i : geometry.activeHubs()) {
+        const auto& cast = casts[i];
+        seen.wheels[seen.wheelCount++] = {bool(cast.contact.softWall),
+                                          bool(cast.contact.types & CoursePhysics::floorMask),
+                                          cast.contact.softWall.normal, cast.probe[1] - cast.radius};
+    }
+    softWall.update(seen);
+}
+
+// KartCollideArea runs after the controls and before dynamics, from the position at that point.
+void Driver::updateWaterArea() {
+    if (currents) waterCurrent.updateArea(*currents, body.position);
+}
+
+// 0x80597D4C, the last step of the update after the moving road (0x80597A88), which reads the same
+// floor count. The new persistent current becomes dynamics +0xC8 (body.water), which the next
+// update's sticky road probe may project and its integration adds.
+void Driver::updateWater(const FloorContacts& floors) {
+    if (currents) waterCurrent.apply(*currents, floors, smoothedUp, correcting || items.bullet, body.water);
 }
 
 // 0x805758E4 and 0x8057F96C: the drive direction turns back to the body's forward. A flight
 // longer than five updates boosts in slot 4 for 50 updates, with off-road invincibility (status
-// +8 bit 7) as long, unless the kart is falling.
+// +8 bit 7) as long, unless boosts are refused.
 void Driver::landHalfPipe() {
     if (!halfPipe.end()) return;
     driveDirection = body.rotation.rotate({0, 0, 1});
-    if (airFrames <= 5 || rescueState == Rescue::falling) return;
+    if (airFrames <= 5 || boostsRefused()) return;
     constexpr unsigned duration = 50;  // 100 after a special trick (808B5B2E)
     zipperTicks = std::max(zipperTicks, duration);
     immunityTicks = std::max(immunityTicks, duration);
@@ -1352,9 +1622,9 @@ void Driver::landHalfPipe() {
     zipperDrive = true;
 }
 
-void Driver::receiveBump(const Driver& source, const DriverStats& initiator, Position3 tangent, Position3 normal,
+bool Driver::receiveBump(const Driver& source, const DriverStats& initiator, Position3 tangent, Position3 normal,
                          float sign) {
-    if (collisionCooldown) return;
+    if (collisionCooldown) return false;
     const float ratio = source.stats.mass / stats.mass;
     const float magnitude = std::min(100.f, ratio * (3 + .11f * std::abs(source.current.speed)));
     const auto horizontal = onPlane(tangent, smoothedUp);
@@ -1365,7 +1635,9 @@ void Driver::receiveBump(const Driver& source, const DriverStats& initiator, Pos
     body.force = body.force + impulse;
     body.force = body.force + impulse;
     current.bumped = true;
-    current.bumpForward = dot({transform[2], transform[6], transform[10]}, impulse);
+    // 0x807263CC projects the impulse on 0x80590C44, which despite its getBodyForward name reads
+    // pose column 0 (phys+0x9C, +0xAC, +0xBC): the body's lateral axis, not its forward one.
+    current.bumpLateral = dot({transform[0], transform[4], transform[8]}, impulse);
     const auto arm = body.orientation.inverseRotate(point - body.position);
     const auto twist = cross(arm, body.orientation.inverseRotate(impulse));
     body.torque = body.torque + twist * initiator.bumpTorque;
@@ -1375,14 +1647,15 @@ void Driver::receiveBump(const Driver& source, const DriverStats& initiator, Pos
     body.angular[2] += (roll[1] < 0 ? 1.f : -1.f) * (.05f * magnitude);
     collisionCooldown = 10;
     lateralGrip = .01f;
+    return true;
 }
 
-void Driver::collideKart(Driver& other) {
+unsigned Driver::collideKart(Driver& other) {
     // Karts entering, riding or landing from a cannon do not bump (0x8056F7F0).
-    if (cannonBusy() || other.cannonBusy()) return;
+    if (cannonBusy() || other.cannonBusy()) return 0;
     const auto extent = geometry.radius + other.geometry.radius;
     const auto distance = other.body.position - body.position;
-    if (dot(distance, distance) > extent * extent) return;
+    if (dot(distance, distance) > extent * extent) return 0;
     const auto ours = body.centers(geometry);
     const auto theirs = other.body.centers(other.geometry);
     Position3 low{}, high{};
@@ -1401,7 +1674,7 @@ void Driver::collideKart(Driver& other) {
     }
     const auto overlap = low + high;
     const float depth = dot(overlap, overlap);
-    if (depth <= epsilon) return;
+    if (depth <= epsilon) return 0;
     const auto midpoint = (body.position + other.body.position) * .5f;
     const auto sideOf = [&](const Driver& driver) {
         const auto& basis = driver.transform;
@@ -1420,8 +1693,64 @@ void Driver::collideKart(Driver& other) {
     };
     const auto outward = lateral(other, normal);
     const auto inward = lateral(*this, outward);
-    other.receiveBump(*this, stats, outward, normal, 1);
-    receiveBump(other, stats, inward, normal, -1);
+    const bool otherTook = other.receiveBump(*this, stats, outward, normal, 1);
+    const bool selfTook = receiveBump(other, stats, inward, normal, -1);
+    return unsigned(otherTook) | unsigned(selfTook) << 1;
+}
+
+void Driver::setItems(const race::ItemDrive& drive) {
+    // A cannon flight hides the drive, not the ride, so only the ride's first drive starts it.
+    const bool started = drive.bullet && !riding;
+    riding = drive.bullet;
+    items = inCannon() ? race::ItemDrive{} : drive;
+    if (items.action.began) beginAction();
+    if (started && items.bullet) startBullet();
+}
+
+// The movement reset of an accepted KartAction (KartMove vtable +0x24: 0x8058348C, and 0x80588950
+// for bikes): every boost slot, the boost ramp, off-road immunity, a half-pipe flight with its
+// forced acceleration and a trick end, and a bike lowers its wheelie. The mushroom's own timer
+// (+0x188) runs on. A zero start factor also ends a hop or drift and its charge (0x8057E348);
+// otherwise the drift ends on the next update with the controls, refused its mini-turbo.
+void Driver::beginAction() {
+    resetMotion();
+    if (items.action.endsDrift) endDrift();
+}
+
+// A bullet's start (0x805858AC) resets the movement through KartMove vtable +0x2c (0x805837CC,
+// and 0x80588CAC for bikes): the action's reset, also ending a jump pad and the drift with its
+// charge (0x8057E348), and the drive direction follows the body.
+void Driver::startBullet() {
+    resetMotion();
+    jump = {};
+    endDrift();
+    driveDirection = body.rotation.rotate({0, 0, 1});
+}
+
+void Driver::resetMotion() {
+    boostTicks = panelTicks = zipperTicks = rampTicks = immunityTicks = 0;
+    ultraBoost = false;
+    ramp = immune = false;
+    zipperCount = 0;
+    zipperDrive = false;
+    if (halfPipe.end()) driveDirection = body.rotation.rotate({0, 0, 1});
+    if (const auto settle = trickState.end()) body.stuntDecay = body.stuntDecay * *settle;
+    if (geometry.bike) {
+        current.wheelie = false;
+        liftDecay = 0;
+    }
+    current.boosting = false;
+    current.boostSlot = 0;
+    current.tricking = false;
+}
+
+void Driver::endDrift() {
+    hopping = sliding = slipDrift = autoDrifting = false;
+    hopSide = 0;
+    hopFrames = turboCharge = superCharge = driftFrames = 0;
+    manualSlip = slip = 0;
+    current.drifting = current.hopping = false;
+    current.driftAngle = 0;
 }
 
 void Driver::enterCannon() {
@@ -1447,8 +1776,11 @@ void Driver::enterCannon() {
     hopping = sliding = slipDrift = false;
     hopSide = 0;
     turboCharge = superCharge = driftFrames = 0;
+    ultraBoost = false;
     autoDrifting = false;
     slip = manualSlip = driftBonus = 0;
+    landingTurn = 0;
+    landingDirection.reset();
     current.wheelie = false;
     lift = liftDecay = 0;
     wheelieTicks = hardTurnTicks = 0;
@@ -1506,36 +1838,55 @@ void Driver::carryCannon() {
     }
     contacts = 0;
     groundNormal = {};
+    lowestTire.reset();
+    // The flight still runs the water step, without floors.
+    updateWater({});
     current.cannon = cannonIndex;
     current.afterCannon = false;
+    // The flight runs no control or sensor update, so the entry's air start, drift, hop, jump pad
+    // and route trigger must not carry into the CPU's view of it.
+    current.airStart = current.drifting = current.hopping = current.jumpPad = current.routeTrigger = false;
+    current.driftAngle = 0;
     ++age;
 }
 
 void Driver::beginStep(DriverInput input) {
     cpuControlled = input.cpu.has_value();
+    correcting = input.cpu && input.cpu->correcting;
     const bool pressed = input.accelerate && !acceleratePrevious;
     acceleratePrevious = input.accelerate;
     suspended = false;
     if (pendingCannon >= 0) enterCannon();
     const bool carried = flight.active();
-    // 0x80596480 restores gravity before every update, which only the dive scales.
-    body.gravity = -1.3f;
+    // 0x80596480 restores gravity before every update, which only the fast fall and the dive change.
+    body.gravity = wheelGravity = -1.3f;
+    // The fast fall reads the stick before a fall or damage reaction drops the controls.
+    rawVertical = std::clamp(input.vertical, -1.f, 1.f);
     releasing = false;
+    if (frozen) {
+        suspended = true;
+        current.bumped = false;
+        current.bumpLateral = 0;
+        current.wallImpact = {};
+        current.kartImpactSide = 0;
+        return;
+    }
     // A falling kart takes no controls (status +4 bits 0 to 2 clear).
     if (rescueState == Rescue::falling) input = {.racing = input.racing};
     if (rescueState == Rescue::lowering) {
         // 0x80579A50 moves the kart down before dynamics, which it holds (dynamics +0x171)
         // until the update with count 110 releases it. The air time counts on from the
         // relocation, as status +0x1C does, so the released kart is already in a long flight.
-        body.position[1] -= 1.5f;
-        if (lowerCount++ < 110) {
+        body.position[1] -= lowering.step;
+        if (lowerCount++ < lowering.held) {
             if (lowerCount > 1) ++airFrames;
             suspended = true;
             current.bumped = false;
-            current.bumpForward = 0;
+            current.bumpLateral = 0;
             current.wallImpact = {};
             current.kartImpactSide = 0;
             updatePose();
+            updateWaterArea();
             return;
         }
         rescueState = Rescue::landing;
@@ -1543,33 +1894,70 @@ void Driver::beginStep(DriverInput input) {
         releasing = true;
     }
     if (input.racing) updateRespawnBoost(pressed);
-    if (!carried && input.cpu && input.cpu->target) {
+    const bool locked = input.racing && items.action.locked;
+    const bool heldDrift = input.drift;
+    if (locked) {
+        // A damage reaction takes the controls (KartAction, status +8 bit 0). The wheel's stick
+        // filter keeps no steering from before it.
+        input.accelerate = input.brake = input.drift = input.wheel = false;
+        input.steering = input.vertical = 0;
+        input.trick = 0;
+        if (input.cpu) input.cpu->target.reset(), input.cpu->turn = 0;
+    } else if (input.racing && items.bullet) {
+        // A bullet steers itself along the item route at full throttle. Its kart update skips
+        // the trick, wheelie and automatic drift updates (0x805788DC).
+        input.accelerate = true;
+        input.brake = input.drift = input.wheel = false;
+        input.steering = input.vertical = 0;
+        input.trick = 0;
+        if (!input.cpu) input.cpu = CpuInput{};
+        input.cpu->target = Position3{items.bulletTarget.x, items.bulletTarget.y, items.bulletTarget.z};
+        input.cpu->rateScale = 2;
+        input.cpu->turn = 0;
+    }
+    if (const auto& push = items.action.push; input.racing && (items.action.replaceVertical || dot(push, push) > 0)) {
+        if (items.action.replaceVertical)
+            body.external = {push.x, push.y, push.z};
+        else
+            body.external = body.external + Position3{push.x, push.y, push.z};
+    }
+    if (input.racing && items.action.noRise) body.external[1] = std::min(body.external[1], 0.f);
+    if (!carried && input.cpu) {
         // The AI runs before physics on the previous tick's state. While drifting it aims
-        // the drive direction in the smoothed up plane (KartMove+0x74) instead.
+        // the drive direction in the smoothed up plane (KartMove+0x74) instead. The direction
+        // is read before a drift angle compensation turns the body (0x807314A0).
         const bool drifting = input.cpu->drifting;
         const auto direction = !drifting        ? body.rotation.rotate({0, 0, 1})
                                : airFrames > 5 ? driveDirection
                                                : onPlane(driveDirection, smoothedUp);
-        body.rotation = aimRotation(body.rotation, direction, smoothedUp, *input.cpu->target - body.position,
-                                    (drifting ? .05f : .04f) * input.cpu->rateScale);
+        if (input.cpu->turn != 0) body.rotation = axisTurn(body.rotation, smoothedUp, input.cpu->turn);
+        if (input.cpu->target)
+            body.rotation = aimRotation(body.rotation, direction, smoothedUp, *input.cpu->target - body.position,
+                                        (drifting ? .05f : .04f) * input.cpu->rateScale);
     }
     if (collisionCooldown) --collisionCooldown;
     current.wallImpact = {};
     current.kartImpactSide = 0;
     current.bumped = false;
-    current.bumpForward = 0;
+    current.bumpLateral = 0;
     current.airborne = !contacts;
     correction = {};
-    if (!carried)
+    if (!carried) {
         updateControls(input);
-    else if (flyCannon())
+        // The fresh drift press (status +4 bit 7, 0x8059487C) compares the raw buttons, so a drift
+        // held through the reaction is no new press after it.
+        if (locked) driftHeld = heldDrift;
+    } else if (flyCannon()) {
+        updateWaterArea();
         return;
+    }
+    updateWaterArea();
     if (geometry.bike) {
         const float weight = current.speed < 0 ? 0 : std::min(1.f, 2 * current.speedRatio);
         body.bikeUp = normalized(body.up * weight + Position3{0, 1, 0} * (1 - weight));
         if (dot(body.bikeUp, body.bikeUp) <= epsilon) body.bikeUp = body.up;
     }
-    body.integrate(stats.hardSpeedLimit);
+    body.integrate(hardSpeedLimit(stats, items.bullet));
 }
 
 void Driver::endStep() {
@@ -1579,6 +1967,12 @@ void Driver::endStep() {
         return;
     }
     body.position = body.position + correction;
+    // 0x80596E50: the soft wall shove comes before the corner push and joins the correction.
+    if (softWall.pushing) {
+        const auto push = softWall.push(smoothedUp, items.pressY);
+        body.position = body.position + push;
+        correction = correction + push;
+    }
     if (chassis.cornerPush) {
         cornerPush = chassis.cornerPush;
         cornerFrames = 5;
@@ -1590,7 +1984,13 @@ void Driver::endStep() {
         body.position = body.position + push;
         correction = correction + push;
     }
-    chassis = body.collide(course, geometry, probes);
+    // 0x80594BD4 maps the last update's body walls into status +4 bits 5 and 6 before this
+    // update's body queries. 0x805B6A9C drops a wall for type 28, which no body sphere queries,
+    // and while a steep soft wall holds (dropsSteepWall).
+    const bool againstWall = chassis.wall;
+    chassis = body.collide(course, geometry, probes, items.pressY,
+                           softWall.steep ? std::optional{softWall.normal} : std::nullopt);
+    cornerPeak = std::max(cornerPeak, chassis.cornerPeak);
     // The trigger takes effect at the start of the next tick (PlayerSub_update). Falling and
     // lowering karts are already out of the race's control.
     const bool rescued = rescueState == Rescue::falling || rescueState == Rescue::lowering;
@@ -1598,14 +1998,22 @@ void Driver::endStep() {
     current.wallContact = chassis.wall;
     body.applyImpulse(chassis, current.boosting);
     const auto previous = current.position;
+    checkFallBoundary(previous, againstWall);
     const Position3 previousRight{transform[0], transform[4], transform[8]};
     updatePose();
     current.audienceZone = course.sphere(current.position, previous, 100.f, CoursePhysics::audienceMask).audienceZone;
     updateContacts(previousRight);
-    checkFallBoundary();
+    // A pressed kart's next sweeps start from this final pose and press. Unpressed, this update's
+    // query centers stand in for them, as collide() left them.
+    if (items.pressY != 1) probes = sweptProbes(geometry, transform, items.pressY);
     current.cannon = -1;
     current.afterCannon = afterCannon;
     ++age;
+    current.drifting = sliding;
+    current.hopping = hopping;
+    current.jumpPad = jump.maximum > 0;
+    current.driftAngle = manualSlip;
+    current.driftSpeed = stats.driftThreshold * stats.topSpeed < current.speed;
 }
 
 const DriverState& Driver::advance(DriverInput input) {
@@ -1614,10 +2022,11 @@ const DriverState& Driver::advance(DriverInput input) {
     return current;
 }
 
-void Driver::advanceAll(std::span<Driver* const> drivers, std::span<const DriverInput> inputs) {
+void Driver::advanceAll(std::span<Driver* const> drivers, std::span<const DriverInput> inputs,
+                        std::vector<race::KartContact>* contacts) {
     if (drivers.size() != inputs.size()) throw std::invalid_argument("Each driver needs one input");
     for (std::size_t i = 0; i < drivers.size(); ++i) {
-        if (!drivers[i] || &drivers[i]->course != &drivers.front()->course)
+        if (!drivers[i] || &drivers[i]->course.physics() != &drivers.front()->course.physics())
             throw std::invalid_argument("Drivers must share a course");
         for (std::size_t j = 0; j < i; ++j)
             if (drivers[i] == drivers[j]) throw std::invalid_argument("Duplicate driver");
@@ -1625,8 +2034,12 @@ void Driver::advanceAll(std::span<Driver* const> drivers, std::span<const Driver
     for (std::size_t i = 0; i < drivers.size(); ++i) drivers[i]->beginStep(inputs[i]);
     for (std::size_t i = 0; i < drivers.size(); ++i) {
         // A kart held above its respawn marker has no dynamics this update.
-        for (std::size_t j = i + 1; j < drivers.size(); ++j)
-            if (!drivers[i]->suspended && !drivers[j]->suspended) drivers[i]->collideKart(*drivers[j]);
+        for (std::size_t j = i + 1; j < drivers.size(); ++j) {
+            if (drivers[i]->suspended || drivers[j]->suspended || drivers[i]->ghost || drivers[j]->ghost) continue;
+            const unsigned took = drivers[i]->collideKart(*drivers[j]);
+            if (contacts && took & 1) contacts->push_back({unsigned(i), unsigned(j)});
+            if (contacts && took & 2) contacts->push_back({unsigned(j), unsigned(i)});
+        }
         drivers[i]->endStep();
     }
 }

@@ -92,6 +92,7 @@ struct Placement {
     std::string layout;
     std::array<float, 3> position{};
     std::array<float, 2> scale{1, 1};
+    float delay{};  // Ticks a menu control waits before it slides in
     struct Group {
         std::string name, panes;
         std::vector<std::pair<std::string, std::string>> animations;  // Name and file

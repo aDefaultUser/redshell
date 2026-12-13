@@ -96,6 +96,9 @@ struct CourseRoute {
     std::vector<RoutePoint> enemyPoints, itemPoints;
     std::vector<RouteGroup> enemyGroups, itemGroups, checkpointGroups;
     std::vector<Checkpoint> checkpoints;
+    // Retro Rewind music flags, one per checkpoint, when the CKPT section marks them
+    // with extra word 0x5252. Empty otherwise.
+    std::vector<std::uint8_t> checkpointMusic;
     std::vector<Respawn> respawns;
     std::vector<CourseObject> objects;
     std::vector<ObjectRoute> objectRoutes;
@@ -108,6 +111,16 @@ struct CourseRoute {
     // Keep an active area until exited, then choose the highest priority match.
     int areaAt(Vec3 position, std::uint8_t type, int active = -1) const;
 };
+
+// CourseRoute::areaAt over a copy of the areas.
+int areaAt(std::span<const CourseArea> areas, Vec3 position, std::uint8_t type, int active = -1);
+
+// Retro Rewind's check of the fall area (type 10) the course map found (803CBB60), against the
+// racer's checkpoint and last key checkpoint (RaceManager::Player +0xA and +0x27). Route 1 wants
+// the key equal to setting 2 for setting 1 = 0, different for setting 1 = 1, and nothing else.
+// Route 255 with either setting nonzero wants a checkpoint from setting 1 up to but not including
+// setting 2, wrapping when setting 2 is lower. Every other area applies.
+bool fallAreaApplies(const CourseArea& area, std::uint16_t checkpoint, std::uint8_t key);
 
 CourseRoute readRoute(std::span<const std::uint8_t> data);
 // Slot indices start at zero.

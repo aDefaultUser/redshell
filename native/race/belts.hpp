@@ -6,6 +6,8 @@
 #include <span>
 #include <vector>
 
+#include "floor_contacts.hpp"
+
 namespace native::course {
 
 using Position3 = std::array<float, 3>;
@@ -42,14 +44,6 @@ private:
     std::vector<Curve> curves;  // KMP order; the first one wins a tie
 };
 
-// PlayerSub+0x40 to +0x50, summed by 0x805980D8 for the body and each wheel with a floor contact.
-struct BeltContacts {
-    unsigned floors{}, belts{};
-    Position3 sum{};
-    bool beltFloor{};  // KartCollide+0x2c bit 15: a floor contact also touched type 21
-    void add(bool touchedBelt, const std::optional<Position3>& velocity);
-};
-
 // What PlayerSub_updateMovingRoad reads from the kart besides the contacts.
 struct MovingRoadState {
     Position3 direction{};  // KartMove+0x68
@@ -67,6 +61,6 @@ struct MovingRoadState {
 // by 0.7 on the ground, by 1 for the first 20 updates in the air and by 0.9 after. On a belt the
 // velocity sum over all floor contacts sets a target, which may be projected onto the drive
 // direction, and the eased velocity moves 0.2 of the way toward it. Returns the new dynamics +0xB0.
-Position3 updateMovingRoad(Position3& eased, const BeltContacts&, const MovingRoadState&);
+Position3 updateMovingRoad(Position3& eased, const FloorContacts&, const MovingRoadState&);
 
 }  // namespace native::course

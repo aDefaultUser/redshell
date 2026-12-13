@@ -1,5 +1,6 @@
 #include "single_scene.hpp"
 #include "mod_settings_view.hpp"
+#include "race/course_assets.hpp"
 #include "subframes/subframes.hpp"
 
 namespace native::menu {
@@ -12,11 +13,14 @@ SingleScene::SingleScene(const std::filesystem::path& files, const std::filesyst
       driverFooter(retro,normal,extension,archive,SingleFooter::Page::characters),
       classes(retro,normal,archive),drivers(retro,normal,archive,u"Player",mod),preview(files,mod),
       karts(retro,normal,archive),info(retro,normal,extension,archive),cups(retro,normal,extension,archive),
+      series(retro,normal,archive),
       modeVideo(MoviePage::single,files,mod),classVideo(MoviePage::engineClass,files,mod),
       transmissionVideo(MoviePage::transmission,files,mod),driftVideo(MoviePage::drift,files,mod),
-      cupVideo(MoviePage::cup,files,mod) {
+      cupVideo(MoviePage::cup,files,mod),versusVideo(MoviePage::versus,files,mod),
+      battleVideo(MoviePage::battle,files,mod) {
     if(retro) settings.emplace(normal,archive.at("message/Menu.bmg"));
     for(const auto& [name,texture]:drivers.portraits()) renderer.setImage(name,texture);
+    for(const auto& arena:course::battleArenas(files,mod)) stages.push_back(arena.name);
 }
 
 void SingleScene::model(const Display& display) {
@@ -90,6 +94,46 @@ void SingleScene::draw(const Display& display, DrawList& layers) {
         const auto& flow=display.trial.value();
         if(flow.page!=port::trial::Page::ghosts) drawPreview(display);
         cups.drawTrial(layers,flow,display.ghostMs);
+        return submit();
+    }
+    if(display.page==Screen::versusSelect || display.page==Screen::battleGame) {
+        const bool battle=display.page==Screen::battleGame;
+        playMovie(battle ? battleVideo : versusVideo,frame);
+        modeFooter.header(layers,frame,series.heading(battle));
+        modeFooter.back(layers,frame);
+        series.select(layers,frame,display.select.value(),battle);
+        return submit();
+    }
+    // The rules pages show no Back control (drive-5 rules frames).
+    if(display.page==Screen::seriesRules || display.page==Screen::battleRules) {
+        modeFooter.header(layers,frame,series.rulesHeading());
+        if(display.seriesRules) series.versusRules(layers,frame,*display.seriesRules);
+        else series.battleRules(layers,frame,display.battleRules.value());
+        return submit();
+    }
+    if(display.page==Screen::teams) {
+        modeFooter.header(layers,frame,u"");
+        modeFooter.back(layers,frame);
+        series.teams(layers,display.teams.value(),display.teamColors);
+        return submit();
+    }
+    if(display.page==Screen::seriesCourse) {
+        drawPreview(display);
+        cups.drawTrial(layers,display.trial.value(),0);
+        return submit();
+    }
+    if(display.page==Screen::battleGroup || display.page==Screen::battleStage) {
+        drawPreview(display);
+        modeFooter.header(layers,frame,series.stageHeading());
+        modeFooter.back(layers,frame);
+        if(display.battleGroup) {
+            series.groups(layers,*display.battleGroup,stages,
+                          {display.seriesRound,display.teamColors,display.battleTarget,display.seriesPoints,
+                           display.battleWins});
+        } else {
+            series.stages(layers,display.trial.value(),stages,display.firstStage);
+            cups.dialog(layers,*display.trial);
+        }
         return submit();
     }
     if(display.page==Screen::cups) {

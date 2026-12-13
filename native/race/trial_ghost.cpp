@@ -94,7 +94,12 @@ course::DriverInput GhostInput::at(unsigned gridTick, bool racing, bool mirror) 
     course::DriverInput input;
     if (attempt) {
         const auto index = std::size_t(gridTick) - firstInputTick;
-        if (gridTick >= firstInputTick && index < attempt->frames.size()) input = attempt->frames[index].controls;
+        if (gridTick >= firstInputTick && index < attempt->frames.size()) {
+            input = attempt->frames[index].controls;
+        } else if (gridTick >= firstInputTick && !attempt->frames.empty()) {
+            // Past the finish the player still steers neutral through its own device's filter.
+            input.wheel = attempt->frames.back().controls.wheel;
+        }
         input.racing = racing;
         return input;
     }
@@ -105,6 +110,7 @@ course::DriverInput GhostInput::at(unsigned gridTick, bool racing, bool mirror) 
     input.accelerate = frame.held(rkg::kAccelerate);
     input.brake = frame.held(rkg::kBrake);
     input.drift = frame.held(rkg::kDrift);
+    input.brakeDrift = frame.held(rkg::kBrakeDrift);
     input.steering = float(int(frame.horizontal) - 7) / 7.f;
     input.vertical = float(int(frame.vertical) - 7) / 7.f;
     input.trick = course::Trick::mirrored(std::uint8_t(frame.trick), mirror);

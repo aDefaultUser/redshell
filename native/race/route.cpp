@@ -48,6 +48,8 @@ struct Reader {
     Vec3 vec() { return {number(), number(), number()}; }
 };
 
+constexpr uint16_t checkpointMusicMark = 0x5252;
+
 void section(CourseRoute& route, Reader in, uint32_t version) {
     const auto tag = in.tag();
     if (tag == "KTPT" && version < 1831) {
@@ -140,6 +142,11 @@ void section(CourseRoute& route, Reader in, uint32_t version) {
         }
     }
     if (tag == "POTI" && totalPoints != extra) invalid("object route point count mismatch");
+    // The flag bytes follow the gate records. A section too short to hold them has none.
+    if (tag == "CKPT" && extra == checkpointMusicMark && in.bytes.size() >= count) {
+        const auto flags = in.take(count);
+        route.checkpointMusic.assign(flags.begin(), flags.end());
+    }
 }
 
 void checkGroups(const std::vector<RouteGroup>& groups, std::size_t points) {
@@ -279,6 +286,10 @@ bool CourseArea::contains(Vec3 point) const {
 }
 
 int CourseRoute::areaAt(Vec3 position, uint8_t type, int active) const {
+    return race::areaAt(areas, position, type, active);
+}
+
+int areaAt(std::span<const CourseArea> areas, Vec3 position, uint8_t type, int active) {
     if (active >= 0 && static_cast<std::size_t>(active) < areas.size() && areas[active].type == type &&
         areas[active].contains(position))
         return active;
@@ -288,6 +299,14 @@ int CourseRoute::areaAt(Vec3 position, uint8_t type, int active) const {
         if (areas[i].contains(position)) best = static_cast<int>(i);
     }
     return best;
+}
+
+bool fallAreaApplies(const CourseArea& area, uint16_t checkpoint, uint8_t key) {
+    const unsigned first = area.setting1, end = area.setting2;
+    if (area.route == 1) return (first == 0 && key == end) || (first == 1 && key != end);
+    if (area.route != 255 || (!first && !end)) return true;
+    if (first <= end) return first <= checkpoint && checkpoint < end;
+    return checkpoint >= first || checkpoint < end;
 }
 
 }  // namespace native::race

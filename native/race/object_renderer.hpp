@@ -36,6 +36,10 @@ public:
     // course pass. Fractional frames blend neighbouring object states. GL
     // state is restored and destination alpha is preserved.
     void draw(const RaceFrame& frame);
+    // Draw the blended parts of item objects that draw() leaves out, after the racers so that a
+    // kart behind an effect cannot cover it. Translucent parts that write depth without blending
+    // stay in draw(). Nothing is bound when no item has blended parts.
+    void drawItemEffects(const RaceFrame& frame);
     // Objects and materials left out because their data is not drawable, as
     // "name: reason". Course data errors outside the object resources throw.
     const std::vector<std::string>& diagnostics() const;

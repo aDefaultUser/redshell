@@ -27,7 +27,8 @@ inline EngineClass engineClass(const Selection& selection, bool retro, float sta
     const unsigned engine = hundred ? 1 : menuClass;
     constexpr std::array<float, 3> multipliers{3, 5.f / 3, 1};
     const float multiplier = hundred ? 1 : multipliers[menuClass];
-    return {engine, {performance[engine], multiplier * stageFactor, !hundred && menuClass < 2},
+    return {engine,
+            {performance[engine], multiplier * stageFactor, !hundred && menuClass < 2, selection.trial != Trial::none},
             hundred ? 100 : std::array{500u, 200u, 150u}[menuClass]};
 }
 

@@ -17,6 +17,7 @@ struct KinokoCollision {
     std::span<const std::uint8_t> kcl;
     Position3 position{}, rotationDegrees{}, scale{1, 1, 1};
     std::array<std::int16_t, 8> settings{};
+    std::uint16_t row{0xffff};  // course route object, for its presence
 };
 
 bool isKinoko(std::uint16_t objectId);
@@ -30,10 +31,14 @@ struct ObjectFrame {
     std::array<float, 12> matrix{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}, inverse{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
 
     static std::array<float, 12> makeRT(const Position3& radians, const Position3& position);
+    // EGG::Matrix34f::calcRPY (0x8022FB04): the radians makeRT would rebuild the rotation from.
+    static Position3 calcRPY(const std::array<float, 12>& matrix);
     static std::array<float, 12> invert(const std::array<float, 12>&);
     static ObjectFrame make(const Position3& radians, const Position3& position);
     Position3 toLocal(const Position3&) const;
     Position3 rotate(const Position3&) const;
+    // EGG::Matrix34f::multVector33 (0x8059A4F8): x' = (m00 x + m01 y) + m02 z, each step rounded.
+    static Position3 multVector33(const std::array<float, 12>&, const Position3&);
 };
 
 // One mushroom's pose after a number of object updates. The collision matrix is EGG makeRT of

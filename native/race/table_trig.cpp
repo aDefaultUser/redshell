@@ -40,6 +40,22 @@ Cell cell(float index) {
     return {rows()[whole & 255], x - float(whole)};
 }
 
+// Arctangent from 0 to 1 in 32 steps, in indices, and the step to the next row. Every row
+// matches the supplied PAL table (0x80274148).
+struct Slope {
+    float angle, step;
+};
+
+const std::array<Slope, 33>& slopes() {
+    static const auto table = [] {
+        std::array<Slope, 33> result{};
+        const auto at = [](unsigned i) { return std::atan(i / 32.) * (128 / std::numbers::pi); };
+        for (unsigned i = 0; i < result.size(); ++i) result[i] = {float(at(i)), float(at(i + 1) - at(i))};
+        return result;
+    }();
+    return table;
+}
+
 }  // namespace
 
 float sinIndex(float index) {
@@ -57,6 +73,36 @@ std::array<float, 2> sinCosIndex(float index) {
     const auto [row, fraction] = cell(index);
     const float sine = std::fma(fraction, row.sineStep, row.sine);
     return {index < 0 ? -sine : sine, std::fma(fraction, row.cosineStep, row.cosine)};
+}
+
+// The octant's offset plus or minus the arctangent of the smaller magnitude over the larger. The
+// ratio times 32 is stored as a truncated halfword, which picks the row.
+float atan2Index(float y, float x) {
+    if (x == 0 && y == 0) return 0;
+    float offset = 0, small, large;
+    bool subtract;
+    if (x >= 0) {
+        if (y >= 0) {
+            if (x >= y) small = y, large = x, subtract = false;
+            else small = x, large = y, offset = 64, subtract = true;
+        } else if (x >= -y) {
+            small = -y, large = x, subtract = true;
+        } else {
+            small = x, large = -y, offset = -64, subtract = false;
+        }
+    } else if (y >= 0) {
+        if (-x >= y) small = y, large = -x, offset = 128, subtract = true;
+        else small = -x, large = y, offset = 64, subtract = false;
+    } else if (-x >= -y) {
+        small = -y, large = -x, offset = -128, subtract = false;
+    } else {
+        small = -x, large = -y, offset = -64, subtract = true;
+    }
+    const float phase = small / large * 32;
+    const auto whole = static_cast<std::uint16_t>(phase);
+    const auto& row = slopes()[whole];
+    const float angle = row.angle + (phase - float(whole)) * row.step;
+    return subtract ? offset - angle : offset + angle;
 }
 
 }  // namespace native::course::trig

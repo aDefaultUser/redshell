@@ -210,6 +210,7 @@ void LapTracker::relocate(Vec3 position) {
 
 void LapTracker::place(Vec3 position, bool initial) {
     wrongWay_ = false;
+    entered_ = -1;
     previous_ = position;
     const auto found = locate(position, true);
     if (found.id < 0) return;
@@ -256,11 +257,14 @@ void LapTracker::endLap(Vec3 position) {
 void LapTracker::update(Vec3 position) { update(position, position - previous_); }
 
 void LapTracker::update(Vec3 position, Vec3 forward) {
+    entered_ = -1;
     if (finished()) return;
     const auto found = locate(position, false);
     if (found.id >= 0) {
         const auto& gate = gates_[found.id];
         if (found.id != state_.checkpoint) {
+            if (gates_[state_.checkpoint].passage(state_.checkpoint).leadsTo(static_cast<Index>(found.id)))
+                entered_ = found.id;
             port::checkpoint::Crossing crossing{state_, gates_[state_.checkpoint].passage(state_.checkpoint),
                                                 gate.passage(static_cast<Index>(found.id)), finalKey_};
             crossing.update(gate.path, found.fraction, false, [&](auto&) { endLap(position); });
@@ -277,6 +281,7 @@ void LapTracker::update(Vec3 position, Vec3 forward) {
 }
 
 void LapTracker::hold() {
+    entered_ = -1;
     if (!finished()) ++frames_;
 }
 

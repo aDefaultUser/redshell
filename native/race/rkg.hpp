@@ -70,7 +70,9 @@ enum Button : std::uint8_t {
     kBrake = 0x02,
     kItem = 0x04,
     kDrift = 0x08,
-    // 0x10 and 0x20 occur in the supplied data but their meaning is unknown.
+    // Retro Rewind's dedicated brake drift (803C9060). 0x20 occurs in the supplied data but its
+    // meaning is unknown.
+    kBrakeDrift = 0x10,
     kUnknownButtons = 0xF0,
 };
 

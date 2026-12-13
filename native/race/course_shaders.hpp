@@ -10,7 +10,7 @@ layout(location=10) in vec4 pigment[2];
 layout(location=12) in uint bone;
 layout(std430,binding=0) readonly buffer Palette { vec4 rowsOfBones[]; };
 layout(location=3) uniform vec4 projection;
-layout(location=4) uniform vec3 mapping[16];
+layout(location=4) uniform vec4 mapping[16];
 layout(location=20) uniform int sources[8];
 layout(location=28) uniform vec3 sun;
 layout(location=29) uniform vec3 sunlight;
@@ -57,10 +57,11 @@ void main() {
         if(source==8) v=vec3(unit(normal).xy,1.);
         else if(source==9) v=point;
         else if(source==10) v=vec3(n.xy,1.);
+        else if(source==11) v=n;
         else v=vec3(coords[source],1.);
         precise vec2 pair;
-        pair.x = transform(v,vec4(mapping[i*2],0));
-        pair.y = transform(v,vec4(mapping[i*2+1],0));
+        pair.x = transform(v,mapping[i*2]);
+        pair.y = transform(v,mapping[i*2+1]);
         uv[i] = vec3(pair, source==9 ? -v.z : 1.);
     }
 }

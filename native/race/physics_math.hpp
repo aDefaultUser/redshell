@@ -76,13 +76,16 @@ inline std::array<float, 2> sinCosIndex(float phase) {
     return {phase < 0 ? -sine : sine, mix(std::cos(start), std::cos(end))};
 }
 
-// The angle between two vectors in degrees from the game's 32-step arctangent table.
+// The angle between two vectors in degrees from the game's 32-step arctangent table. Like
+// Atan2FIdx it is odd in the cross product's length, which the inverse root overflows to
+// -infinity when the squared length is denormal.
 inline float separationAngle(Position3 from, Position3 to) {
     const Position3 side{from[1] * to[2] - from[2] * to[1], from[2] * to[0] - from[0] * to[2],
                         from[0] * to[1] - from[1] * to[0]};
-    const float y = root(dot(side, side));
+    const float length = root(dot(side, side));
     const float x = dot(from, to);
-    if (y == 0 && x == 0) return 0;
+    if (length == 0 && x == 0) return 0;
+    const float y = std::abs(length);
     const float ratio = std::min(y, std::abs(x)) / std::max(y, std::abs(x));
     const float phase = ratio * 32;
     const float index = std::floor(phase);
@@ -91,6 +94,7 @@ inline float separationAngle(Position3 from, Position3 to) {
     const float angle = float(a) + (phase - index) * float(b - a);
     float units = y > std::abs(x) ? 64 - angle : angle;
     if (x < 0) units = 128 - units;
+    if (length < 0) units = -units;
     return (units * float(std::numbers::pi / 128)) * float(180 / std::numbers::pi);
 }
 

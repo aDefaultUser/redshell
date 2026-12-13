@@ -44,6 +44,9 @@ struct Sampler {
     float bias{};
     float scaleS{1}, scaleT{1}, rotation{}, translateS{}, translateT{};
     unsigned mapping{}, uvSet{};
+    // The camera and light an environment mapping refers to. Values from 32
+    // and 128 respectively name none.
+    unsigned cameraRef{}, lightRef{};
     // Texture matrix convention (0 Maya, 2 3ds Max) and the flags for scale
     // one (2), rotation zero (4) and translation zero (8) that select its form.
     unsigned matrixMode{}, srtFlags{};
@@ -84,4 +87,9 @@ Models loadCourseModels(const Archive& archive);
 void animate(Model& model, float tick);
 // Two rows, three columns. Apply to (u,v,1), or after the camera mapping.
 std::array<float, 6> textureMatrix(const Sampler& sampler);
+// Light environment mapping (mode 3), from the light's position as lighting
+// sees it and the row-major world-to-camera matrix. Two rows, four columns.
+// Apply to (x,y,z,1) of the unit camera-space normal.
+std::array<float, 8> lightTextureMatrix(const Sampler& sampler, const std::array<float, 3>& light,
+                                        const std::array<float, 12>& view);
 }  // namespace native::course

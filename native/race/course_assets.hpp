@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "archive.hpp"
 
@@ -37,5 +38,23 @@ CourseSelection selectGrandPrix(const std::filesystem::path& filesDir, const std
                                 unsigned cup = 0, unsigned race = 0, unsigned variant = 0);
 CourseAssets loadGrandPrix(const std::filesystem::path& filesDir, const std::filesystem::path& modDir = {},
                            unsigned cup = 0, unsigned race = 0, unsigned variant = 0);
+
+// Whether Retro Rewind's course pack enables ultra mini-turbos: ConfigRT.pul byte 0x46, in its
+// INFO section. False for PAL (an empty mod directory).
+bool ultraMiniTurbos(const std::filesystem::path& modDir);
+
+// Battle arenas by zero-based menu index: PAL's ten disc stages (Wii, then retro), or Retro
+// Rewind's ConfigBT.pul entries, four per cup, from BT/Tracks. courseId is the battle slot 32 to
+// 41 that rules, music and objects use; cup and race give the index within the stage group.
+unsigned battleArenaCount(const std::filesystem::path& filesDir, const std::filesystem::path& modDir = {});
+// Every arena of the stage list, reading the list once.
+std::vector<CourseSelection> battleArenas(const std::filesystem::path& filesDir, const std::filesystem::path& modDir = {});
+CourseSelection selectBattle(const std::filesystem::path& filesDir, const std::filesystem::path& modDir,
+                             unsigned arena);
+CourseAssets loadBattle(const std::filesystem::path& filesDir, const std::filesystem::path& modDir, unsigned arena);
+
+// The archive and shared race files of a selection.
+CourseAssets loadCourse(const std::filesystem::path& filesDir, const std::filesystem::path& modDir,
+                        CourseSelection selection);
 
 }  // namespace native::course

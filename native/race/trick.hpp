@@ -20,6 +20,7 @@ public:
         bool grounded{};     // status +4 bit 18
         bool rampBoost{};    // status +4 bit 31, the boost ramp timer
         bool rampContact{};  // collision +0x2C bit 4, the last contact pass touched a boost ramp
+        bool damaged{};      // status +8 bit 0, a KartAction
     };
     struct Landing {
         unsigned boost{};                   // slot 4 duration, 0 without a trick
@@ -43,6 +44,9 @@ public:
     bool holdsDirection(const Air& air) const { return active || (rampWindow && air.rampBoost && !air.grounded); }
     // 0x80575D7C, after the direction update. True if a trick started.
     bool tryStart(float cappedSpeedRatio, int rampType);
+    // 0x805766B8 from an accepted KartAction: a trick ends without its landing boost. Returns the
+    // spin to decay from the body, if one was turning.
+    std::optional<Orientation> end();
     // 0x80576230: lift the drive direction about the smoothed up and drive cross product.
     // Empty for an elevation above the mode's cap. The caller skips this on a jump pad.
     static std::optional<Position3> lift(Position3 drive, Position3 projected, Position3 smoothedUp,
@@ -53,6 +57,8 @@ public:
     unsigned trickMode() const { return mode; }
     std::uint8_t trickDirection() const { return direction; }
     bool trickable() const { return trickableFlag; }
+    // Trick+0x3A: this flight opened its trick window on a boost ramp. Ground other than a ramp closes it.
+    bool rampWindowOpen() const { return rampWindow; }
     std::int16_t buffered() const { return buffer; }
     std::int16_t minimumAirtime() const { return airLeft; }
     // Status +0xA6: positive for three updates after trickable ground, also through the air.

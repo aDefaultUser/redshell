@@ -29,8 +29,10 @@ public:
     void clearRamp() { ramp = false; }
     bool touched() const { return ramp; }
     // Once per move update, first thing (0x80574340).
-    void update(const CoursePhysics&, Kart);
+    void update(const CourseQuery&, Kart);
     bool flying() const { return flight; }  // status +8 bit 10
+    // The flight's last wall probe placed the kart (status +8 bit 14), which skips the body query.
+    bool holding() const { return flight && held; }
     // The last wall probe touched only type 28, so wheel contacts do not end the flight (+C bit 23).
     bool wallOnly() const { return onlyHalfPipeWall; }
     // 0x805758E4: ends a flight, returning whether one was active. The caller turns the drive
@@ -39,8 +41,8 @@ public:
     bool end();
 
 private:
-    void probe(const CoursePhysics&, Kart&, bool onRamp);
-    bool ramp{}, rampBefore{}, flight{}, onlyHalfPipeWall{};
+    void probe(const CourseQuery&, Kart&, bool onRamp);
+    bool ramp{}, rampBefore{}, flight{}, onlyHalfPipeWall{}, held{};
     int cooldown{};          // zipper +0x12
     Orientation attitude{};  // zipper +0x54: the takeoff rotation from local velocity to forward
     Position3 anchor{};      // zipper +0x64: where the last wall probe placed the kart

@@ -247,6 +247,14 @@ void MenuScene::draw(const Display& display) {
     case Screen::drift:
     case Screen::cups:
     case Screen::trial:
+    case Screen::seriesRules:
+    case Screen::seriesCourse:
+    case Screen::battleGame:
+    case Screen::battleRules:
+    case Screen::battleStage:
+    case Screen::versusSelect:
+    case Screen::teams:
+    case Screen::battleGroup:
     case Screen::drivers:
     case Screen::modes:
     case Screen::classes:return scene.raceMenus->draw(display,out);

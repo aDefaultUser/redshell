@@ -1,9 +1,11 @@
 #include "course_platforms.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <numbers>
 
+#include "kinoko.hpp"
 #include "table_trig.hpp"
 
 namespace native::course {
@@ -71,21 +73,16 @@ std::string Platform::collisionFile() const {
     return {};
 }
 
-// The route rotation applied Z * Y * X as by makeRT, for an offset in object axes.
+// The offset in object axes turned by the unscaled makeRT of the route rotation (0x80821640) with
+// multVector33, then added to the placement (0x8081A414, 0x807FE7EC).
 Position3 Platform::offset(float cosineA, float cosineB, Position3 axisA) const {
     const float amplitudeA = float(setting[2]), amplitudeB = float(setting[5]);
     constexpr Position3 axisB{0, 1, 0};
     Position3 v{};
     for (unsigned i = 0; i < 3; ++i) v[i] = axisA[i] * cosineA * amplitudeA + axisB[i] * cosineB * amplitudeB;
-    std::array<float, 3> sine{}, cosine{};
-    for (unsigned i = 0; i < 3; ++i) {
-        const float angle = rotation[i] * (std::numbers::pi_v<float> / 180);
-        sine[i] = std::sin(angle);
-        cosine[i] = std::cos(angle);
-    }
-    v = {v[0], cosine[0] * v[1] - sine[0] * v[2], sine[0] * v[1] + cosine[0] * v[2]};
-    v = {cosine[1] * v[0] + sine[1] * v[2], v[1], cosine[1] * v[2] - sine[1] * v[0]};
-    v = {cosine[2] * v[0] - sine[2] * v[1], sine[2] * v[0] + cosine[2] * v[1], v[2]};
+    constexpr float degree = std::numbers::pi_v<float> / 180;  // 0x3C8EFA35, as Obj_construct uses
+    const Position3 radians{rotation[0] * degree, rotation[1] * degree, rotation[2] * degree};
+    v = ObjectFrame::multVector33(ObjectFrame::makeRT(radians, {}), v);
     return {start[0] + v[0], start[1] + v[1], start[2] + v[2]};
 }
 
@@ -107,6 +104,13 @@ Position3 Platform::position(const ObjectClock& clock) const {
         return offset(cosRadians(rateA * phaseA), cosRadians(rateB * phaseB), {1, 0, 0});
     }
     return start;
+}
+
+Position3 Platform::movement(const ObjectClock& clock) const {
+    if (type == Kind::twistedWay) return {};
+    const ObjectClock before{clock.updates ? clock.updates - 1 : 0, std::max(0, clock.raceTimer - 1)};
+    const auto now = position(clock), then = position(before);
+    return {now[0] - then[0], now[1] - then[1], now[2] - then[2]};
 }
 
 // Joint k + 2 sits at p = -1 + (k + 1) / 10. The bone update reads the private counter before

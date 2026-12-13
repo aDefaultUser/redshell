@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 #include "physics_math.hpp"
+#include "soft_wall.hpp"
 
 namespace native::course {
 using namespace math;
@@ -82,6 +83,15 @@ Orientation slerp(Orientation a, Orientation b, float t) {
     if (cosine < 0) second = -second;
     return {first * a.x + second * b.x, first * a.y + second * b.y, first * a.z + second * b.z,
             first * a.w + second * b.w};
+}
+
+Orientation Orientation::fromRollPitchYaw(float roll, float pitch, float yaw) {
+    const auto sinCos = [](float angle) { return sinCosIndex(angle * 40.7436637878418f); };
+    const auto [sz, cz] = sinCos(.5f * yaw);
+    const auto [sy, cy] = sinCos(.5f * pitch);
+    const auto [sx, cx] = sinCos(.5f * roll);
+    const float czcy = cz * cy, szsy = sz * sy, czsy = cz * sy, szcy = sz * cy;
+    return {czcy * sx - szsy * cx, czsy * cx + szcy * sx, szcy * cx - czsy * sx, czcy * cx + szsy * sx};
 }
 
 Orientation Orientation::operator*(Orientation b) const {
@@ -195,10 +205,31 @@ void RigidBody::integrate(float maxSpeed) {
     stunt = {};
 }
 
-BodyProbes RigidBody::centers(const KartGeometry& geometry) const {
+Position3 pressedCenter(const BodySphere& sphere, float pressY) {
+    auto center = sphere.center;
+    if (pressY == 1) return center;
+    center[1] = center[1] * pressY + (pressY < 1 ? (1 - pressY) * sphere.radius : 0.f);
+    return center;
+}
+
+Position3 sweptCenter(const BodySphere& sphere, float pressY) {
+    auto center = sphere.center;
+    if (pressY == 1) return center;
+    center[1] = pressY < 1 ? center[1] + (1 - pressY) * sphere.radius : center[1] * pressY;
+    return center;
+}
+
+BodyProbes sweptProbes(const KartGeometry& geometry, const Transform3& pose, float pressY) {
     BodyProbes result{};
     for (unsigned i = 0; i < geometry.bodyCount; ++i)
-        result[i] = position + orientation.rotate(geometry.body[i].center);
+        result[i] = localToWorld(pose, sweptCenter(geometry.body[i], pressY));
+    return result;
+}
+
+BodyProbes RigidBody::centers(const KartGeometry& geometry, float pressY) const {
+    BodyProbes result{};
+    for (unsigned i = 0; i < geometry.bodyCount; ++i)
+        result[i] = position + orientation.rotate(pressedCenter(geometry.body[i], pressY));
     return result;
 }
 
@@ -207,6 +238,7 @@ void SurfaceFlags::add(const GroundContact& hit, bool wheel) {
     floor = true;
     if (wheel && (hit.types & 1u << 6)) panel = true;
     ramp = ramp || hit.ramp;
+    wheelRamp = wheelRamp || (wheel && hit.ramp);
     rampVariant = hit.ramp ? int(hit.ramp.variant()) : -1;
     if (hit.halfPipe && hit.halfPipe.variant() == 1) panel = true;
     if (hit.jumpPad) {
@@ -215,24 +247,33 @@ void SurfaceFlags::add(const GroundContact& hit, bool wheel) {
     }
 }
 
-BodyContact RigidBody::collide(const CoursePhysics& course, const KartGeometry& geometry, BodyProbes& previous) {
+BodyContact RigidBody::collide(const CourseQuery& course, const KartGeometry& geometry, BodyProbes& previous,
+                               float pressY, std::optional<Position3> steepNormal) {
     BodyContact contact;
     Position3 low{}, high{};
     unsigned count = 0;
     float floorDepth = 0;
     for (unsigned i = 0; i < geometry.bodyCount; ++i) {
         const auto& sphere = geometry.body[i];
-        const auto offset = orientation.rotate(sphere.center);
+        const auto offset = orientation.rotate(pressedCenter(sphere, pressY));
         const auto center = position + offset;
         const auto mask = sphere.wallsOnly ? 0x4a109000u : 0xeafabdffu;
         const auto soft = sphere.wallsOnly ? SoftWalls::setApart : SoftWalls::counted;
         const auto hit = course.sphere(center, previous[i], sphere.radius, mask, soft);
-        if (!hit) {
+        // A query that met only soft walls it sets apart still hits, with no types (805B6724).
+        if ((!hit && !hit.softWall) || dropsSteepWall(steepNormal, hit)) {
             previous[i] = center;
             continue;
         }
+        contact.touched = true;
+        if ((hit.types & 0x4010b000u) && hit.bodyWall) {
+            if (hit.bodyWall.attribute & 0x8000) contact.soft = true;
+            contact.cornerPeak = std::max(contact.cornerPeak, hit.cornerStrength);
+        }
         // Each hitbox overwrites the index (KartCollide::processBody), so the last one wins.
         if (hit.cannonVariant >= 0) contact.cannon = hit.cannonVariant;
+        // The spheres share one collision info, so their water flags accumulate.
+        contact.water |= waterFlags(hit.waterVariant);
         for (unsigned axis = 0; axis < 3; ++axis) {
             low[axis] = std::min(low[axis], hit.displacement[axis]);
             high[axis] = std::max(high[axis], hit.displacement[axis]);
@@ -249,14 +290,15 @@ BodyContact RigidBody::collide(const CoursePhysics& course, const KartGeometry& 
                 if (side) contact.cornerPush = std::copysign(hit.cornerStrength, -side);
             }
             contact.wall = true;
+            if (!(hit.types & 1u << 28) || (hit.types & 0x4010d000u)) contact.sideWall = true;
             contact.wallAttribute = hit.wallAttribute;
             contact.wallNormal = contact.wallNormal + hit.wallNormal;
         }
         contact.types |= hit.types;
         contact.surfaces.add(hit, false);
-        if (hit.belt && hit.beltDepth > contact.beltDepth) {
-            contact.beltDepth = hit.beltDepth;
-            contact.belt = hit.belt;
+        if (hit.movement && (!contact.movement || hit.movementDepth > contact.movementDepth)) {
+            contact.movementDepth = hit.movementDepth;
+            contact.movement = hit.movement;
         }
         if (hit.types & CoursePhysics::floorMask) {
             contact.floor = true;
@@ -276,7 +318,7 @@ BodyContact RigidBody::collide(const CoursePhysics& course, const KartGeometry& 
     contact.displacement = low + high;
     position = position + contact.displacement;
     if (contact.floor) contact.displacement = {};
-    previous = centers(geometry);
+    previous = centers(geometry, pressY);
     contact.arm = contact.arm * (1.f / count);
     normalize(contact.wallNormal);
     normalize(contact.floorNormal);

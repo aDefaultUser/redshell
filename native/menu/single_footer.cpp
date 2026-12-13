@@ -51,11 +51,11 @@ void SingleFooter::help(DrawList& out, const PageFrame& frame, int choiceId) con
     if (footer_) footer_->drawCaption(out, choiceId, helpOpacity(frame, cancelOffset_));
 }
 
-void SingleFooter::header(DrawList& out, const PageFrame& frame) const {
+void SingleFooter::header(DrawList& out, const PageFrame& frame, std::u16string_view caption) const {
     auto state = frame;
     if (frame.enteringBackward) state.tick -= std::min(state.tick, unsigned(cancelOffset_));
     if (frame.backward && frame.sinceLeave >= 0) state.sinceLeave = std::max(-1, state.sinceLeave - cancelOffset_);
-    navigation_.header(out, state, caption_);
+    navigation_.header(out, state, caption);
 }
 
 void SingleFooter::back(DrawList& out, const PageFrame& frame) const {

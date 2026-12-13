@@ -40,6 +40,9 @@ public:
     explicit Camera(std::span<const std::uint8_t> kmp, float aspect = 832.f / 456);
     Camera(std::span<const std::uint8_t> kmp, const Archive& common, unsigned vehicle = 1, float aspect = 832.f / 456,
            unsigned slot = 11, unsigned count = 12);
+    // A grid pan around a given start, as a battle entrant's numbered start point.
+    Camera(std::span<const std::uint8_t> kmp, const Archive& common, unsigned vehicle, float aspect,
+           const GridSlot& start);
     ~Camera();
     Camera(Camera&&) noexcept;
     Camera& operator=(Camera&&) noexcept;

@@ -8,7 +8,9 @@
 // Offline Time Trials after the cup choice: course 0x6F, the Retro Rewind track
 // version 0x101, ghost choice 0x71 and the start dialog 0x4B. Ages count logical
 // ticks from page activation and mark the input boundaries measured on the
-// supplied PAL and Retro Rewind menus.
+// supplied PAL and Retro Rewind menus. VS races and battle stages use the same
+// course and version pages without the ghost page: their course or version
+// confirm opens the start dialog on the same tick (drive-5 versus and battle).
 namespace port::trial {
 
 using license::Input;
@@ -31,6 +33,8 @@ inline constexpr int toGhosts = 54;
 // its pages at 157. The race scene starts two ticks after this handoff, which puts
 // ghost input 0 at accept + 331 as on the recordings.
 inline constexpr int raceHandoff = 159;
+// Battle stage groups of PAL hold five stages.
+inline constexpr unsigned maxCourses = 5;
 
 enum class Page { courses, variants, ghosts };
 // Ghost list rows. Retro Rewind adds Select Ghost, which offers no other ghost offline.
@@ -40,9 +44,15 @@ enum class Action { none, focus, choose, back, open, cancel, accept, cups };
 struct Flow {
     bool retro{};
     unsigned cup{}, race{}, variant{};
+    // Rows of the course page, and the start confirm to race handoff and the end of its fade.
+    // VS and Battle set the Grand Prix cup load (cup::firstRaceIntro) for both.
+    unsigned courses = 4;
+    int handoff = raceHandoff;
+    unsigned fadeEnd = raceHandoff + 2;
+    bool versus{};  // VS or Battle: no ghost page
     // Track versions of each course and, per version bit, whether a recorded ghost exists.
-    std::array<unsigned, 4> variants{1, 1, 1, 1};
-    std::array<std::uint16_t, 4> ghosts{};
+    std::array<unsigned, maxCourses> variants{1, 1, 1, 1, 1};
+    std::array<std::uint16_t, maxCourses> ghosts{};
     Page page = Page::courses;
     int age{}, focus{}, previous = -1, sinceMove = -1, sinceClick = -1;
     int leaveIn = -1, sinceLeave = -1, sinceAccept = -1, dialogAge = -1;
@@ -59,7 +69,7 @@ struct Flow {
 
     constexpr bool hasGhost() const { return (ghosts[race] >> variant) & 1; }
     constexpr int rows() const {
-        if (page == Page::courses) return 4;
+        if (page == Page::courses) return int(courses);
         if (page == Page::variants) return int(variants[race]);
         return retro ? 4 : 3;
     }
@@ -67,15 +77,18 @@ struct Flow {
         return page != Page::ghosts || row >= int(Choice::solo) || hasGhost();
     }
     constexpr bool finished() const { return done; }
-    constexpr int section() const { return choice == Choice::watch ? watchSection : raceSection; }
-    constexpr unsigned fadeAlpha() const { return cup::transitionAlpha(sinceAccept, raceHandoff + 2); }
+    constexpr int section() const {
+        if (versus) return cup::raceSection;
+        return choice == Choice::watch ? watchSection : raceSection;
+    }
+    constexpr unsigned fadeAlpha() const { return cup::transitionAlpha(sinceAccept, fadeEnd); }
 
     Action step(Input input) {
         if (done || toCups) return Action::none;
         if (sinceMove >= 0) ++sinceMove;
         if (sinceClick >= 0) ++sinceClick;
         if (sinceLeave >= 0) ++sinceLeave;
-        if (sinceAccept >= 0 && ++sinceAccept >= raceHandoff) done = true;
+        if (sinceAccept >= 0 && ++sinceAccept >= handoff) done = true;
         if (leaveIn > 0 && --leaveIn == 0) {
             leaveIn = -1;
             if (nextPage == Page::courses && page == Page::courses) {
@@ -153,6 +166,8 @@ private:
             sinceClick = 0;
             if (variants[race] > 1)
                 leave(Page::variants, courseLeave, false);
+            else if (versus)
+                return openDialog();
             else
                 leave(Page::ghosts, toGhosts, false);
             return Action::choose;
@@ -160,12 +175,17 @@ private:
         if (page == Page::variants) {
             variant = unsigned(focus);
             sinceClick = 0;
+            if (versus) return openDialog();
             leave(Page::ghosts, toGhosts, false);
             return Action::choose;
         }
         if (focus == int(Choice::select)) return Action::none;
         choice = Choice(focus);
         sinceClick = 0;
+        return openDialog();
+    }
+
+    constexpr Action openDialog() {
         dialog = {};
         dialog.phase = cup::Phase::entering;
         dialogAge = 0;

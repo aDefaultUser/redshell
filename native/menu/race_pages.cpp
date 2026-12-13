@@ -1,11 +1,13 @@
 #include "race_pages.hpp"
 
 #include "archive.hpp"
+#include "layout_control.hpp"
 #include "menu_resources.hpp"
 #include "prompt/fonts/font.hpp"
 #include "prompt/fonts/message.hpp"
 #include "race/hud_layout.hpp"
 #include "race/hud_renderer.hpp"
+#include "series.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -25,8 +27,6 @@ using lyt::Pane;
 using Path = std::filesystem::path;
 using grand_prix::Page;
 
-// The layout root scales widescreen units to the 608-pixel display.
-constexpr float rootX = 0.7307692766f, rootY = 1.000000119f;
 // Buttons and help slide a full display width in ten ticks, two ticks after
 // the page opens. Result rows slide in one after another, five ticks apart.
 constexpr float slideWidth = 832.f, rowSlide = 812.f;
@@ -53,29 +53,6 @@ std::string lower(std::string_view text) {
 
 std::u16string widen(std::string_view text) { return {text.begin(), text.end()}; }
 
-// Affine layout transform: x' = a x + b y + x, y' = c x + d y + y.
-struct Affine {
-    float a{1}, b{}, c{}, d{1}, x{}, y{};
-    Affine operator*(const Affine& q) const {
-        return {a * q.a + b * q.c, a * q.b + b * q.d, c * q.a + d * q.c, c * q.b + d * q.d,
-                a * q.x + b * q.y + x, c * q.x + d * q.y + y};
-    }
-};
-
-Affine local(const Pane& pane) {
-    const auto [sine, cosine] = lyt::sinCos(pane.rotate[2]);
-    return {cosine * pane.scale[0], -sine * pane.scale[1], sine * pane.scale[0], cosine * pane.scale[1],
-            pane.translate[0], pane.translate[1]};
-}
-
-Vertex project(const Affine& m, float px, float py) {
-    Vertex v;
-    const float x = m.a * px + m.b * py + m.x, y = m.c * px + m.d * py + m.y;
-    v.x = ((x * rootX) * (1.f / 304) * 304.f + 304.f) * (2.f / 640) - 1;
-    v.y = ((y * rootY) * (1.f / 228) * -228.f + 228.f) * (2.f / 528) - 1;
-    return v;
-}
-
 struct Resources {
     std::map<std::string, Bytes, std::less<>> files;
     std::map<std::string, Font, std::less<>> fonts;
@@ -91,199 +68,6 @@ struct Resources {
         const auto found = files.find(lower(name));
         if (found == files.end()) throw std::out_of_range("Missing race page resource " + std::string(name));
         return found->second;
-    }
-};
-
-// A layout control with its placement and the animations of each group,
-// restricted to that group's panes.
-struct Control {
-    lyt::Placement placement;
-    Layout base;
-    std::string images;
-    std::map<std::string, lyt::Animation, std::less<>> animations;
-
-    Control(const Resources& files, const std::string& folder, std::string_view control, std::string_view variant)
-        : placement(lyt::readControl(files.at(folder + "/ctrl/" + std::string(control) + ".brctr"), variant)),
-          base(lyt::readLayout(files.at(folder + "/blyt/" + placement.layout + ".brlyt"))),
-          images(folder + "/timg/") {
-        for (const auto& group : placement.groups) {
-            const auto panes = base.groups.find(group.panes);
-            for (const auto& [name, file] : group.animations) {
-                auto animation = lyt::readAnimation(files.at(folder + "/anim/" + file));
-                if (panes != base.groups.end())
-                    std::erase_if(animation.targets, [&](const auto& t) {
-                        return std::find(panes->second.begin(), panes->second.end(), t.name) == panes->second.end();
-                    });
-                animations.emplace(group.name + "/" + name, std::move(animation));
-            }
-        }
-    }
-    void animate(Layout& state, std::string_view group, std::string_view name, float frame) const {
-        const auto found = animations.find(std::string(group) + "/" + std::string(name));
-        if (found == animations.end()) throw std::out_of_range("Missing race page animation " + std::string(name));
-        lyt::apply(found->second, frame, state);
-    }
-    // The first child of the root takes the control position. Apply animations first.
-    void place(Layout& state, float dx, float dy = 0) const {
-        placeAt(state, placement.position[0] + dx, placement.position[1] + dy);
-    }
-    void placeAt(Layout& state, float x, float y) const {
-        auto& anchor = state.panes.at(state.panes.front().children.at(0));
-        anchor.translate = {x, y, placement.position[2]};
-        anchor.scale = {anchor.scale[0] * placement.scale[0], anchor.scale[1] * placement.scale[1]};
-    }
-};
-
-using Rect = std::array<float, 4>;  // Left, top, right, bottom
-
-Rect rect(const Pane& p) {
-    const float w = p.size[0], h = p.size[1];
-    const float left = -0.5f * float(p.origin % 3) * w, top = 0.5f * float(p.origin / 3) * h;
-    return {left, top, left + w, top - h};
-}
-
-// The button frame panes show only outside the face, which hides them where
-// the two overlap, so their face area is cut out. The panes are unscaled siblings.
-constexpr std::array<std::string_view, 3> framePanes{"shadow", "fuchi_black", "fuchi_pattern"};
-
-class Emitter {
-public:
-    Emitter(const Resources& files, std::vector<Quad>& out) : files(files), out(out) {}
-    std::map<std::string, std::string, std::less<>> images;
-
-    void layout(const Layout& state, const std::string& folder) {
-        prefix = folder;
-        face.reset();
-        if (const int base = state.find("color_base"); base >= 0) {
-            const auto& p = state.panes[base];
-            const auto r = rect(p);
-            face = Rect{r[0] + p.translate[0], r[1] + p.translate[1], r[2] + p.translate[0], r[3] + p.translate[1]};
-        }
-        pane(state, 0, Affine{}, 1.f, false);
-    }
-
-private:
-    const Resources& files;
-    std::vector<Quad>& out;
-    std::string prefix;
-    std::optional<Rect> face;
-
-    void pane(const Layout& state, int index, const Affine& parent, float parentAlpha, bool influenced) {
-        const auto& p = state.panes[index];
-        if (!p.visible()) return;
-        const Affine global = parent * local(p);
-        const auto alpha = std::uint8_t(influenced ? p.alpha * parentAlpha : p.alpha);
-        if (p.kind == Pane::Kind::picture) picture(state, p, global, alpha);
-        if (p.kind == Pane::Kind::text) text(state, p, global, alpha);
-        const bool passAlpha = p.influencedAlpha() && p.alpha != 255;
-        const float childAlpha = passAlpha ? parentAlpha * p.alpha * (1.f / 255.f) : parentAlpha;
-        for (int child : p.children) pane(state, child, global, childAlpha, influenced || passAlpha);
-    }
-
-    static Wrap wrap(unsigned mode) { return mode == 1 ? Wrap::repeat : mode == 2 ? Wrap::mirror : Wrap::clamp; }
-
-    void picture(const Layout& state, const Pane& p, const Affine& m, std::uint8_t alpha) {
-        const auto& material = state.materials.at(p.material);
-        Quad q;
-        const auto image = images.find(p.name);
-        q.image = image != images.end() ? image->second : prefix + material.texture;
-        q.low = material.registers[0];
-        q.high = material.registers[1];
-        q.wrapU = wrap(material.wrapS);
-        q.wrapV = wrap(material.wrapT);
-        const auto whole = rect(p);
-        const auto [l, t, r, b] = whole;
-        // Bilinear UV and color at a point of the pane, from layout corners TL TR BL BR.
-        auto vertex = [&](float x, float y) {
-            const float s = (x - l) / (r - l), u = (t - y) / (t - b);
-            Vertex v = project(m, x, y);
-            auto mix = [&](float a, float b2, float c, float d) {
-                return std::lerp(std::lerp(a, b2, s), std::lerp(c, d, s), u);
-            };
-            v.u = mix(p.uv[0][0], p.uv[1][0], p.uv[2][0], p.uv[3][0]);
-            v.v = mix(p.uv[0][1], p.uv[1][1], p.uv[2][1], p.uv[3][1]);
-            for (int k = 0; k < 4; ++k)
-                v.tint[k] = int(std::lround(mix(float(p.colors[0][k]), float(p.colors[1][k]), float(p.colors[2][k]),
-                                                float(p.colors[3][k]))));
-            v.tint[3] = v.tint[3] * alpha / 255;
-            return v;
-        };
-        auto emit = [&](Rect area) {
-            if (area[0] >= area[2] || area[3] >= area[1]) return;
-            q.vertices = {vertex(area[0], area[1]), vertex(area[2], area[1]), vertex(area[2], area[3]),
-                          vertex(area[0], area[3])};
-            out.push_back(q);
-        };
-        if (!face || std::find(framePanes.begin(), framePanes.end(), p.name) == framePanes.end()) return emit(whole);
-        const Rect hole{(*face)[0] - p.translate[0], (*face)[1] - p.translate[1], (*face)[2] - p.translate[0],
-                        (*face)[3] - p.translate[1]};
-        emit({l, t, r, std::max(b, hole[1])});
-        emit({l, std::min(t, hole[3]), r, b});
-        emit({l, std::min(t, hole[1]), std::max(l, std::min(r, hole[0])), std::max(b, hole[3])});
-        emit({std::min(r, std::max(l, hole[2])), std::min(t, hole[1]), r, std::max(b, hole[3])});
-    }
-
-    void text(const Layout& state, const Pane& p, const Affine& m, std::uint8_t alpha) {
-        if (p.text.empty()) return;
-        // Layouts that name the race digit font still draw their captions with the menu font.
-        const std::string name = "kart_kanji_font.brfnt";
-        const auto& font = files.fonts.at(name);
-        const auto& material = state.materials.at(p.material);
-        const float sx = p.fontSize[0] / float(font.width), sy = p.fontSize[1] / float(font.height);
-        std::vector<std::u16string_view> lines;
-        std::u16string_view rest = p.text;
-        for (;;) {
-            const auto end = rest.find(u'\n');
-            lines.push_back(rest.substr(0, end));
-            if (end == rest.npos) break;
-            rest.remove_prefix(end + 1);
-        }
-        auto width = [&](std::u16string_view line) {
-            float w = 0;
-            for (std::size_t i = 0; i < line.size(); ++i)
-                w += float(font.lookup(line[i]).advance) * sx + (i + 1 < line.size() ? p.charSpace : 0.f);
-            return w;
-        };
-        float block = 0;
-        for (auto line : lines) block = std::max(block, width(line));
-        const auto [left, top, right, bottom] = rect(p);
-        // Long names shrink horizontally to the text box.
-        const float fit = block > right - left && block > 0 ? (right - left) / block : 1.f;
-        const float lineHeight = float(font.lineFeed) * sy + p.lineSpace;
-        const float height = float(lines.size() - 1) * lineHeight + float(font.height) * sy;
-        const int hx = p.textOrigin % 3, vy = p.textOrigin / 3;
-        const float x0 = left + (right - left - block * fit) * 0.5f * float(hx);
-        float y = top - (top - bottom - height) * 0.5f * float(vy);
-        Color multiply = p.top;
-        multiply[3] = multiply[3] * alpha / 255;
-        for (auto line : lines) {
-            const int align = p.align ? p.align - 1 : hx;
-            float cursor = x0 + (block - width(line)) * fit * 0.5f * float(align);
-            for (char16_t c : line) {
-                const auto& g = font.lookup(c);
-                const auto& sheet = font.sheets.at(g.sheet);
-                const float gt = y - float(font.ascent - font.baseline) * sy;
-                const float gl = cursor + float(g.left) * sx * fit, gr = gl + float(g.width) * sx * fit;
-                const float gb = gt - float(font.cellHeight) * sy;
-                Quad q;
-                q.image = "font/" + name + "#" + std::to_string(g.sheet);
-                q.paint = Paint::glyph;
-                q.low = material.registers[0];
-                q.high = material.registers[1];
-                q.multiply = multiply;
-                const float u0 = float(g.x - 1) / float(sheet.width), v0 = float(g.y - 1) / float(sheet.height);
-                const float u1 = u0 + float(g.width) / float(sheet.width);
-                const float v1 = v0 + float(font.cellHeight) / float(sheet.height);
-                q.vertices = {project(m, gl, gt), project(m, gr, gt), project(m, gr, gb), project(m, gl, gb)};
-                q.vertices[0].u = q.vertices[3].u = u0;
-                q.vertices[1].u = q.vertices[2].u = u1;
-                q.vertices[0].v = q.vertices[1].v = v0;
-                q.vertices[2].v = q.vertices[3].v = v1;
-                out.push_back(std::move(q));
-                cursor += (float(g.advance) * sx + p.charSpace) * fit;
-            }
-            y -= lineHeight;
-        }
     }
 };
 
@@ -322,6 +106,11 @@ struct RacePages::Impl {
     std::optional<Control> totalTime, newRecord;
     std::array<std::u16string, trial_results::rowCount> afterText;
     std::u16string newRecordText, bestLapText, emptyTime;
+    // Time Trial pause, the menus over a staff ghost and over a replay, and the question
+    // of the staff ghost's end dialog.
+    std::vector<Control> trialPauseButtons, watchButtons, replayButtons;
+    std::vector<std::u16string> trialPauseText, watchText, replayText, endText;
+    std::u16string courseQuestion;
 
     static Resources load(const Path& filesDir, const Path& mod) {
         Resources r;
@@ -385,6 +174,18 @@ struct RacePages::Impl {
         newRecordText = message(0x4bb);
         bestLapText = message(0x4bd);
         emptyTime = message(0x579);
+        for (auto variant : {"ButtonContinue", "ButtonRestart", "ButtonChangeCourse", "ButtonChangeCharacter", "ButtonQuit"})
+            trialPauseButtons.emplace_back(files, "button", "PauseMenuTimeAttack", variant);
+        trialPauseText = {message(0x3eb), message(0x3f3), message(0x3ed), message(0x3ee), message(0x3ec)};
+        for (auto variant : {"ButtonContinue", "ButtonRestart", "ButtonBattleGhost", "ButtonQuit"})
+            watchButtons.emplace_back(files, "button", "PauseMenuGhostWatch", variant);
+        watchText = {message(0x404), message(0x406), message(0x3fe), message(0x405)};
+        for (auto variant : {"ButtonContinueReplay", "ButtonRestartReplay", "ButtonQuitReplay"})
+            replayButtons.emplace_back(files, "button", "PauseMenuReplayTA", variant);
+        replayText = {message(0x3f5), message(0x3f6), message(0x3fd)};
+        // Both editions ask Yes or No here, unlike the Retro Rewind Grand Prix quit dialog.
+        courseQuestion = message(0x45e);
+        endText = {message(0x454), message(0x455)};
     }
 
     template <class Frame>
@@ -442,17 +243,20 @@ struct RacePages::Impl {
         }
     }
 
+    static float rowOffset(const grand_prix::Frame& s, float f, unsigned k) {
+        const float start = float(rowStart + rowStagger * int(k));
+        if (s.leave >= 0) return -rowSlide * std::clamp(float(s.leave) + f - start, 0.f, float(slideTicks)) / slideTicks;
+        return rowSlide * (1 - std::clamp(float(s.age) + f - start, 0.f, float(slideTicks)) / slideTicks);
+    }
+
     void table(Emitter& emit, const grand_prix::Frame& s, float f, const grand_prix::Flow& flow,
                const std::array<unsigned, grand_prix::fieldSize>& drivers) const {
         const bool totals = s.page == Page::totals;
+        const bool teams = flow.cupState().plan().teams;
+        const bool battle = flow.cupState().plan().battle;
         const auto& result = flow.result();
         for (unsigned k = 0; k < rows.size(); ++k) {
-            const float start = float(rowStart + rowStagger * int(k));
-            float dx;
-            if (s.leave >= 0)
-                dx = -rowSlide * std::clamp(float(s.leave) + f - start, 0.f, float(slideTicks)) / slideTicks;
-            else
-                dx = rowSlide * (1 - std::clamp(float(s.age) + f - start, 0.f, float(slideTicks)) / slideTicks);
+            const float dx = rowOffset(s, f, k);
             if (std::abs(dx) >= rowSlide) continue;
             const auto& standing = totals ? *std::find_if(result.begin(), result.end(), [&](const auto& r) {
                 return r.racer == flow.order()[k];
@@ -465,20 +269,98 @@ struct RacePages::Impl {
             const unsigned driver = drivers[standing.racer];
             state.pane("position").text = places[k];
             state.pane("player_name").text = human ? u"Player" : driver < names.size() ? names[driver] : u"";
+            if (teams)
+                state.pane("player_name").text.insert(0, series::team(standing.racer) ? battle ? u"Blue  " : u"B  "
+                                                         : battle                         ? u"Red  "
+                                                                                          : u"A  ");
+            // Without teams a battle is won by the entrants' round wins, listed on the totals.
+            if (battle && totals && !teams) state.pane("player_name").text += battleWins(flow, standing.racer);
             state.pane("time").text = clock(standing.timeMs);
             state.pane("get_point").text = u"+" + widen(std::to_string(standing.points));
             unsigned total = standing.total;
             if (!totals) total = standing.previous + std::min<unsigned>(standing.points, std::max(0, s.age - countStart + 1));
             state.pane("total_score").text = widen(std::to_string(total));
             state.pane("total_point").text = total == 1 ? point : points;
-            // PAL lists race times on the results page, Retro Rewind names.
-            if (totals || retro)
+            // PAL lists race times on the results page, Retro Rewind names. Battles have no times.
+            if (totals || retro || battle)
                 hide(state, "time");
             else
                 hide(state, "player_name");
             if (totals) hide(state, "get_point");
             if (!(retro && human)) hide(state, "handle_text");
             const auto icon = "result/timg/tt_" + std::string(iconName(driver)) + "_64x64.tpl";
+            emit.images = {{"chara_icon", icon}, {"chara_icon_sha", icon}};
+            control.place(state, dx);
+            emit.layout(state, control.images);
+            emit.images.clear();
+        }
+    }
+
+    // A battle side's round wins after its name, and the side that won the battle.
+    static std::u16string battleWins(const grand_prix::Flow& flow, unsigned side) {
+        const unsigned wins = flow.cupState().wins()[side];
+        std::string text = "  " + std::to_string(wins) + (wins == 1 ? " win" : " wins");
+        if (flow.cupState().champion() == int(side)) text += "  Winner";
+        return widen(text);
+    }
+
+    // The quit question window, with its own text when given.
+    void question(Emitter& emit, float dx, const std::u16string* text) const {
+        if (std::abs(dx) >= slideWidth) return;
+        Layout box = window.base;
+        if (text) box.pane("text").text = *text;
+        window.place(box, dx);
+        // The window pane is not drawn. Its checker shows the race through
+        // its dark squares instead.
+        emit.images["check"] = window.images + "tt_pattern_chek_alpha_nasi_32x32.tpl#alpha";
+        for (auto& m : box.materials)
+            if (m.name == "check") m.registers[0][3] = 100, m.registers[1][3] = 150;
+        emit.layout(box, window.images);
+        emit.images.clear();
+    }
+
+    // A column of buttons, each two ticks behind the one above.
+    template <class Text>
+    void column(Emitter& emit, const trial_results::Frame& s, float f, const std::vector<Control>& controls,
+                const Text& text) const {
+        const int last = 2 * (int(controls.size()) - 1);
+        for (unsigned i = 0; i < controls.size(); ++i) {
+            const float dx = slide(s, f, 2 * int(i), last);
+            if (std::abs(dx) < slideWidth) button(emit, controls[i], s.states[i], s.focus == int(i), text[i], dx, f);
+        }
+    }
+
+    // VS team totals in the first two result rows, the player's team highlighted. Equal
+    // totals share a place. Each row shows the icon of the team's highest scorer.
+    void teamTable(Emitter& emit, const grand_prix::Frame& s, float f, const grand_prix::Flow& flow,
+                   const std::array<unsigned, grand_prix::fieldSize>& drivers) const {
+        series::Points totals{};
+        for (const auto& standing : flow.result()) totals[standing.racer] = standing.total;
+        // Battle teams rank by round wins, which decide the battle, then by points.
+        const bool battle = flow.cupState().plan().battle;
+        const auto& wins = flow.cupState().wins();
+        const auto order = series::teamStandings(totals, battle ? std::array{wins[0], wins[1]} : std::array{0u, 0u});
+        for (unsigned k = 0; k < order.size(); ++k) {
+            const float dx = rowOffset(s, f, k);
+            if (std::abs(dx) >= rowSlide) continue;
+            const auto& team = order[k];
+            unsigned leader = team.team;
+            for (unsigned racer = 0; racer < totals.size(); ++racer)
+                if (series::team(racer) == team.team && totals[racer] > totals[leader]) leader = racer;
+            const bool own = team.team == series::team(0);
+            const auto& control = rows[k];
+            Layout state = control.base;
+            control.animate(state, "Select", own ? "selectOn" : "selectOff", 0);
+            control.animate(state, "Player", own ? "1P" : "Other", 0);
+            state.pane("position").text = places[team.place];
+            state.pane("player_name").text = team.team ? battle ? u"Blue Team" : u"Team B"
+                                             : battle    ? u"Red Team"
+                                                         : u"Team A";
+            if (battle) state.pane("player_name").text += battleWins(flow, team.team);
+            state.pane("total_score").text = widen(std::to_string(team.total));
+            state.pane("total_point").text = team.total == 1 ? point : points;
+            for (auto pane : {"time", "get_point", "handle_text"}) hide(state, pane);
+            const auto icon = "result/timg/tt_" + std::string(iconName(drivers[leader])) + "_64x64.tpl";
             emit.images = {{"chara_icon", icon}, {"chara_icon_sha", icon}};
             control.place(state, dx);
             emit.layout(state, control.images);
@@ -500,7 +382,7 @@ struct RacePages::Impl {
         const auto& s = flow.displayed();
         const auto& next = flow.upcoming();
         const float f = next.page == s.page ? fraction : 0.f;
-        Emitter emit(files, quads);
+        Emitter emit(files.fonts.at("kart_kanji_font.brfnt"), quads);
         switch (s.page) {
             case Page::pause: {
                 const float dx = slide(s, f, 0, 2);
@@ -512,24 +394,13 @@ struct RacePages::Impl {
                 buttons(emit, s, f, pauseButtons, pauseText, {0, 2, 0}, 2);
                 break;
             }
-            case Page::confirm: {
-                const float dx = slide(s, f, 0, 4);
-                if (std::abs(dx) < slideWidth) {
-                    Layout box = window.base;
-                    window.place(box, dx);
-                    // The window pane is not drawn. Its checker shows the race through
-                    // its dark squares instead.
-                    emit.images["check"] = window.images + "tt_pattern_chek_alpha_nasi_32x32.tpl#alpha";
-                    for (auto& m : box.materials)
-                        if (m.name == "check") m.registers[0][3] = 100, m.registers[1][3] = 150;
-                    emit.layout(box, window.images);
-                    emit.images.clear();
-                }
+            case Page::confirm:
+                question(emit, slide(s, f, 0, 4), nullptr);
                 buttons(emit, s, f, confirmButtons, confirmText, {2, 4, 0}, 4);
                 break;
-            }
             case Page::results:
             case Page::totals: table(emit, s, f, flow, drivers); break;
+            case Page::teams: teamTable(emit, s, f, flow, drivers); break;
             case Page::choice:
                 if (s.lastRace)
                     buttons(emit, s, f, lastButtons, lastText, {0, 2, 0}, 2);
@@ -650,16 +521,21 @@ struct RacePages::Impl {
         const auto& s = flow.displayed();
         const auto& next = flow.upcoming();
         const float f = next.page == s.page ? fraction : 0.f;
-        Emitter emit(files, quads);
+        Emitter emit(files.fonts.at("kart_kanji_font.brfnt"), quads);
         using trial_results::Page;
         switch (s.page) {
             case Page::results: trialResults(emit, summary, s, f); break;
             case Page::records: trialRecords(emit, summary, s, f); break;
-            case Page::choice:
-                for (unsigned i = 0; i < afterButtons.size(); ++i) {
-                    const float dx = slide(s, f, 2 * int(i), 2 * (trial_results::rowCount - 1));
+            case Page::choice: column(emit, s, f, afterButtons, afterText); break;
+            case Page::pause: column(emit, s, f, trialPauseButtons, trialPauseText); break;
+            case Page::watch: column(emit, s, f, watchButtons, watchText); break;
+            case Page::replay: column(emit, s, f, replayButtons, replayText); break;
+            case Page::confirm:
+                question(emit, slide(s, f, 0, 4), &courseQuestion);
+                for (unsigned i = 0; i < confirmButtons.size(); ++i) {
+                    const float dx = slide(s, f, 2 + 2 * int(i), 4);
                     if (std::abs(dx) < slideWidth)
-                        button(emit, afterButtons[i], s.states[i], s.focus == int(i), afterText[i], dx, f);
+                        button(emit, confirmButtons[i], s.states[i], s.focus == int(i), endText[i], dx, f);
                 }
                 break;
             case Page::none: break;

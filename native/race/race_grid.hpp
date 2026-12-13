@@ -17,9 +17,14 @@ struct GridSeeds {
     std::uint32_t drivers{}, vehicles{}, variants{};
 };
 
+// Vehicle kinds the CPU racers draw from. byClass follows the Grand Prix rules: karts at
+// 50cc and bikes at 100cc on PAL unless mixed, and any kind otherwise.
+enum class Vehicles { byClass, karts, bikes, both };
+
 struct GridSettings {
     std::uint32_t unlockLow{}, unlockHigh{};
     bool mixedVehicles{};
+    Vehicles vehicles = Vehicles::byClass;
     unsigned playerVariant{};
     // Use the three selection-time random seeds for interactive runs.
     // Omitting them reproduces the supplied deterministic GP routes.

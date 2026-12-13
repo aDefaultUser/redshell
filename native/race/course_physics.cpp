@@ -14,22 +14,7 @@
 namespace native::course {
 using namespace math;
 namespace {
-Position3 cross(Position3 a, Position3 b) {
-    return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
-}
-
-bool finite(Position3 v) { return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]); }
-
-// A prism stores one vertex, three edge normals and the distance from that
-// vertex to the opposite edge. Recover a far corner, collapsing parallel
-// edges of unused faces to the base vertex.
-Position3 corner(Position3 base, Position3 normal, Position3 edge, Position3 opposite, float height) {
-    const auto tangent = cross(normal, edge);
-    const float divisor = project(tangent, opposite);
-    if (divisor == 0) return base;
-    const auto result = base + tangent * (height / divisor);
-    return finite(result) ? result : base;
-}
+constexpr float degree = std::numbers::pi_v<float> / 180;  // 0x3C8EFA35, as Obj_construct uses
 
 // The offset of the prism ID list for the octree cell containing a point,
 // given relative to the grid origin, or zero outside the grid.
@@ -96,14 +81,11 @@ void twistedContacts(const Platform& road, const ObjectClock& clock, Position3 c
 }
 }  // namespace
 
-std::string objectCollisionFile(std::uint16_t objectId, std::uint16_t firstSetting) {
+std::string objectCollisionFile(std::uint16_t objectId) {
     switch (objectId) {
-        case 203: return "wlwallgc.kcl";
         case 319: return "wldokangc.kcl";
         case 535: return "mdush.kcl";
         case 537: return "democol.kcl";
-        // Only the initial, intact mesh of each volcano platform is used.
-        case 508: return "volcanopiece" + std::to_string(firstSetting) + ".kcl";
         default: return {};
     }
 }
@@ -175,7 +157,15 @@ Position3 CoursePhysics::RouteRotation::unrotate(Position3 v) const {
 
 CoursePhysics::CoursePhysics(BytesView kcl, const CourseObjects& objects)
     : course(readGrid(kcl)), analytic(objects.analytic), belts(objects.belts) {
-    for (const auto& object : objects.fixed) addObject(object);
+    // A query enters the object through 1 / scale, so a placement without a positive finite Y
+    // scale has no reachable faces.
+    for (const auto& object : objects.fixed) {
+        const float scale = object.scale[1];
+        if (!(scale > 0 && std::isfinite(scale))) continue;
+        if (auto grid = objectGrid(object.kcl))
+            fixed.push_back({{std::move(*grid), ObjectFrame::make(object.rotationDegrees * degree, object.position), scale},
+                             object.row});
+    }
     for (const auto& bridge : objects.bridges) {
         Bridge placed;
         for (unsigned i = 0; i < placed.stages.size(); ++i) placed.stages[i] = readGrid(bridge.kcl[i]);
@@ -189,29 +179,74 @@ CoursePhysics::CoursePhysics(BytesView kcl, const CourseObjects& objects)
         placed.lowered = bridge.settings[3];
         if (placed.travel < 0 || placed.raised < 0 || placed.lowered < 0)
             throw std::invalid_argument("Invalid bridge timing");
+        placed.row = bridge.row;
         bridges.push_back(std::move(placed));
     }
     poses.resize(bridges.size());
-    for (const auto& [platform, file] : objects.platforms) {
+    for (const auto& placed : objects.platforms) {
+        const auto& [platform, file, row] = placed;
         if (platform.kind() == Platform::Kind::twistedWay)
-            twistedWays.push_back(platform);
-        else if (auto grid = objectGrid(file))
-            movingMeshes.push_back({std::move(*grid), platform, RouteRotation(platform.rotationDegrees()), {}});
+            twistedWays.push_back(placed);
+        else if (platform.kind() == Platform::Kind::volcanoRock) {
+            if (auto grid = objectGrid(file))
+                rocks.push_back({platform, {std::move(*grid), {}, platform.scale()[1]}, row});
+        } else if (auto grid = objectGrid(file))
+            movingMeshes.push_back({std::move(*grid), platform, RouteRotation(platform.rotationDegrees()), {}, {}, row});
     }
     for (const auto& mushroom : objects.kinoko) {
         auto grid = objectGrid(mushroom.kcl);
         if (!grid) continue;
         const KinokoMotion motion(mushroom);
-        kinoko.push_back({mushroom, std::move(*grid), motion, ObjectFrame::make(motion.radians(), motion.position())});
+        kinoko.push_back({mushroom,
+                          {std::move(*grid), ObjectFrame::make(motion.radians(), motion.position()),
+                           motion.collisionScale()},
+                          motion});
     }
+    for (const auto& [object, file, row] : objects.moving)
+        if (auto grid = objectGrid(file)) movers.push_back({object, {std::move(*grid), {}, 1}, row});
+    for (const auto& [piece, files, row] : objects.pieces) {
+        const auto still = piece.placement();
+        Piece placed{piece, {}, row, PieceRotation(still.radians)};
+        for (unsigned i = 0; i < files.size(); ++i)
+            if (auto grid = objectGrid(files[i]))
+                placed.meshes[i] = LocalMesh{std::move(*grid), ObjectFrame::make(still.radians, still.position), still.scale};
+        pieces.push_back(std::move(placed));
+    }
+    sea = objects.sea;
     advance({});
 }
 
 void CoursePhysics::advance(const ObjectClock& clock) {
     objectClock = clock;
+    if (sea) seaHeight = sea->level(clock);
     tiltBridges(clock.raceTimer);
-    for (auto& mesh : movingMeshes) mesh.position = mesh.platform.position(clock);
+    for (auto& mesh : movingMeshes) {
+        mesh.position = mesh.platform.position(clock);
+        mesh.movement = mesh.platform.movement(clock);
+    }
+    // A rock's collision frame follows it like a mushroom's: makeRT of its rotation and position.
+    for (auto& [platform, mesh, row] : rocks) {
+        const auto rotation = platform.rotationDegrees();
+        const Position3 radians{rotation[0] * degree, rotation[1] * degree, rotation[2] * degree};
+        mesh.frame = ObjectFrame::make(radians, platform.position(clock));
+        mesh.movement = platform.movement(clock);
+    }
     updateKinoko(clock.updates);
+    for (auto& [object, mesh, row] : movers) {
+        const auto pose = object.pose(clock);
+        mesh.frame = ObjectFrame::make(pose.radians, pose.position);
+        mesh.scale = pose.scale;
+        mesh.removed = pose.removed;
+        mesh.movement = object.movement(clock);
+    }
+    // 0x80818334: the intact and "b" files follow the piece and share its movement, the "c" file
+    // keeps its placement and none.
+    for (auto& [piece, meshes, row, rotation] : pieces) {
+        const auto pose = piece.collisionPose(clock.raceTimer);
+        const auto frame = ObjectFrame::make(rotation.after(piece.collisionRounds(clock)), pose.position);
+        for (unsigned i = 0; i < 2; ++i)
+            if (meshes[i]) meshes[i]->frame = frame, meshes[i]->movement = piece.movement(clock.raceTimer);
+    }
 }
 
 // ObjTownBridge's update (0x80809774): raise linearly from level over the travel duration, hold,
@@ -268,66 +303,9 @@ void CoursePhysics::updateKinoko(std::uint32_t updates) {
     if (updates == kinokoUpdates) return;
     for (auto& mushroom : kinoko) {
         for (auto i = kinokoUpdates; i < updates; ++i) mushroom.motion.update();
-        mushroom.frame = ObjectFrame::make(mushroom.motion.radians(), mushroom.motion.position());
+        mushroom.mesh.frame = ObjectFrame::make(mushroom.motion.radians(), mushroom.motion.position());
     }
     kinokoUpdates = updates;
-}
-
-Position3 CoursePhysics::ObjectMesh::local(Position3 world) const {
-    const auto v = rotation.unrotate(world - position);
-    return {v[0] / scale[0], v[1] / scale[1], v[2] / scale[2]};
-}
-
-// Keep each object's own grid and transform its faces into course space once.
-// Plane and edge normals take the inverse scale, and only scaling changes a
-// prism's height. Malformed faces and empty placeholder files are skipped.
-void CoursePhysics::addObject(const ObjectCollision& object) {
-    const auto kcl = object.kcl;
-    const auto scale = object.scale;
-    if (kcl.size() < 60 || !(scale[0] > 0 && scale[1] > 0 && scale[2] > 0)) return;
-    const std::size_t vertices = word(kcl, 0), normals = word(kcl, 4), index = word(kcl, 8), nodes = word(kcl, 12);
-    const std::size_t first = index + 16;
-    if (vertices < 60 || vertices >= normals || normals >= first || first >= nodes || nodes > kcl.size() ||
-        (normals - vertices) % 12 || (nodes - first) % 16)
-        return;
-    ObjectMesh mesh{object.position, scale, RouteRotation(object.rotationDegrees), vector(kcl, 20), {}, word(kcl, 44),
-                    word(kcl, 48), word(kcl, 52), scalar(kcl, 16), {kcl.begin() + nodes, kcl.end()},
-                    objectPrisms.size(), (nodes - first) / 16};
-    if (!(mesh.thickness > 0) || mesh.cellShift > 31 || mesh.yShift > 31 || mesh.zShift > 31) return;
-    for (unsigned i = 0; i < 3; ++i) {
-        mesh.bounds[i] = 0u - word(kcl, 32 + i * 4);
-        if (!std::has_single_bit(mesh.bounds[i])) return;
-    }
-
-    const auto place = [&](Position3 v) {
-        return object.position + mesh.rotation.rotate({v[0] * scale[0], v[1] * scale[1], v[2] * scale[2]});
-    };
-    // Rotation keeps unit normals, so only scaled objects normalize them again.
-    const bool scaled = scale[0] != 1 || scale[1] != 1 || scale[2] != 1;
-    const auto orient = [&](Position3 v) {
-        v = mesh.rotation.rotate({v[0] / scale[0], v[1] / scale[1], v[2] / scale[2]});
-        const float length = scaled ? std::sqrt(dot(v, v)) : 0;
-        return length > 0 ? v * (1 / length) : v;
-    };
-
-    for (auto at = first; at < nodes; at += 16) {
-        auto& prism = objectPrisms.emplace_back();
-        std::array<Position3, 5> v{};  // vertex, plane normal and three edge normals
-        bool valid = true;
-        for (unsigned i = 0; i < v.size() && valid; ++i) {
-            const std::size_t start = i ? normals : vertices, end = i ? first : normals;
-            const auto id = half(kcl, at + 4 + 2 * i);
-            valid = id < (end - start) / 12;
-            if (valid) v[i] = vector(kcl, start + std::size_t(id) * 12);
-        }
-        const float height = scalar(kcl, at);
-        if (!valid || !(height > 0) || !std::isfinite(height)) continue;
-        const auto a = place(v[0]), b = place(corner(v[0], v[1], v[2], v[4], height));
-        Prism placed{a, orient(v[1]), {orient(v[2]), orient(v[3]), orient(v[4])}, height, half(kcl, at + 14)};
-        if (scaled) placed.height = project(b - a, placed.edge[2]);
-        if (placed.height > 0 && finite(a) && finite(b)) prism = placed;
-    }
-    meshes.push_back(std::move(mesh));
 }
 
 float CoursePhysics::penetration(const Prism& p, Position3 center, Position3 movement, float radius,
@@ -385,15 +363,20 @@ public:
         keep(hit.ramp, type == 1u << 7, depth, attribute);
         keep(hit.jumpPad, type == 1u << 8, depth, attribute);
         keep(hit.halfPipe, type == 1u << 19, depth, attribute);
+        keep(hit.fallBoundary, type == 1u << 16, depth, attribute);
+        keep(hit.bodyWall, type & bodyWallMask, depth, attribute);
         keep(belt, type == 1u << 21, depth, attribute);
         keep(audience, type == audienceMask, depth, attribute);
         keep(cannon, type == cannonMask, depth, attribute);
+        keep(water, type == waterMask, depth, attribute);
         if (!(type & (floorMask | wallMask))) return;
         widen(hit.low, hit.high, push, push);
+        if (type & floorMask) objectFloor = std::max(objectFloor, depth);
         if ((type & floorMask) && depth > hit.floorDepth) {
             hit.floorDepth = depth;
             hit.floorNormal = normal;
             hit.floorAttribute = attribute;
+            hit.support.reset();
         }
         if ((type & wallMask) && hit.wallDepth > 0) {
             const float angle = 1 - project(hit.wallNormal, normal);
@@ -408,9 +391,12 @@ public:
 
     // A mushroom's contacts, gathered in its own frame, enter course space as
     // ColInfo::transformInfo merges them (0x807C26AC): the box corners and normals turn with the
-    // frame, and the deepest of each kind is kept.
-    void merge(const Accumulator& local, const ObjectFrame& frame) {
+    // frame, the deepest of each kind is kept, and a floor deeper than +0x50 brings the object's
+    // movement vector along. A moving drivable object passes its support number.
+    void merge(const Accumulator& local, const ObjectFrame& frame, Position3 objectMovement,
+               std::optional<std::size_t> support) {
         const auto& part = local.hit;
+        if (part.types & floorMask) move(part.floorDepth, objectMovement);
         if (part.softWall) {
             auto& soft = hit.softWall;
             widen(soft.low, soft.high, frame.rotate(part.softWall.low), frame.rotate(part.softWall.high));
@@ -419,8 +405,10 @@ public:
         if (!part) return;
         hit.types |= part.types;
         for (auto [mine, theirs] : {std::pair{&hit.ramp, &part.ramp}, {&hit.jumpPad, &part.jumpPad},
-                                    {&hit.halfPipe, &part.halfPipe}, {&belt, &local.belt},
-                                    {&audience, &local.audience}, {&cannon, &local.cannon}})
+                                    {&hit.halfPipe, &part.halfPipe}, {&hit.fallBoundary, &part.fallBoundary},
+                                    {&hit.bodyWall, &part.bodyWall}, {&belt, &local.belt},
+                                    {&audience, &local.audience}, {&cannon, &local.cannon},
+                                    {&water, &local.water}})
             keep(*mine, true, theirs->depth, theirs->attribute);
         if (!(part.types & (floorMask | wallMask))) return;
         widen(hit.low, hit.high, frame.rotate(part.low), frame.rotate(part.high));
@@ -428,6 +416,7 @@ public:
             hit.floorDepth = part.floorDepth;
             hit.floorNormal = frame.rotate(part.floorNormal);
             hit.floorAttribute = part.floorAttribute;
+            hit.support = support;
         }
         if (part.wallDepth > hit.wallDepth) {
             hit.wallDepth = part.wallDepth;
@@ -442,17 +431,43 @@ public:
         hit.displacement = hit.low + hit.high;
         if (audience) hit.audienceZone = int(audience.variant());
         if (cannon) hit.cannonVariant = int(cannon.variant());
-        if (belt) {
-            hit.beltDepth = belt.depth;
-            hit.belt = belts.velocity(belt.variant(), center, raceTimer);
+        // Moving water (0x8056E930) takes the deepest type 11 face.
+        if (water) hit.waterVariant = int(water.variant());
+        if (belt)
+            if (const auto velocity = belts.velocity(belt.variant(), center, raceTimer)) move(belt.depth, *velocity);
+        if (movement) {
+            hit.movement = movement;
+            hit.movementDepth = movementDepth;
         }
+    }
+
+    // ColInfo +0x3C and +0x50: a source's movement vector replaces the kept one only for a value
+    // strictly above the highest so far, which starts at -FLT_MIN.
+    void move(float depth, Position3 vector) {
+        if (depth > movementDepth) {
+            movementDepth = depth;
+            movement = vector;
+        }
+    }
+    // An object's own velocity at the depth of the deepest type 21 face so far (0x808011CC).
+    void moveWithBelt(Position3 velocity) {
+        if (belt) move(belt.depth, velocity);
+    }
+    // ColInfo::transformInfo for an object whose faces go straight into this result: its own
+    // deepest floor between the two calls offers its movement vector.
+    void startObject() { objectFloor = 0; }
+    void finishObject(Position3 objectMovement) {
+        if (objectFloor > 0) move(objectFloor, objectMovement);
     }
 
 private:
     static constexpr std::uint16_t softWallBit = 0x8000;
     GroundContact& hit;
     bool setApart;
-    ClosestFace belt, audience, cannon;
+    ClosestFace belt, audience, cannon, water;
+    std::optional<Position3> movement;
+    float movementDepth{-std::numeric_limits<float>::min()};
+    float objectFloor{};
 
     static void keep(ClosestFace& closest, bool matches, float depth, std::uint16_t attribute) {
         if (matches && depth > closest.depth) closest = {depth, attribute};
@@ -466,8 +481,10 @@ private:
 };
 
 GroundContact CoursePhysics::sphere(Position3 center, Position3 previous, float radius, std::uint32_t mask,
-                                    SoftWalls soft) const {
+                                    SoftWalls soft, unsigned racer) const {
     GroundContact hit;
+    // Every object kind below skips a conditional object this query does not see.
+    const auto present = [&](std::uint16_t row) { return objectPresence.collides(row, racer); };
     Accumulator result(hit, soft);
     const bool stationary = std::isinf(previous[1]);
     const auto movement = stationary ? Position3{} : center - previous;
@@ -490,20 +507,32 @@ GroundContact CoursePhysics::sphere(Position3 center, Position3 previous, float 
             test(result, p, course.thickness, center, movement, p.normal, radius, 1);
         }
     }
-    // Each object searches the cell of its own grid that contains the center.
-    // Object faces follow the course faces, so equal depths keep the course contact.
-    for (const auto& mesh : meshes) {
-        const auto list = search(mesh.tree, mesh.local(center), mesh);
-        if (!list) continue;
-        for (auto node = list; auto id = half(mesh.tree, node); node += 2) {
-            if (id > mesh.count) throw std::invalid_argument("Invalid object prism ID");
-            const auto& p = objectPrisms[mesh.first + id - 1];
-            if (p.height > 0) test(result, p, mesh.thickness, center, movement, p.normal, radius, 1);
+    // ObjColManager::checkSphereFull (0x807C58D4, 0x807C3CF0): the query enters the object's frame,
+    // shrinks by its scale with the radius, and depths grow back by it. Returns whether it touched.
+    const auto local = [&](const LocalMesh& mesh, std::optional<std::size_t> support = std::nullopt) {
+        const float scale = mesh.scale, shrink = 1 / scale;
+        const auto& grid = mesh.grid;
+        const auto at = mesh.frame.toLocal(center) * shrink;
+        const auto list = search(grid.tree, at, grid);
+        if (!list) return false;
+        const auto motion = stationary ? Position3{} : at - mesh.frame.toLocal(previous) * shrink;
+        GroundContact part;
+        Accumulator gathered(part, soft);
+        for (auto node = list; auto id = half(grid.tree, node); node += 2) {
+            if (id > grid.prisms.size()) throw std::invalid_argument("Invalid object prism ID");
+            const auto& p = grid.prisms[id - 1];
+            test(gathered, p, grid.thickness, at, motion, p.normal, radius * shrink, scale);
         }
-    }
+        result.merge(gathered, mesh.frame, mesh.movement, support);
+        return bool(part);
+    };
+    // Fixed objects follow the course faces, so equal depths keep the course contact.
+    for (const auto& [mesh, row] : fixed)
+        if (present(row)) local(mesh);
     // A tilting bridge keeps its faces local: the query moves into the bridge's frame and each
-    // contact normal turns back into course space.
+    // contact normal turns back into course space. Its update hands its collision no movement.
     for (const auto& bridge : bridges) {
+        if (!present(bridge.row)) continue;
         const auto apply = [](const std::array<float, 9>& m, Position3 v) {
             return Position3{m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
                              m[6] * v[0] + m[7] * v[1] + m[8] * v[2]};
@@ -515,55 +544,118 @@ GroundContact CoursePhysics::sphere(Position3 center, Position3 previous, float 
         const auto list = search(grid.tree, local, grid);
         if (!list) continue;
         const auto motion = stationary ? Position3{} : toLocal(movement);
+        result.startObject();
         for (auto node = list; auto id = half(grid.tree, node); node += 2) {
             if (id > grid.prisms.size()) throw std::invalid_argument("Invalid bridge prism ID");
             const auto& p = grid.prisms[id - 1];
             test(result, p, grid.thickness, local, motion, toCourse(p.normal), radius, 1);
         }
+        result.finishObject({});
     }
-    // A rock or crane tests both positions in file space through its current transform, with the
-    // radius and depths in file units (807C53A4 and 807C3E84).
-    for (const auto& [grid, platform, rotation, position] : movingMeshes) {
+    // A crane tests both positions in file space through its current transform, with the radius
+    // and depths in file units (807C53A4 and 807C3E84).
+    for (const auto& [grid, platform, rotation, position, crane, row] : movingMeshes) {
+        if (!present(row)) continue;
         const float scale = platform.scale()[1], inverse = 1 / scale;
         const auto at = rotation.unrotate(center - position) * inverse;
         const auto list = search(grid.tree, at, grid);
         if (!list) continue;
         const auto moved = stationary ? Position3{} : at - rotation.unrotate(previous - position) * inverse;
+        result.startObject();
         for (auto node = list; auto id = half(grid.tree, node); node += 2) {
             if (id > grid.prisms.size()) throw std::invalid_argument("Invalid object prism ID");
             const auto& p = grid.prisms[id - 1];
             test(result, p, grid.thickness, at, moved, rotation.rotate(p.normal), radius * inverse, scale);
         }
+        result.finishObject(crane);
     }
     const auto record = [&](std::uint16_t attribute, float depth, Position3 normal, Position3 push) {
         result.add(attribute, depth, normal, push);
     };
-    for (const auto& road : twistedWays) twistedContacts(road, objectClock, center, radius, mask, record);
-    // ObjColManager::checkSphereFull (0x807C58D4, 0x807C3CF0): the query enters the mushroom's frame,
-    // shrinks by its scale with the radius, and depths grow back by it.
+    for (const auto& road : twistedWays)
+        if (present(road.row)) twistedContacts(road.platform, objectClock, center, radius, mask, record);
+    // Supports are numbered as supportMesh documents.
+    std::size_t nextSupport = 0;
     for (const auto& mushroom : kinoko) {
-        const float scale = mushroom.motion.collisionScale(), shrink = 1 / scale;
-        const auto& grid = mushroom.grid;
-        const auto local = mushroom.frame.toLocal(center) * shrink;
-        const auto list = search(grid.tree, local, grid);
-        if (!list) continue;
-        const auto motion = stationary ? Position3{} : local - mushroom.frame.toLocal(previous) * shrink;
-        GroundContact part;
-        Accumulator gathered(part, soft);
-        for (auto node = list; auto id = half(grid.tree, node); node += 2) {
-            if (id > grid.prisms.size()) throw std::invalid_argument("Invalid object prism ID");
-            const auto& p = grid.prisms[id - 1];
-            test(gathered, p, grid.thickness, local, motion, p.normal, radius * shrink, scale);
+        const auto index = nextSupport++;
+        if (present(mushroom.placement.row)) local(mushroom.mesh, index);
+    }
+    for (const auto& rock : rocks) {
+        const auto index = nextSupport++;
+        if (present(rock.row)) local(rock.mesh, index);
+    }
+    // A falling piece tests its intact file alone until it shakes, and its "c" file alone once it
+    // has fallen. In between, a miss on one file tries the next (0x808199A8). The "c" file stays
+    // at the placement, so it supports nothing.
+    for (const auto& [piece, meshes, row, rotation] : pieces) {
+        const auto index = nextSupport++;
+        if (!present(row)) continue;
+        const auto touch = [&](unsigned i) {
+            return meshes[i] && local(*meshes[i], i < 2 ? std::optional{index} : std::nullopt);
+        };
+        switch (piece.phase(objectClock.raceTimer)) {
+            case FallingPiece::Phase::intact: touch(0); break;
+            case FallingPiece::Phase::fallen: touch(2); break;
+            default: touch(0) || touch(1) || touch(2); break;
         }
-        result.merge(gathered, mushroom.frame);
+    }
+    // An escalator tests only queries inside its height gate. Once it touched one, it serves the
+    // deepest type 21 face found so far (0x808011CC). The roulette offers its own vector at a fixed
+    // 100 to any push query that touched it (0x8086B33C, 0x8086B878, 0x808B20A0). A plain query
+    // keeps only its collision's zero, which the one plain probe here never reads. Its offer to
+    // queries outside its box that already hold a ramp, jump pad or type 6 variant 1 face is not
+    // ported; no recording reaches it.
+    constexpr float roulettePriority = 100;
+    for (const auto& [object, mesh, row] : movers) {
+        const auto index = nextSupport++;
+        if (!present(row) || mesh.removed || !object.reaches(center) || !local(mesh, index)) continue;
+        if (const auto velocity = object.surfaceVelocity(objectClock.raceTimer)) result.moveWithBelt(*velocity);
+        if (object.kind() == MovingObject::Kind::roulette) result.move(roulettePriority, object.turnMovement(center));
     }
     // Surfaces without a collision file follow every file, so an equal depth keeps the earlier floor.
     for (const auto& object : analytic) {
+        if (!present(object.row)) continue;
         const auto found = AnalyticFloors::contact(object, center, radius, mask, objectClock.raceTimer);
-        if (found.type) result.add(found.attribute, found.depth, found.normal, found.push);
+        if (!found.type) continue;
+        result.add(found.attribute, found.depth, found.normal, found.push);
+        // The wave road records its boost ramp as a second entry, type 7 with no variant.
+        if (found.type & 1u << 7) result.add(7, found.depth, found.normal, found.push);
+        if (found.movement) result.move(found.depth, *found.movement);
     }
     result.finish(belts, center, objectClock.raceTimer);
     return hit;
+}
+
+const CoursePhysics::LocalMesh* CoursePhysics::supportMesh(std::size_t index) const {
+    if (index < kinoko.size()) return &kinoko[index].mesh;
+    index -= kinoko.size();
+    if (index < rocks.size()) return &rocks[index].mesh;
+    index -= rocks.size();
+    if (index < pieces.size()) {
+        const auto& meshes = pieces[index].meshes;
+        return meshes[0] ? &*meshes[0] : meshes[1] ? &*meshes[1] : nullptr;
+    }
+    index -= pieces.size();
+    return index < movers.size() ? &movers[index].mesh : nullptr;
+}
+
+CoursePhysics::SupportFrame CoursePhysics::supportFrame(std::size_t index) const {
+    const auto* mesh = supportMesh(index);
+    if (!mesh) return {};
+    return {mesh->frame, mesh->scale};
+}
+
+Position3 CoursePhysics::SupportFrame::toLocal(Position3 p) const { return frame.toLocal(p) * (1 / scale); }
+
+// PSMTXMultVec of the frame, after the collision scale.
+Position3 CoursePhysics::SupportFrame::toCourse(Position3 p) const {
+    const auto v = p * scale;
+    Position3 out;
+    for (int r = 0; r < 3; ++r) {
+        const float* m = &frame.matrix[r * 4];
+        out[r] = std::fma(m[2], v[2], m[0] * v[0]) + (m[3] + m[1] * v[1]);
+    }
+    return out;
 }
 
 Position3 CoursePhysics::spawnPosition(Position3 grid, float clearance) const {

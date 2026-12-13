@@ -21,9 +21,17 @@ public:
     void hold();
 
     int lap() const { return displayedLap_; }
+    // RaceManager::Player +0x24: zero before the first crossing, lowered by a reverse crossing.
+    std::uint16_t currentLap() const { return state_.lap; }
     int totalLaps() const { return static_cast<int>(splits_.size()); }
     int checkpoint() const { return gates_.empty() ? -1 : state_.checkpoint; }
+    // RaceManager::Player +0x27 as a byte: the last key checkpoint crossed, not the lap or the
+    // highest key. The course's last key until the first crossing.
+    std::uint8_t currentKey() const { return static_cast<std::uint8_t>(state_.currentKey); }
     int respawn() const { return state_.respawn; }
+    // The gate entered on the last update through a forward link of the previous one, or -1.
+    // A recovery or a jump to an unlinked gate is not a forward crossing.
+    int entered() const { return entered_; }
     // Rank and CPU gaps use one-based course completion. The starting grid
     // has distinct values below 1, before anyone crosses the start line.
     float completion() const { return completion_; }
@@ -61,6 +69,7 @@ private:
     bool checkHeading_ = false;
     bool wrongWay_ = false;
     int displayedLap_ = 1;
+    int entered_ = -1;
     std::uint32_t frames_ = 0;
     float completion_ = 0;
 };

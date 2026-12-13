@@ -116,4 +116,8 @@ build
 unset REDSHELL_KEYS_BIN REDSHELL_NET_TRACE
 export MESA_LOADER_DRIVER_OVERRIDE=${MESA_LOADER_DRIVER_OVERRIDE-zink}
 export EGL_PLATFORM=${EGL_PLATFORM-surfaceless}
+# Zink otherwise reorders some blended draws when extra frames are presented.
+if [[ $MESA_LOADER_DRIVER_OVERRIDE == zink ]]; then
+    export ZINK_DEBUG=${ZINK_DEBUG-noreorder}
+fi
 exec "$player" "$files" "$mod" "${route[@]}" "$@"

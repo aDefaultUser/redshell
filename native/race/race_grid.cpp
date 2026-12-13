@@ -44,7 +44,7 @@ void pickDrivers(Grid& grid, Random random, bool retro, std::uint32_t flags) {
     }
 }
 
-void pickVehicles(Grid& grid, Random random, unsigned engineClass, bool mixed, std::uint32_t flags) {
+void pickVehicles(Grid& grid, Random random, bool karts, bool bikes, std::uint32_t flags) {
     const port::kart::Unlocks unlocked{flags};
     for (unsigned i = 1; i < grid.size(); ++i) {
         auto& entry = grid[i];
@@ -52,7 +52,7 @@ void pickVehicles(Grid& grid, Random random, unsigned engineClass, bool mixed, s
         for (;;) {
             const auto row = random.draw(12);
             const bool bike = row >= 6;
-            if (!mixed && engineClass < 2 && unsigned(bike) != engineClass) continue;
+            if (!(bike ? bikes : karts)) continue;
             if (!unlocked.available(int(size), bike, int(row % 6))) continue;
             entry.vehicleId = 3 * row + size;
             break;
@@ -88,8 +88,18 @@ Grid grandPrixGrid(unsigned driverId, unsigned vehicleId, unsigned engineClass, 
     Grid grid{};
     grid.front() = {driverId, vehicleId, settings.playerVariant, 11};
     pickDrivers(grid, {seeds.drivers}, retro, settings.unlockLow);
-    pickVehicles(grid, {seeds.vehicles}, engineClass, retro || settings.mixedVehicles,
-                 retro ? 0xffffffffu : settings.unlockHigh);
+    const bool mixed = retro || settings.mixedVehicles || engineClass >= 2;
+    bool karts = true, bikes = true;
+    switch (settings.vehicles) {
+        case Vehicles::byClass:
+            karts = mixed || engineClass == 0;
+            bikes = mixed || engineClass == 1;
+            break;
+        case Vehicles::karts: bikes = false; break;
+        case Vehicles::bikes: karts = false; break;
+        case Vehicles::both: break;
+    }
+    pickVehicles(grid, {seeds.vehicles}, karts, bikes, retro ? 0xffffffffu : settings.unlockHigh);
     if (retro) pickSkins(grid, {seeds.variants}, modDir);
     return grid;
 }

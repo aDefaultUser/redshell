@@ -1,12 +1,17 @@
 #include "object_renderer.hpp"
 
 #include "course_assets.hpp"
+#include "course_extensions.hpp"
 #include "object_model.hpp"
 #include "course_platforms.hpp"
+#include "engine_class.hpp"
+#include "item_presentation.hpp"
+#include "moving_objects.hpp"
 #include "object_shaders.hpp"
 #include "race_frame.hpp"
 #include "route.hpp"
 #include "starting_signal.hpp"
+#include "traffic.hpp"
 
 #define GL_GLEXT_PROTOTYPES
 #include <GL/glcorearb.h>
@@ -18,6 +23,7 @@
 #include <cstddef>
 #include <cstring>
 #include <map>
+#include <numbers>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -219,11 +225,17 @@ struct SavedState {
                                       GL_STENCIL_TEST,        GL_COLOR_LOGIC_OP,   GL_RASTERIZER_DISCARD,
                                       GL_POLYGON_OFFSET_FILL, GL_DEPTH_CLAMP,      GL_FRAMEBUFFER_SRGB,
                                       GL_SAMPLE_ALPHA_TO_COVERAGE, GL_SAMPLE_ALPHA_TO_ONE, GL_SAMPLE_COVERAGE,
-                                      GL_SAMPLE_MASK};
+                                      GL_SAMPLE_MASK,         GL_PRIMITIVE_RESTART, GL_CLIP_DISTANCE0};
     static constexpr GLenum blendKeys[] = {GL_BLEND_SRC_RGB,   GL_BLEND_DST_RGB,      GL_BLEND_SRC_ALPHA,
                                            GL_BLEND_DST_ALPHA, GL_BLEND_EQUATION_RGB, GL_BLEND_EQUATION_ALPHA};
     GLboolean enabled[std::size(caps)]{}, mask[4]{};
-    GLint equation[std::size(blendKeys)]{}, textures[8]{}, samplers[8]{}, blocks[3]{};
+    GLint equation[std::size(blendKeys)]{}, textures[8]{}, samplers[8]{};
+    // Uniform blocks 0 to 2, which may be bound to a range of their buffer.
+    struct Range {
+        GLint buffer;
+        GLint64 start, size;
+    };
+    Range blocks[3]{};
     GLint bounds[4]{}, polygon[2]{};
     GLfloat viewport[4]{};
     GLdouble range[2]{};
@@ -238,7 +250,11 @@ struct SavedState {
             glGetIntegeri_v(GL_TEXTURE_BINDING_2D, i, &textures[i]);
             glGetIntegeri_v(GL_SAMPLER_BINDING, i, &samplers[i]);
         }
-        for (unsigned i = 0; i < 3; ++i) glGetIntegeri_v(GL_UNIFORM_BUFFER_BINDING, i, &blocks[i]);
+        for (GLuint i = 0; i < 3; ++i) {
+            glGetIntegeri_v(GL_UNIFORM_BUFFER_BINDING, i, &blocks[i].buffer);
+            glGetInteger64i_v(GL_UNIFORM_BUFFER_START, i, &blocks[i].start);
+            glGetInteger64i_v(GL_UNIFORM_BUFFER_SIZE, i, &blocks[i].size);
+        }
         for (unsigned i = 0; i < std::size(blendKeys); ++i) glGetIntegeri_v(blendKeys[i], 0, &equation[i]);
         for (unsigned i = 0; i < std::size(caps); ++i) {
             enabled[i] = glIsEnabled(caps[i]);
@@ -262,7 +278,13 @@ struct SavedState {
             glBindSampler(i, samplers[i]);
         }
         glActiveTexture(active);
-        for (unsigned i = 0; i < 3; ++i) glBindBufferBase(GL_UNIFORM_BUFFER, i, blocks[i]);
+        for (GLuint i = 0; i < 3; ++i) {
+            const auto& b = blocks[i];
+            if (b.size > 0)
+                glBindBufferRange(GL_UNIFORM_BUFFER, i, GLuint(b.buffer), b.start, b.size);
+            else
+                glBindBufferBase(GL_UNIFORM_BUFFER, i, GLuint(b.buffer));
+        }
         glBindBuffer(GL_UNIFORM_BUFFER, uniform);
         glViewportIndexedfv(0, viewport);
         glScissorIndexedv(0, bounds);
@@ -395,8 +417,10 @@ struct Prototype {
         unsigned draw, material;
         GLint first;
         GLsizei count;
+        ObjectPass pass;
     };
     std::vector<Batch> batches;
+    unsigned passes{};  // Every batch's pass
     std::vector<MaterialBlock> blocks;  // Static material registers.
     std::vector<std::array<GLuint, 8>> samplers;
     GLuint vertices{}, buffer{};
@@ -545,7 +569,10 @@ struct Prototype {
         std::vector<GpuVertex> data;
         for (unsigned d = 0; d < model.draws.size(); ++d) {
             const auto& draw = model.draws[d];
-            batches.push_back({d, draw.material, GLint(data.size()), GLsizei(draw.triangles.size())});
+            const auto& bp = model.materials[draw.material].bp;
+            const auto pass = objectPass(draw.translucent, bp[0x40], bp[0x41]);
+            batches.push_back({d, draw.material, GLint(data.size()), GLsizei(draw.triangles.size()), pass});
+            passes |= pass;
             for (const auto& v : draw.triangles) data.push_back(convert(v));
         }
         glCreateVertexArrays(1, &vertices);
@@ -581,7 +608,7 @@ struct Prototype {
     }
 };
 
-enum class Behavior { fixed, itembox, airship, bridge, platform };
+enum class Behavior { fixed, itembox, airship, bridge, platform, floor, mover, piece };
 
 // The airship rides its route at the speed of each point, easing its heading.
 // Cyclic routes loop; others run back and forth.
@@ -653,6 +680,7 @@ struct Instance {
     Behavior behavior{};
     Matrix world = identity();
     unsigned index{};  // Creation order among the course objects.
+    std::size_t row{};  // Course route object, for its enable.cobj presence
     int box{-1};       // Index in ItemFrame::boxes
     std::unique_ptr<Airship> airship;
     // A tilting bridge: its place among the course's bridges and its route placement.
@@ -662,6 +690,17 @@ struct Instance {
     // joints 3 to 20 are bone indices, or -1 when the model lacks one.
     std::optional<course::Platform> platform;
     std::array<int, course::Platform::twistedJoints> joints{};
+    // A flexible floor: its object ID, the bones its pose moves in order, and the rope bridge's
+    // root, which the object narrows.
+    std::uint16_t floor{};
+    std::vector<unsigned> floorJoints;
+    int floorRoot{-1};
+    // A moving object, or an escalator group's two flights, drawn where its collision stands.
+    std::vector<course::MovingObject> movers;
+    // A falling piece, drawn where it stands on the frame's clock, and the renderer's own copy of
+    // its rotation drift.
+    std::optional<course::FallingPiece> piece;
+    std::optional<course::PieceRotation> pieceRotation;
 };
 
 Vec3 vec(course::Position3 p) { return {p[0], p[1], p[2]}; }
@@ -751,6 +790,27 @@ int boneIndex(const object::Model& model, std::string_view name) {
     for (unsigned i = 0; i < model.bones.size(); ++i)
         if (model.bones[i].name == name) return int(i);
     return -1;
+}
+
+// The bones a flexible floor's object finds by name when it is created (0x80805AD8,
+// 0x80807F40 and 0x807FABC4), in the order of its pose, and for the rope bridge its root.
+// False if the model lacks one, which the game treats as fatal.
+bool findFloorJoints(Instance& instance, const object::Model& model) {
+    using course::AnalyticFloors;
+    const bool bridge = instance.floor == AnalyticFloors::bridgeId;
+    const std::string prefix = bridge ? "joint0" : "joint";
+    const unsigned first = bridge ? 2 : instance.floor == AnalyticFloors::netId ? 1 : 3;
+    std::vector<unsigned> joints;
+    for (unsigned k = 0; k < AnalyticFloors::jointCount(instance.floor); ++k) {
+        const int bone = boneIndex(model, prefix + std::to_string(first + k));
+        if (bone < 0) return false;
+        joints.push_back(unsigned(bone));
+    }
+    const int root = bridge ? boneIndex(model, "DKturibashiGC") : -1;
+    if (bridge && root < 0) return false;
+    instance.floorJoints = std::move(joints);
+    instance.floorRoot = root;
+    return true;
 }
 
 // The starting official: body and hair, the rod held at the body's rod
@@ -849,16 +909,50 @@ struct StartingSignal {
 
 }  // namespace
 
+// Item object models from Race/Common.szs, by ItemObj kind, and their base scale (ItemObj
+// properties +0x44). The bullet rider and the blast (item_presentation.hpp) have their own models.
+struct ItemModel {
+    const char* file;
+    const char* model;
+    float scale;
+};
+constexpr std::array<ItemModel, objectKinds> itemModels{{
+    {"koura_green.brres", "koura_green", 1},      {"koura_red.brres", "koura_red", 1},
+    {"banana.brres", "banana", 1.15f},            {"kinoko.brres", "kinoko", 1},
+    {"star.brres", "star", 1},                    {"togezo_koura.brres", "togezo_koura", 1},
+    {"thunder.brres", "thunder", 1},              {"itemBoxNiseRtpa.brres", "itemBoxNise", 1},
+    {"big_kinoko.brres", "big_kinoko", 1},        {"bomb.brres", "bomb", 1.3f},
+    {"gesso.brres", "gesso", .4f},                {"pow_bloc.brres", "pow_bloc", 1},
+    {"kinoko_p.brres", "kinoko_p", 1},            {"kart_killer.brres", "kart_killer", 1},
+    {"kumo.brres", "kumo", 1.3f},
+}};
+
 struct ObjectRenderer::Impl {
     std::vector<Light> lights;
+    std::array<std::unique_ptr<Prototype>, objectKinds> itemPrototypes;
+    std::unique_ptr<Prototype> blastPrototype;
+    // The blast model's own bones and materials, which every blast's clips start from, its color
+    // clips by name and the end of its bone clip.
+    struct Burst {
+        std::vector<object::Bone> bones;
+        std::vector<object::Material> materials;
+        std::map<std::string, object::Animator> colors;
+        float end = burstEnd;
+    } burst;
+    // Battles: the course's coin model where coins are in play, and the balloons on the karts.
+    Prototype* coinPrototype{};
+    std::unique_ptr<Prototype> balloonPrototype, blueBalloonPrototype;
     std::map<std::string, std::unique_ptr<Prototype>> prototypes;
+    // Each traffic placement's model, keyed by route row.
+    std::map<std::uint16_t, Prototype*> traffic;
     std::vector<Instance> instances;
     std::set<std::string> rejected;
     std::vector<std::string> notes;
     std::unique_ptr<StartingSignal> signal;
     GLuint program{}, sceneBuffer{}, poseBuffer{}, materialBuffer{};
 
-    explicit Impl(const course::CourseAssets& assets) {
+    Impl(const course::CourseAssets& assets, const Selection& selection, bool retro) {
+        const Battle battle = selection.battle;
         try {
             lights = readLights(assets);
         } catch (const std::exception& e) {
@@ -870,57 +964,126 @@ struct ObjectRenderer::Impl {
         const auto names = objectNames(*flow);
         const auto resources = objectNames(*flow, 0x20);
         const auto route = readRoute(assets.kmp());
-        unsigned created = 0, bridges = 0, boxes = 0;
-        for (const auto& object : route.objects) {
-            const int box = RaceItems::itemBox(object) ? int(boxes++) : -1;
+        // What a timed object reads from RaceConfig, as the course physics gets it.
+        const course::RaceSettings settings{engineClass(selection, retro, route.stage.speedFactor).engine,
+                                            assets.courseId};
+        // Each item box object draws its boxes at their places in the race items' order.
+        std::vector<std::pair<int, unsigned>> boxRows(route.objects.size(), {-1, 0});
+        const auto slots = itemBoxSlots(route);
+        for (unsigned i = 0; i < slots.size(); ++i) {
+            auto& [first, count] = boxRows[slots[i].row];
+            if (first < 0) first = int(i);
+            ++count;
+        }
+        unsigned created = 0, bridges = 0;
+        for (std::size_t row = 0; row < route.objects.size(); ++row) {
+            const auto& object = route.objects[row];
+            const auto [box, boxCount] = boxRows[row];
             // Bridges are numbered as the course physics loads them.
             const bool bridge = object.id == course::BridgeCollision::objectId && (object.presence & 1);
             const unsigned bridgeIndex = bridge ? bridges++ : 0;
+            const bool analytic = course::AnalyticFloors::covers(object.id);
+            const bool flexible = analytic && course::AnalyticFloors::posed(object.id);
+            const bool moving = course::MovingObject::covers(object.id);
+            const auto movingModel = course::MovingObject::modelFile(object.id);
             const auto name = names.find(object.id);
             if (name == names.end() || !modelled(name->second)) continue;
             const unsigned index = created++;
             if (!(object.presence & 1)) continue;
-            // The bridge's class name differs from its resource file.
-            const auto& file = bridge ? resources.at(object.id) : name->second;
+            // Traffic is drawn where the race moves it, never at its placement. Time Trials have
+            // no bomb cars.
+            if (Traffic::covers(object.id)) {
+                if (object.id != Traffic::bombId || selection.trial == Trial::none)
+                    loadTraffic(assets, route, row, resources.at(object.id), retro);
+                continue;
+            }
+            // Coin placements (115) are only where Coin Runners puts its coins; the round draws them.
+            const bool coin = object.id == 115 && battle != Battle::none;
+            if (coin && battle != Battle::coin) continue;
+            // Some class names differ from their resource files, as TownBridgeDSc and DKturibashiGCc do.
+            // An escalator group draws its two flights with the escalator model, and every item box
+            // kind the box model. A Retro placement first looks for its own indexed file (803D2320)
+            // but keeps the plain model name inside it.
+            const std::string stem = box >= 0               ? "itembox"
+                                     : bridge || analytic   ? resources.at(object.id)
+                                     : !movingModel.empty() ? movingModel
+                                                            : name->second;
+            const auto file = retro ? course::indexedResource(route, row, stem, ".brres", assets.members) : stem;
             const auto* brres = assets.find(file + ".brres");
             if (!brres) continue;
+            // A falling piece draws the model of its own number from the shared resource file.
+            std::optional<course::FallingPiece> piece;
+            if (object.id == course::FallingPiece::objectId)
+                piece.emplace(point(object.position), point(object.rotation), point(object.scale), object.settings,
+                              settings);
+            const auto model = piece ? piece->name() : stem;
+            const auto key = piece ? file + "/" + model : file;
             // An object whose resource cannot be drawn is left out on its own.
-            auto& prototype = prototypes[file];
-            if (!prototype && !rejected.contains(file)) {
+            auto& prototype = prototypes[key];
+            if (!prototype && !rejected.contains(key)) {
                 try {
-                    prototype = std::make_unique<Prototype>(*brres, file, lights);
+                    prototype = std::make_unique<Prototype>(*brres, model, lights);
                     for (const auto& m : prototype->model.materials)
                         if (!m.problem.empty()) notes.push_back(file + " material " + m.name + ": " + m.problem);
                 } catch (const std::exception& e) {
-                    rejected.insert(file);
-                    notes.push_back(file + ": " + e.what());
+                    rejected.insert(key);
+                    notes.push_back(key + ": " + e.what());
                 }
             }
             if (!prototype) {
-                prototypes.erase(file);
+                prototypes.erase(key);
+                continue;
+            }
+            if (coin) {
+                coinPrototype = prototype.get();
                 continue;
             }
             Instance instance;
             instance.prototype = prototype.get();
             instance.index = index;
+            instance.row = row;
             instance.world = placement(object.position, object.rotation, object.scale);
             if (name->second == "sun") prototype->background = true;
-            if (name->second == "itembox") {
-                instance.behavior = Behavior::itembox;
-                instance.box = box;
+            if (box >= 0) {
                 // Box textures run at three quarters speed from before the first scene frame.
                 prototype->rate = .75f;
                 prototype->offset = 14;
-                // Boxes float above their marker, raised further by the seventh setting.
+                // Boxes float above their marker, raised further by the seventh setting, until
+                // the race items place them. A launcher's boxes take the next spin phases.
                 Vec3 at = object.position;
                 at.y += 180.f + float(std::int16_t(object.settings[6]));
-                instance.world = placement(at, {}, {.9f, .9f, .9f});
+                for (unsigned child = 0; child < boxCount; ++child) {
+                    Instance part;
+                    part.prototype = prototype.get();
+                    part.behavior = Behavior::itembox;
+                    part.index = index + child;
+                    part.row = row;
+                    part.box = box + int(child);
+                    part.world = placement(at, {}, {.9f, .9f, .9f});
+                    instances.push_back(std::move(part));
+                }
+                continue;
             } else if (bridge) {
                 instance.behavior = Behavior::bridge;
                 instance.bridge = bridgeIndex;
                 instance.position = object.position;
                 instance.rotation = object.rotation;
                 instance.scale = object.scale;
+            } else if (flexible) {
+                instance.floor = object.id;
+                if (findFloorJoints(instance, prototype->model)) instance.behavior = Behavior::floor;
+                else notes.push_back(file + ": missing joints of the moving floor");
+            } else if (piece) {
+                instance.behavior = Behavior::piece;
+                instance.scale = object.scale;
+                instance.piece = piece;
+                instance.pieceRotation.emplace(piece->placement().radians);
+            } else if (moving) {
+                // An object that cannot move, as a flame pole without a largest scale, stays put.
+                instance.rotation = object.rotation;
+                instance.movers = course::MovingObject::make(object.id, point(object.position), point(object.rotation),
+                                                             point(object.scale), object.settings);
+                if (!instance.movers.empty()) instance.behavior = Behavior::mover;
             } else if (auto platform = course::Platform::make(object.id, point(object.position), point(object.rotation),
                                                               point(object.scale), object.settings)) {
                 instance.behavior = Behavior::platform;
@@ -943,8 +1106,52 @@ struct ObjectRenderer::Impl {
         } catch (const std::exception& e) {
             notes.push_back(std::string("starting signal: ") + e.what());
         }
+        // Time Trials only use mushrooms, so they load no item models.
+        const auto loadItem = [&](const char* file, const char* model) -> std::unique_ptr<Prototype> {
+            const auto* brres = assets.find(file);
+            if (!brres) return notes.push_back(std::string(file) + ": missing"), nullptr;
+            try {
+                return std::make_unique<Prototype>(*brres, model, lights);
+            } catch (const std::exception& e) {
+                notes.push_back(std::string(file) + ": " + e.what());
+                return nullptr;
+            }
+        };
+        if (selection.trial == Trial::none) {
+            const bool megaCloud = megaCloudLook(retro, selection.cloudType) && assets.find(megaCloudModelFile);
+            for (unsigned k = 0; k < objectKinds; ++k) {
+                // The Mega cloud keeps the regular model's name and scale.
+                const bool mega = megaCloud && k == unsigned(ItemObject::cloud);
+                itemPrototypes[k] = loadItem(mega ? megaCloudModelFile : itemModels[k].file, itemModels[k].model);
+            }
+            blastPrototype = loadItem("bombCore.brres", "bombCore");
+            if (blastPrototype) {
+                const auto& model = blastPrototype->model;
+                burst.bones = model.bones;
+                burst.materials = model.materials;
+                if (!blastPrototype->animator.empty()) burst.end = blastPrototype->animator.duration();
+                // Without its color clips a blast keeps the model's colors.
+                try {
+                    for (const char* name : burstColorClips)
+                        burst.colors[name] = object::Animator(blastPrototype->resource, model, name);
+                } catch (const std::exception& e) {
+                    burst.colors.clear();
+                    notes.push_back(std::string("bombCore.brres color clips: ") + e.what());
+                }
+            }
+        }
+        if (battle == Battle::balloon) {
+            // Common.szs holds the red balloon (ballon) and the blue team's (ballon_b).
+            balloonPrototype = loadItem("balloon.brres", "ballon");
+            blueBalloonPrototype = loadItem("balloon.brres", "ballon_b");
+        }
         program = link();
         for (auto& [name, prototype] : prototypes) prototype->upload();
+        for (auto& prototype : itemPrototypes)
+            if (prototype) prototype->upload();
+        if (blastPrototype) blastPrototype->upload();
+        if (balloonPrototype) balloonPrototype->upload();
+        if (blueBalloonPrototype) blueBalloonPrototype->upload();
         if (signal) signal->upload();
         GLuint buffers[3];
         glCreateBuffers(3, buffers);
@@ -954,6 +1161,37 @@ struct ObjectRenderer::Impl {
         glNamedBufferStorage(sceneBuffer, sizeof(SceneBlock), nullptr, GL_DYNAMIC_STORAGE_BIT);
         glNamedBufferStorage(poseBuffer, sizeof(PoseBlock), nullptr, GL_DYNAMIC_STORAGE_BIT);
         glNamedBufferStorage(materialBuffer, sizeof(MaterialBlock), nullptr, GL_DYNAMIC_STORAGE_BIT);
+    }
+
+    // A traffic placement's model (806D5EE4): by its appearance setting (TrafficView::variant), a
+    // truck in blue, orange or green, a car in blue, red or yellow, or the bomb car. Other
+    // appearances draw nothing. A Retro placement may have its own indexed file.
+    void loadTraffic(const course::CourseAssets& assets, const CourseRoute& route, std::size_t row,
+                     const std::string& resource, bool retro) {
+        const auto& object = route.objects[row];
+        const auto variant = std::int16_t(object.settings[3]);
+        const bool bomb = object.id == Traffic::bombId;
+        if (!bomb && (variant < 0 || variant > 2)) return;
+        const std::string model = bomb                             ? resource
+                                  : object.id == Traffic::truckId ? resource + '_' + "bog"[variant]
+                                                                   : std::string("K_car_") + "bry"[variant];
+        const auto file = retro ? course::indexedResource(route, row, resource, ".brres", assets.members) : resource;
+        const auto* brres = assets.find(file + ".brres");
+        if (!brres) return notes.push_back(file + ".brres: missing");
+        const auto key = file + "/" + model;
+        auto& prototype = prototypes[key];
+        if (!prototype && !rejected.contains(key)) {
+            try {
+                prototype = std::make_unique<Prototype>(*brres, model, lights);
+            } catch (const std::exception& e) {
+                rejected.insert(key);
+                notes.push_back(key + ": " + e.what());
+            }
+        }
+        if (prototype)
+            traffic[std::uint16_t(row)] = prototype.get();
+        else
+            prototypes.erase(key);
     }
 
     ~Impl() {
@@ -975,7 +1213,7 @@ struct ObjectRenderer::Impl {
             const float fraction = tick - float(whole);
             if (fraction > 0 && b != a) a += (b > a ? b - a : b + 360.f - a) * fraction;
             object::Bone spin;
-            spin.translation = {instance.world[3], instance.world[7] + box.lift, instance.world[11]};
+            spin.translation = {box.center.x, box.center.y + box.lift, box.center.z};
             spin.rotation = {a, a, a};
             spin.scale = {box.scale, box.scale, box.scale};
             return object::localMatrix(spin);
@@ -997,6 +1235,10 @@ struct ObjectRenderer::Impl {
         Matrix world;
         std::vector<Matrix> bones;
         float depth;
+        // A blast's clip frame and color clip, which pose the shared model again just before it
+        // draws, so that each blast keeps its own look in every pass.
+        float burstFrame = -1;
+        const object::Animator* burstColors{};
     };
 
     // A moving platform as its collision stood on this tick, blended toward the next tick's
@@ -1023,10 +1265,77 @@ struct ObjectRenderer::Impl {
         return {instance.prototype, world, std::move(bones), object::multiply(view.view, world)[11]};
     }
 
-    void draw(const RaceFrame& frame) {
+    // A moving object as its collision stood on this tick, blended toward the next tick's clock in
+    // a subframe.
+    Pending moverPose(const Instance& instance, const course::MovingObject& mover, const RaceFrame& frame,
+                      const course::View& view) const {
+        const auto pose = mover.between(frame.objectClock, frame.nextObjectClock, frame.fraction);
+        // Only the roulette turns its model; the others keep the route rotation.
+        auto rotation = instance.rotation;
+        if (mover.kind() == course::MovingObject::Kind::roulette)
+            rotation.y += (pose.radians[1] - mover.pose(0).radians[1]) * (180 / std::numbers::pi_v<float>);
+        const auto world = placement(vec(pose.position), rotation, vec(pose.size));
+        return {instance.prototype, world, {}, object::multiply(view.view, world)[11]};
+    }
+
+    // A flexible floor as its object posed the joints on this tick, blended toward the next
+    // tick's clock in a subframe. The rope bridge turns its joints; the net and the wave road
+    // move theirs.
+    Pending floorPose(const Instance& instance, const RaceFrame& frame, const course::View& view) const {
+        using course::AnalyticFloors;
+        const auto& model = instance.prototype->model;
+        const auto a = AnalyticFloors::pose(instance.floor, frame.objectClock);
+        const auto b = AnalyticFloors::pose(instance.floor, frame.nextObjectClock);
+        auto posed = model.bones;
+        // The rope bridge narrows its root once when it is created (0x80805AD8).
+        if (instance.floorRoot >= 0) posed[unsigned(instance.floorRoot)].scale = {.8f, 1, 1};
+        for (unsigned k = 0; k < instance.floorJoints.size(); ++k) {
+            auto& bone = posed[instance.floorJoints[k]];
+            object::Vector& target = instance.floor == AnalyticFloors::bridgeId ? bone.rotation : bone.translation;
+            for (unsigned i = 0; i < 3; ++i) target[i] = std::lerp(a.joints[k][i], b.joints[k][i], frame.fraction);
+        }
+        std::vector<Matrix> locals;
+        for (const auto& bone : posed) locals.push_back(object::localMatrix(bone));
+        return {instance.prototype, instance.world, boneWorlds(model, instance.world, locals),
+                object::multiply(view.view, instance.world)[11]};
+    }
+
+    // Coins on the field, and each kart's balloons in a row over its back, blue for the blue team.
+    // Size and spacing are inferred from the observed frames; the original's balloon motion is not
+    // ported.
+    void battleObjects(const RaceFrame& frame, std::vector<Pending>& pending) const {
         const auto& view = frame.view;
-        const float tick = std::max(0.f, frame.animationTick);
-        const SavedState saved;
+        // The upright coin turns about its vertical axis above its placement (rate and height
+        // inferred from the observed Coin Runners frames).
+        constexpr float coinLift = 90, coinTurn = 4;
+        const float yaw = std::remainder(coinTurn * std::max(0.f, frame.animationTick), 360.f);
+        if (coinPrototype)
+            for (const Vec3 at : frame.battle.coins) {
+                const auto world = placement(at + Vec3{0, coinLift, 0}, {0, yaw, 0}, {1, 1, 1});
+                pending.push_back({coinPrototype, world, {}, object::multiply(view.view, world)[11]});
+            }
+        if (!balloonPrototype) return;
+        for (unsigned i = 0; i < frame.racerCount; ++i) {
+            const auto& racer = frame.battle.racers[i];
+            const unsigned count = racer.out ? 0 : std::min(racer.balloons, 5u);
+            const auto& pose = frame.racers[i].pose;
+            const Vec3 right{pose[0], pose[4], pose[8]}, up{pose[1], pose[5], pose[9]};
+            const Vec3 forward{pose[2], pose[6], pose[10]};
+            const Vec3 at{pose[3], pose[7], pose[11]};
+            auto* model = racer.team == 2 && blueBalloonPrototype ? blueBalloonPrototype.get() : balloonPrototype.get();
+            for (unsigned k = 0; k < count; ++k) {
+                const float side = (float(k) - float(count - 1) * .5f) * 90.f;
+                const float lift = 115.f + (k % 2 ? 0.f : 15.f);
+                const Vec3 spot = at + right * side + up * lift - forward * 60.f;
+                const float yaw = std::atan2(forward.x, forward.z) * (180.f / std::numbers::pi_v<float>);
+                const auto world = placement(spot, {0, yaw, 0}, {5, 5, 5});
+                pending.push_back({model, world, {}, object::multiply(view.view, world)[11]});
+            }
+        }
+    }
+
+    // Binds the program and the frame's scene block. The caller saves the GL state.
+    void begin(const course::View& view) {
         glUseProgram(program);
         glBindBufferBase(GL_UNIFORM_BUFFER, 0, sceneBuffer);
         glBindBufferBase(GL_UNIFORM_BUFFER, 1, poseBuffer);
@@ -1045,10 +1354,76 @@ struct ObjectRenderer::Impl {
             scene.cosine[i][0] = scene.distance[i][0] = 1;
         }
         glNamedBufferSubData(sceneBuffer, 0, sizeof scene, &scene);
+    }
 
+    bool isItem(const Prototype* prototype) const {
+        return prototype == blastPrototype.get() ||
+               std::any_of(itemPrototypes.begin(), itemPrototypes.end(), [&](const auto& p) { return p.get() == prototype; });
+    }
+
+    // Poses the shared blast model for one blast. Bones, texture matrices and colors start again
+    // from the model's own, so nothing of another blast stays.
+    void poseBurst(float frame, const object::Animator* colors) {
+        auto& prototype = *blastPrototype;
+        auto& model = prototype.model;
+        model.bones = burst.bones;
+        model.materials = burst.materials;
+        prototype.animator.apply(model, frame);
+        if (colors) colors->apply(model, frame);
+        for (unsigned i = 0; i < model.materials.size(); ++i)
+            prototype.blocks[i] = prototype.registers(model.materials[i], lights);
+    }
+
+    void addBurst(const ItemObjectView& object, const course::View& view, std::vector<Pending>& pending) {
+        if (!blastPrototype || !burstShown(object.age, burst.end)) return;
+        const auto found = burst.colors.find(burstColorClip(object.kind == ItemObject::blueShell, object.team));
+        const auto* colors = found == burst.colors.end() ? nullptr : &found->second;
+        poseBurst(object.age, colors);
+        const auto& model = blastPrototype->model;
+        const auto world = placement(object.position, {}, {burstScale, burstScale, burstScale});
+        Pending part{blastPrototype.get(), world, boneWorlds(model, world, boneLocals(model)),
+                     object::multiply(view.view, world)[11]};
+        part.burstFrame = object.age;
+        part.burstColors = colors;
+        pending.push_back(std::move(part));
+    }
+
+    // Item objects at their simulated, subframe blended positions, and the bullets that carry
+    // their racers.
+    void addItems(const RaceFrame& frame, std::vector<Pending>& pending) {
+        const auto& view = frame.view;
+        for (const auto& object : frame.items.objects) {
+            if (object.blast) {
+                addBurst(object, view, pending);
+                continue;
+            }
+            auto* prototype = itemPrototypes[unsigned(object.kind)].get();
+            if (!prototype) continue;
+            const float scale = itemModels[unsigned(object.kind)].scale * object.scale;
+            const auto world = placement(object.position, {0, object.yaw + object.spin, 0}, {scale, scale, scale});
+            const auto eye = object::multiply(view.view, world);
+            pending.push_back({prototype, world, {}, eye[11]});
+        }
+        if (auto* bullet = itemPrototypes[unsigned(ItemObject::bullet)].get())
+            for (unsigned i = 0; i < frame.racerCount; ++i) {
+                if (!frame.items.status[i].bullet) continue;
+                Matrix world{};
+                std::copy(frame.racers[i].pose.begin(), frame.racers[i].pose.end(), world.begin());
+                const auto eye = object::multiply(view.view, world);
+                pending.push_back({bullet, world, {}, eye[11]});
+            }
+    }
+
+    void draw(const RaceFrame& frame) {
+        const auto& view = frame.view;
+        const float tick = std::max(0.f, frame.animationTick);
+        const SavedState saved;
+        begin(view);
         std::vector<Pending> pending;
         for (auto& [name, prototype] : prototypes) prototype->animate(prototype->rate * (tick + prototype->offset));
         for (auto& instance : instances) {
+            // The frame's own enable.cobj state for the camera racer, never the physics.
+            if (!frame.presence.drawn(instance.row)) continue;
             if (instance.behavior == Behavior::bridge) {
                 // The simulated pose: its tilt replaces the Z rotation and sets the clip frame.
                 // Without one the bridge stays level, as before the countdown.
@@ -1066,14 +1441,51 @@ struct ObjectRenderer::Impl {
                 pending.push_back(platformPose(instance, frame, view));
                 continue;
             }
+            if (instance.behavior == Behavior::floor) {
+                pending.push_back(floorPose(instance, frame, view));
+                continue;
+            }
+            if (instance.behavior == Behavior::piece) {
+                const auto pose = instance.piece->between(frame.objectClock.raceTimer, frame.nextObjectClock.raceTimer,
+                                                          frame.fraction);
+                // The model takes the transform the last update copied (0x80819400), one calcRPY
+                // round behind the collision: updates - 1 rounds in every phase, on the tick's own
+                // clock. This stepper is the renderer's, so redraws never reach the simulation.
+                const auto updates = frame.objectClock.updates;
+                const auto radians = instance.pieceRotation->after(updates ? updates - 1 : 0);
+                constexpr float toDegrees = 180 / std::numbers::pi_v<float>;
+                const Vec3 rotation{radians[0] * toDegrees, radians[1] * toDegrees, radians[2] * toDegrees};
+                const auto world = placement(vec(pose.position), rotation, instance.scale);
+                pending.push_back({instance.prototype, world, {}, object::multiply(view.view, world)[11]});
+                continue;
+            }
+            if (instance.behavior == Behavior::mover) {
+                for (const auto& mover : instance.movers)
+                    if (!mover.pose(frame.objectClock).removed) pending.push_back(moverPose(instance, mover, frame, view));
+                continue;
+            }
             // Taken item boxes hide and then grow back as the race items report.
-            ItemBoxView box;
+            ItemBoxView box{.center = {instance.world[3], instance.world[7], instance.world[11]}};
             if (instance.box >= 0 && unsigned(instance.box) < frame.items.boxes.size()) box = frame.items.boxes[instance.box];
             if (!box.visible) continue;
             const auto world = worldAt(instance, tick, box);
             const auto eye = object::multiply(view.view, world);
             pending.push_back({instance.prototype, world, {}, eye[11]});
         }
+        // Traffic as the scene left it, blended between updates there. The pose keeps the
+        // vehicle's up and squares its forward to it, as the race's own transform does.
+        for (const auto& vehicle : frame.traffic) {
+            const auto model = traffic.find(vehicle.row);
+            if (!vehicle.visible || model == traffic.end() || !frame.presence.drawn(vehicle.row)) continue;
+            const Vec3 y = normalized(vehicle.up), z = normalized(vehicle.forward - y * dot(vehicle.forward, y));
+            if (length(y) == 0 || length(z) == 0) continue;
+            const Vec3 x = cross(y, z), s = vehicle.scale, p = vehicle.position;
+            const Matrix world{x.x * s.x, y.x * s.y, z.x * s.z, p.x, x.y * s.x, y.y * s.y, z.y * s.z, p.y,
+                               x.z * s.x, y.z * s.y, z.z * s.z, p.z};
+            pending.push_back({model->second, world, {}, object::multiply(view.view, world)[11]});
+        }
+        addItems(frame, pending);
+        battleObjects(frame, pending);
         if (signal)
             for (auto& part : signal->parts(frame, lights)) {
                 const auto eye = object::multiply(view.view, part.world);
@@ -1084,15 +1496,38 @@ struct ObjectRenderer::Impl {
                 std::stable_sort(pending.begin(), pending.end(),
                                  [](const Pending& a, const Pending& b) { return a.depth < b.depth; });
             for (const auto& p : pending) {
+                // Blended item parts follow the racers in drawItemEffects.
+                const unsigned passes = !translucent         ? opaquePass
+                                        : isItem(p.prototype) ? unblendedPass
+                                                              : unblendedPass | blendedPass;
+                if (!(p.prototype->passes & passes)) continue;
+                if (p.burstFrame >= 0) poseBurst(p.burstFrame, p.burstColors);
                 const auto& model = p.prototype->model;
                 submit(*p.prototype, p.world, p.bones.empty() ? boneWorlds(model, p.world, boneLocals(model)) : p.bones,
-                       view, translucent);
+                       view, passes);
             }
         }
     }
 
+    void drawItemEffects(const RaceFrame& frame) {
+        std::vector<Pending> pending;
+        addItems(frame, pending);
+        std::erase_if(pending, [](const Pending& p) { return !(p.prototype->passes & blendedPass); });
+        if (pending.empty()) return;
+        const SavedState saved;
+        begin(frame.view);
+        std::stable_sort(pending.begin(), pending.end(), [](const Pending& a, const Pending& b) { return a.depth < b.depth; });
+        for (const auto& p : pending) {
+            if (p.burstFrame >= 0) poseBurst(p.burstFrame, p.burstColors);
+            const auto& model = p.prototype->model;
+            submit(*p.prototype, p.world, p.bones.empty() ? boneWorlds(model, p.world, boneLocals(model)) : p.bones,
+                   frame.view, blendedPass);
+        }
+    }
+
+    // Draws the prototype's batches in the given passes.
     void submit(Prototype& prototype, const Matrix& world, const std::vector<Matrix>& bones, const course::View& view,
-                bool translucent) {
+                unsigned passes) {
         const auto& camera = view.view;
         const auto& model = prototype.model;
         // Depth of the object's origin, in the course pass's depth mapping.
@@ -1128,8 +1563,7 @@ struct ObjectRenderer::Impl {
         for (const auto& batch : prototype.batches) {
             const auto& draw = model.draws[batch.draw];
             const auto& material = model.materials[batch.material];
-            if (draw.translucent != translucent || !model.bones[draw.bone].visible || !material.problem.empty())
-                continue;
+            if (!(batch.pass & passes) || !model.bones[draw.bone].visible || !material.problem.empty()) continue;
             // Crowd faces are generated at run time from the console's Mii data.
             if (std::any_of(material.samplers.begin(), material.samplers.end(),
                             [](const auto& s) { return s.texture == "Mii_Faces_dummy"; }))
@@ -1202,9 +1636,9 @@ struct ObjectRenderer::Impl {
     }
 };
 
-ObjectRenderer::ObjectRenderer(const std::filesystem::path&, const std::filesystem::path&,
-                               const course::CourseAssets& assets, const Selection&, const rider::Grid&)
-    : impl(std::make_unique<Impl>(assets)) {}
+ObjectRenderer::ObjectRenderer(const std::filesystem::path&, const std::filesystem::path& mod,
+                               const course::CourseAssets& assets, const Selection& selection, const rider::Grid&)
+    : impl(std::make_unique<Impl>(assets, selection, !mod.empty())) {}
 
 ObjectRenderer::~ObjectRenderer() = default;
 
@@ -1223,6 +1657,7 @@ void ObjectRenderer::update(const RaceFrame& frame) {
 }
 
 void ObjectRenderer::draw(const RaceFrame& frame) { impl->draw(frame); }
+void ObjectRenderer::drawItemEffects(const RaceFrame& frame) { impl->drawItemEffects(frame); }
 
 const std::vector<std::string>& ObjectRenderer::diagnostics() const { return impl->notes; }
 

@@ -4,9 +4,11 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <initializer_list>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -16,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "archive.hpp"
 #include "art/title_renderer.hpp"
@@ -32,6 +35,7 @@
 #include "presentation.hpp"
 #include "prompt/fonts/message.hpp"
 #include "prompt/prompt.hpp"
+#include "race/battle.hpp"
 #include "race/course_assets.hpp"
 #include "race/race_frame.hpp"
 #include "race/race_scene.hpp"
@@ -50,6 +54,9 @@ using menu::Input;
 using menu::number;
 using menu::Screen;
 using menu::Script;
+
+// Retro Rewind's speed for a course stream replayed as the fast version.
+constexpr float retroFastPitch = 1.06f;
 
 std::uint8_t opacity(std::uint8_t from, std::uint8_t to, float fraction) {
     return std::uint8_t(std::lround(std::lerp(float(from), float(to), fraction)));
@@ -107,6 +114,7 @@ struct TitleScene {
                               [=](unsigned cup, unsigned race, unsigned variant, unsigned engineClass) {
                                   return trial::staffGhost(files, mod, cup, race, variant, engineClass);
                               }});
+        flow.setBattleStages(course::battleArenaCount(files, mod));
         fade.duration = 20;
         fade.begin(port::display::Fade::in);
         page.activate();
@@ -167,7 +175,30 @@ struct TitleScene {
         flow.returnToTrialSetup(character);
         nextSection = -1;
     }
+    void continueSeries(const race::Selection& next) {
+        flow.continueSeries(next);
+        nextSection = -1;
+    }
 };
+
+// The disc and Retro Rewind open streams by case-insensitive name, in the order given.
+Path findStream(const Path& folder, std::initializer_list<std::string_view> names) {
+    const auto same = [](std::string_view a, std::string_view b) {
+        return std::ranges::equal(a, b,
+                                  [](unsigned char x, unsigned char y) { return std::tolower(x) == std::tolower(y); });
+    };
+    std::error_code error;
+    for (const auto name : names)
+        for (const auto& entry : std::filesystem::directory_iterator(folder, error))
+            if (same(entry.path().filename().string(), name) && entry.is_regular_file(error)) return entry.path();
+    return {};
+}
+
+// A Grand Prix finish fanfare by final place. No sixth place was observed. It
+// takes the higher places' fanfare as the upper half of the field.
+FinishMusic placeMusic(unsigned place) {
+    return place == 1 ? FinishMusic::firstPlace : place <= 6 ? FinishMusic::higherPlace : FinishMusic::lowerPlace;
+}
 
 MenuCue cupCue(grand_prix::Action action) {
     using Action = grand_prix::Action;
@@ -187,6 +218,18 @@ struct Startup {
     DisplayFrame opening;
     bool interpolate{};
     MenuCue cue{};
+    // Race music events of this tick, and the highest lap the player has reached.
+    bool finalLap{};
+    unsigned checkpointMusic{};
+    std::optional<FinishMusic> finishMusic;
+    unsigned lapReached{};
+    // The local roulette and the battle clock as this tick's race update left them, if it had one.
+    struct Roulette {
+        bool loop{};
+        RouletteAward award{};
+    };
+    std::optional<Roulette> roulette;
+    std::optional<unsigned> battleClock;
     bool retro;
     bool existing;
     Path files, mod;
@@ -207,6 +250,9 @@ struct Startup {
     trial_results::Summary summary;
     std::shared_ptr<const trial::Recording> attempt;
     std::map<std::array<unsigned, 4>, trial_results::Records> records;
+    // Up and Down held at any tick the race was held stay away from the race until
+    // released, so a direction from the menu starts no wheelie.
+    bool maskUp{}, maskDown{};
     float overlayFraction{};
     unsigned tick{}, titleStart{}, reveal{};
     Bytes pixels;
@@ -235,8 +281,39 @@ struct Startup {
         MenuAudio audio(readFile(files / "sound/revo_kart.brsar"), retro);
         audio.setExistingLicense(existing);
         audio.setOptionMusic(readFile(music / "o_Option_32.brstm"));
-        audio.setRaceMusic(readFile(music / "o_Crs_In_Fan.brstm"), readFile(music / "o_Start32_fan.brstm"));
+        audio.setRaceMusic(readFile(music / "o_Crs_In_Fan.brstm"), readFile(music / "o_Start32_fan.brstm"),
+                           readFile(music / "o_Start2_32_fan.brstm"));
         return audio;
+    }
+
+    // A bank stream path relative to sound/. Some bank names differ from the disc's in case.
+    Path discStream(const std::string& bank) const {
+        const auto path = files / "sound" / bank;
+        const auto found = findStream(path.parent_path(), {path.filename().string()});
+        return found.empty() ? path : found;
+    }
+
+    course::CourseSelection courseOf(const race::Selection& choice) const {
+        if (choice.battle != race::Battle::none)
+            return course::selectBattle(files, mod, race::battleArena(choice, retro));
+        return course::selectGrandPrix(files, mod, choice.cup, choice.race, choice.variant);
+    }
+
+    // The file stem Retro Rewind gives a replaced course's own streams, or empty for a disc course.
+    // Battle stages play their slot's disc music.
+    std::string replacedStem(const race::Selection& choice) const {
+        if (!retro || choice.battle != race::Battle::none) return {};
+        const auto course = courseOf(choice);
+        return course.archive.starts_with("Tracks/") ? Path(course.archive).stem().string() : std::string{};
+    }
+
+    // A finish stream, replaced by the course's own copy when it has one (<stem>_<bank file name>).
+    Path finishStream(const MenuAudio& audio, FinishMusic music) const {
+        const auto bank = audio.finishMusicPath(music);
+        if (const auto stem = replacedStem(*chosen); !stem.empty())
+            if (auto own = findStream(mod / "strm", {stem + "_" + Path(bank).filename().string()}); !own.empty())
+                return own;
+        return discStream(bank);
     }
 
     std::span<const std::int16_t> audioStep(MenuAudio& audio) const {
@@ -246,25 +323,52 @@ struct Startup {
             // Audio begins two ticks before the first camera view.
             const auto& choice = chosen.value();
             audio.setEngineClass(choice.engineClass);
-            const auto course = course::selectGrandPrix(files, mod, choice.cup, choice.race, choice.variant);
-            Path music;
-            if (retro && course.archive.starts_with("Tracks/"))
-                music = mod / "strm" / (Path(course.archive).stem().string() + "_N.brstm");
-            if (music.empty() || !std::filesystem::is_regular_file(music))
-                music = files / "sound" / audio.courseMusicPath(course.musicId);
+            audio.setTimeTrial(choice.trial != race::Trial::none);
+            const auto course = courseOf(choice);
+            const auto stem = replacedStem(choice);
+            const auto own = mod / "strm";
+            Path music, fast;
+            std::vector<Bytes> segments;
+            Bytes fanfare;
+            bool replay = false;
+            if (!stem.empty()) {
+                // A replaced course without its own fast version replays the normal one faster.
+                music = findStream(own, {stem + "_N.brstm"});
+                fast = findStream(own, {stem + "_final.brstm", stem + "_F.brstm"});
+                replay = fast.empty() && !music.empty();
+                // Numbered normal streams follow while each next one exists. Checkpoints select them.
+                for (unsigned part = 2; !music.empty(); ++part) {
+                    const auto next = findStream(own, {stem + "_N" + std::to_string(part) + ".brstm"});
+                    if (next.empty()) break;
+                    segments.push_back(readFile(next));
+                }
+                if (const auto group = findStream(own, {stem + "_GRP_RACE.brwsd"}); !group.empty())
+                    fanfare = readFile(group);
+            }
+            if (music.empty()) music = discStream(audio.courseMusicPath(course.musicId));
+            if (fast.empty() && !replay) fast = discStream(audio.fastMusicPath(course.musicId));
             audio.setCourseMusic(readFile(music), course.musicId);
+            audio.setCourseSegments(segments);
+            audio.setFastMusic(replay ? Bytes{} : readFile(fast), course.musicId, replay ? retroFastPitch : 1);
+            audio.setLapFanfare(fanfare);
             // A replacement course may reuse a music slot, so name the PAL Luigi Circuit directly.
             audio.setAudience(!retro && course.courseId == 8);
         }
         if (track) {
             const auto& frame = track->logicalFrame();
             const auto& driver = frame.racers.front();
-            // Time Trials have no rank chimes.
-            if (chosen->trial == race::Trial::none) audio.setPlace(frame.status.place);
+            // Time Trials and battles have no rank chimes.
+            if (chosen->trial == race::Trial::none && chosen->battle == race::Battle::none)
+                audio.setPlace(frame.status.place);
             audio.setAudienceZone(driver.state.audienceZone);
             audio.setEngine(driver.entry.vehicleId, std::copysign(driver.state.speedRatio, driver.state.speed),
                             driver.accelerate);
         }
+        if (checkpointMusic) audio.checkpoint(checkpointMusic);
+        if (finalLap) audio.finalLap();
+        if (finishMusic) audio.finishRace(readFile(finishStream(audio, *finishMusic)), *finishMusic);
+        if (roulette) audio.itemRoulette(roulette->loop, roulette->award);
+        if (battleClock) audio.battleClock(*battleClock);
         return audio.advance(tick, titleStart, cue);
     }
 
@@ -280,6 +384,11 @@ struct Startup {
 
     void advance(Input input) {
         cue = MenuCue::none;
+        finalLap = false;
+        checkpointMusic = 0;
+        finishMusic.reset();
+        roulette.reset();
+        battleClock.reset();
         if (++tick < 4) return;
         if (artwork) {
             opening = introduction.advance(input.confirm);
@@ -317,7 +426,7 @@ struct Startup {
             if (!selection || (section != port::cup::raceSection && section != port::trial::raceSection &&
                                section != port::trial::watchSection))
                 return;
-            cup = std::make_unique<grand_prix::Flow>(*selection, retro);
+            cup = std::make_unique<grand_prix::Flow>(*selection, retro, title->flow.racePlan());
             startRace(*selection);
             track->advance(input);
             raceCues();
@@ -330,9 +439,16 @@ struct Startup {
 
     void startRace(const race::Selection& selection) {
         track = std::make_unique<race::RaceScene>(files, mod, selection);
+        lapReached = 1;
         if (!pages) pages = std::make_unique<menu::RacePages>(files, mod);
         results.reset();
-        if (selection.trial != race::Trial::none) results = std::make_unique<trial_results::Flow>(retro);
+        if (selection.trial != race::Trial::none) {
+            using Mode = trial_results::Mode;
+            const auto mode = selection.trial != race::Trial::watch ? Mode::drive
+                              : selection.recording                 ? Mode::replay
+                                                                    : Mode::watch;
+            results = std::make_unique<trial_results::Flow>(retro, mode);
+        }
         // The cup pages draw over the race HUD target and hide the HUD behind them.
         auto& hud = track->layers().hud;
         hud = [this, draw = std::move(hud)](const race::RaceFrame& frame) {
@@ -351,12 +467,36 @@ struct Startup {
         if (status.phase == race::Phase::grid && !status.gridTick) cue = MenuCue::raceGrid;
         if (status.phase == race::Phase::racing && status.gridTick == port::cup::RaceTiming::raceStart)
             cue = MenuCue::raceGo;
+        checkpointMusic |= status.musicFlags;
+        // The roulette asks for its loop while it updates and the local player has not finished,
+        // which in a battle means the round has not ended (0x80715648). The award has its sound
+        // regardless.
+        const auto& frame = track->logicalFrame();
+        const auto& spin = frame.items.roulettes.front();
+        const bool finished = frame.racers.front().finishMs || status.scoresFinal;
+        roulette = {spin.spun && !finished, spin.awarded == race::Item::none           ? RouletteAward::none
+                                            : spin.awarded == race::Item::thunderCloud ? RouletteAward::thunderCloud
+                                                                                       : RouletteAward::item};
+        if (chosen->battle != race::Battle::none) battleClock = status.remainingMs;
+        // A lap counts once, even when the player crosses back over the line.
+        if (const auto lap = track->logicalFrame().racers.front().lap; lap > lapReached) {
+            lapReached = lap;
+            finalLap = lap == status.laps;
+        }
     }
 
+    bool held() const { return cup->holding() || (results && results->holding()); }
+    bool driving() const { return cup->driving() && (!results || results->driving()); }
+
     void advanceCup(Input input) {
+        maskUp = input.up && (maskUp || held());
+        maskDown = input.down && (maskDown || held());
         // A pause holds the race from the tick after it opens through the resume tick.
-        if (!cup->holding()) {
-            track->advance(cup->driving() ? input : Input{});
+        if (!held()) {
+            auto controls = driving() ? input : Input{};
+            controls.up = controls.up && !maskUp;
+            controls.down = controls.down && !maskDown;
+            track->advance(controls);
             raceCues();
         } else {
             track->hold(input);
@@ -366,10 +506,22 @@ struct Startup {
         if (!cup->finished() && status.phase == race::Phase::finish && cup->selection().trial != race::Trial::none) {
             cup->finishTrial();
             // A watched recording only repeats. Its finish is not an attempt.
-            if (chosen->trial == race::Trial::watch)
+            if (chosen->trial == race::Trial::watch) {
                 results->finishWatch();
-            else
+            } else {
+                finishMusic = trialMusic(frame.racers.front().finishMs);
                 finishAttempt(frame);
+            }
+        } else if (status.timeUp) {
+            // The clock and controls stop at the limit. Scores, ranks and the round's winner are
+            // taken once, from the update the round stops scoring.
+            if (!cup->finished()) cup->endBattle();
+            if (status.scoresFinal && !cup->battleScored()) {
+                const auto round = track->battleResult();
+                rider::Grid grid{};
+                for (unsigned i = 0; i < grid.size(); ++i) grid[i] = frame.racers[i].entry;
+                cup->scoreBattle(grid, round.points, round.winner);
+            }
         } else if (!cup->finished() && status.phase == race::Phase::finish) {
             std::array<grand_prix::Racer, grand_prix::fieldSize> field{};
             rider::Grid grid{};
@@ -379,17 +531,25 @@ struct Startup {
             }
             // The clock at the crossing excludes the finishing update.
             cup->finish(grid, field, grand_prix::timerMs(std::max(status.elapsed, 1u) - 1), status.laps);
+            const auto& result = cup->result();
+            const auto human = std::ranges::find(result, 0u, &grand_prix::Standing::racer);
+            finishMusic = placeMusic(unsigned(human - result.begin()) + 1);
         }
         if (const auto action = cup->step(input, {status.phase, status.gridTick}); action != grand_prix::Action::none)
-            cue = cupCue(action);
-        if (results && trialStep(input)) return;
-        if (cup->toMenu()) {
+            cue = action == grand_prix::Action::accept && cup->choosingCourse() ? MenuCue::seriesCourses : cupCue(action);
+        if (results && trialStep(input, {status.phase, status.gridTick})) return;
+        if (cup->toMenu() || cup->toCourses()) {
             // The display already faded to black. Keep that frame until the menu draws.
+            const auto next = cup->toCourses() ? std::optional(cup->cupState().next()) : std::nullopt;
             results.reset();
             pages.reset();
             track.reset();
             cup.reset();
-            title->returnFromRace();
+            if (next) {
+                title->continueSeries(*next);
+            } else {
+                title->returnFromRace();
+            }
             return;
         }
         if (cup->startRace()) {
@@ -398,6 +558,18 @@ struct Startup {
             track->advance({});
             cue = MenuCue::raceIntro;
         }
+    }
+
+    // Retro Rewind plays the Time Trial fanfare after every observed attempt. On PAL a
+    // ghost race compares the finish with the ghost's recorded time, and a tie wins.
+    FinishMusic trialMusic(unsigned finishMs) const {
+        const auto& selection = *chosen;
+        if (retro || selection.trial != race::Trial::challenge) return FinishMusic::trial;
+        const unsigned ghostMs = selection.ghost       ? selection.ghost->header.finishTime.totalMilliseconds()
+                                 : selection.recording ? selection.recording->finishMs
+                                                       : 0;
+        if (!ghostMs) return FinishMusic::trial;
+        return finishMs <= ghostMs ? FinishMusic::ghostWon : FinishMusic::ghostLost;
     }
 
     // Keep this attempt's exact controls and settings for Retry and Watch Replay, and
@@ -425,10 +597,23 @@ struct Startup {
 
     // Retry races a ghost of the same course and settings: on PAL the attempt just driven,
     // on Retro Rewind its expert ghost while one exists. Watch Replay drives the player's
-    // kart from the attempt.
+    // kart from the attempt. A restart keeps this race as it is, ghost and all, and Start
+    // Race from a staff ghost races it with the player's own setup.
     race::Selection nextTrial(trial_results::Exit exit) const {
         auto next = *chosen;
-        if (exit == trial_results::Exit::loop) return next;
+        if (exit == trial_results::Exit::restart) return next;
+        if (exit == trial_results::Exit::challenge) {
+            const auto player = next.player.value_or(race::Setup{next.driver, next.vehicle, next.costume,
+                                                                 next.transmission, next.automatic});
+            next.driver = player.driver;
+            next.vehicle = player.vehicle;
+            next.costume = player.costume;
+            next.transmission = player.transmission;
+            next.automatic = player.automatic;
+            next.player.reset();
+            next.trial = race::Trial::challenge;
+            return next;
+        }
         next.ghost = nullptr;
         next.recording = attempt;
         next.trial = exit == trial_results::Exit::replay ? race::Trial::watch : race::Trial::challenge;
@@ -439,21 +624,26 @@ struct Startup {
     }
 
     // The finish pages and their exits. True once the race has handed over.
-    bool trialStep(Input input) {
+    bool trialStep(Input input, grand_prix::RaceState race) {
         using trial_results::Exit;
-        if (const auto action = results->step(input); action != grand_prix::Action::none) {
+        if (const auto action = results->step(input, race); action != grand_prix::Action::none) {
             const auto exit = results->choice();
-            cue = action == grand_prix::Action::accept && exit != Exit::none
-                      ? (exit == Exit::courses || exit == Exit::characters ? MenuCue::trialMenu : MenuCue::trialRestart)
-                      : cupCue(action);
+            // Menus over a moving replay open and close without pausing the race audio.
+            const bool watching = chosen->trial == race::Trial::watch;
+            const bool overlay = action == grand_prix::Action::pause || action == grand_prix::Action::resume;
+            if (action == grand_prix::Action::accept && exit != Exit::none)
+                cue = exit == Exit::courses || exit == Exit::characters ? MenuCue::trialMenu : MenuCue::trialRestart;
+            else if (!(watching && overlay))
+                cue = cupCue(action);
         }
         if (results->raceAudio()) cue = MenuCue::raceGrid;
         const auto exit = results->exit();
         switch (exit) {
             case Exit::none: return false;
             case Exit::retry:
-            case Exit::replay:
-            case Exit::loop: {
+            case Exit::restart:
+            case Exit::challenge:
+            case Exit::replay: {
                 const auto next = nextTrial(exit);
                 chosen = next;
                 cup = std::make_unique<grand_prix::Flow>(next, retro);
@@ -482,7 +672,7 @@ struct Startup {
     Bytes drawRace(float fraction) {
         overlayFraction = fraction;
         // A held race has no next frame to blend toward.
-        return track->render(cup->holding() ? 0.f : fraction);
+        return track->render(held() ? 0.f : fraction);
     }
 };
 

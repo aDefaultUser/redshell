@@ -8,6 +8,7 @@
 #include "hud_layout.hpp"
 #include "hud_map.hpp"
 #include "hud_renderer.hpp"
+#include "item_presentation.hpp"
 #include "menu_resources.hpp"
 #include "prompt/fonts/font.hpp"
 #include "prompt/fonts/message.hpp"
@@ -61,6 +62,8 @@ constexpr unsigned closeFrames = 16, openFrames = 10;
 // The displayed race time trails the race clock by two frames. Its
 // millisecond digit in the recordings also varies with the host clock.
 constexpr unsigned timerLag = 2;
+// Layout position of a battle rank, under the time.
+constexpr std::array<float, 2> battleRankAt{255, 120};
 constexpr float frameMilliseconds = 1000.f / 59.94f;
 
 std::string lower(std::string_view text) {
@@ -468,6 +471,11 @@ struct FlyoverTitles {
         // Message text draws with the message font, as in the menus. The
         // layouts name the timer font, which has no lowercase letters.
         for (auto* control : {&*cup, &*course}) control->base.fonts = {"kart_kanji_font.brfnt"};
+        if (selection.battle != Battle::none) {
+            // A battle stage flies over with its name alone, without a cup or class heading.
+            name = assets.label;
+            return;
+        }
         // Retro Rewind's headings come from its own race messages, which list
         // 500cc, 200cc, 150cc and 100cc and drop the hyphen before the race.
         Bytes retroRace;
@@ -498,20 +506,27 @@ struct FlyoverTitles {
             constexpr const char* icons[] = {"kinoko", "flower", "star", "oukan", "koura", "banana", "konoha", "thunder"};
             if (assets.cup < std::size(icons)) icon = std::string("demo/timg/tt_cup_icon_") + icons[assets.cup] + "_00.tpl";
         }
-        heading = substitute(readMessage(race, 0x582 + std::min(selection.race, 3u)),
-                             {readMessage(race, 0x589 + speed), cupName});
+        if (selection.seriesRaces) {
+            const auto text = "Race " + std::to_string(selection.round + 1) + " of " + std::to_string(selection.seriesRaces);
+            heading.assign(text.begin(), text.end());
+        } else {
+            heading = substitute(readMessage(race, 0x582 + std::min(selection.race, 3u)),
+                                 {readMessage(race, 0x589 + speed), cupName});
+        }
     }
 
     void emit(Emitter& out) const {
-        auto title = cup->placed();
-        title.pane("cup_name").text = heading;
-        auto& picture = title.pane("cup_icon");
-        if (icon.empty())
-            picture.flags &= ~1;
-        else
-            out.images["cup_icon"] = icon;
-        out.layout(title, "demo/timg/");
-        out.images.clear();
+        if (!heading.empty()) {
+            auto title = cup->placed();
+            title.pane("cup_name").text = heading;
+            auto& picture = title.pane("cup_icon");
+            if (icon.empty())
+                picture.flags &= ~1;
+            else
+                out.images["cup_icon"] = icon;
+            out.layout(title, "demo/timg/");
+            out.images.clear();
+        }
         auto label = course->placed();
         for (const auto* pane : {"shadow", "course_name"}) label.pane(pane).text = name;
         out.layout(label, "demo/timg/");
@@ -526,6 +541,10 @@ struct Hud::Impl {
     bool mirror{};
     // Time Trials show no place.
     bool trial{};
+    // Battles show the time left, the player's score and either the red and blue totals or the
+    // player's rank, without laps (battle OBSERVATIONS.md, f3100 of both -end runs).
+    bool battle{}, teams{};
+    std::optional<Control> teamScore, points;
     Resources files;
     HudRenderer renderer;
     HudMap map;
@@ -533,6 +552,7 @@ struct Hud::Impl {
     Control time, lap, position, count, mapControl, startLine, chara;
     Control itemWindow;
     Layout itemPictures;  // Item icons by picture name
+    std::optional<std::string> megaCloudPicture;  // Replaces the cloud's icon when present
     std::optional<Control> caption;
     std::u16string captionText;
     std::optional<FlyoverTitles> titles;
@@ -574,7 +594,48 @@ struct Hud::Impl {
         return best ? best->state : ItemWindow{};
     }
 
+    // The player's score in its team's number font, and the red and blue totals: red reads right
+    // to left from the dash, blue left to right, each without leading zeros. Each pane's digit
+    // pattern picks its own color's digit at frames 0 to 9.
+    void battleScores(Emitter& emit, const RaceFrame& frame, float fall) const {
+        const auto& own = frame.battle.racers.front();
+        {
+            auto lyt = points->placed(-slideDistance * points->placement.scale[1] * fall);
+            if (own.team == 2) lyt.fonts.front() = "mario_font_number_blue.brfnt";
+            for (auto& pane : lyt.panes)
+                if (pane.kind == Pane::Kind::text) {
+                    const auto text = std::to_string(std::max(0, own.score));
+                    pane.text.assign(text.begin(), text.end());
+                }
+            emit.layout(lyt);
+        }
+        if (!teamScore) return;
+        auto lyt = teamScore->placed(slideDistance * teamScore->placement.scale[1] * fall);
+        for (const bool red : {true, false}) {
+            const auto digits = std::to_string(std::clamp(frame.battle.teamPoints[red ? 0 : 1], 0, 999));
+            static constexpr const char* names[2][3]{{"blue_a", "blue_b", "blue_c"}, {"red_c", "red_b", "red_a"}};
+            for (unsigned k = 0; k < 3; ++k) {
+                const char* name = names[red][k];
+                auto& pane = lyt.pane(name);
+                if (k >= digits.size()) {
+                    pane.flags &= ~1;
+                    continue;
+                }
+                // Red fills from the dash leftward with the last digit first.
+                const char digit = red ? digits[digits.size() - 1 - k] : digits[k];
+                Layout pattern = teamScore->base;
+                layout::apply(teamScore->animation(std::string("texture_") + name), float(digit - '0'), pattern);
+                for (auto& m : lyt.materials)
+                    if (m.name == name)
+                        for (const auto& t : pattern.materials)
+                            if (t.name == name) m.texture = t.texture;
+            }
+        }
+        emit.layout(lyt);
+    }
+
     std::string itemImage(Item item, int count) const {
+        if (item == Item::thunderCloud && megaCloudPicture) return *megaCloudPicture;
         const auto& picture = itemPictures.pane(itemPicture(item, count));
         return "game_image/timg/" + itemPictures.materials.at(picture.material).texture;
     }
@@ -597,16 +658,26 @@ struct Hud::Impl {
           mapControl(files, "map", "map_1"), startLine(files, "map_start_line", "start_line"),
           chara(files, "map_chara", "map_chara"), itemWindow(files, "item_window_new", "CtrlRaceItemWindow_1_0"),
           itemPictures(layout::readLayout(files.at("game_image/blyt/item.brlyt"))) {
+        battle = selection.battle != Battle::none;
+        teams = battle && selection.teams;
+        if (megaCloudLook(retro, selection.cloudType))
+            if (const auto found = files.files.find(lower(megaCloudLayout)); found != files.files.end())
+                if (auto image = megaCloudImage(found->second); image && files.files.contains(lower(*image)))
+                    megaCloudPicture = std::move(image);
+        if (battle) points.emplace(files, "point", "CtrlRacePoint_1_0");
+        if (teams) teamScore.emplace(files, "battle_total_point", "total_point_1");
         const auto& race = files.at("message/Race.bmg");
         for (unsigned i = 0; i < countText.size(); ++i) countText[i] = readMessage(race, 0x4b1 + i);
         const auto fonts = loadArchive(retro ? mod / "UI/Font.szs" : filesDir / "Scene/UI/Font.szs");
-        for (const auto* name : {"tt_kart_font_rodan_ntlg_pro_b.brfnt", "kart_kanji_font.brfnt"}) {
+        for (const auto* name : {"tt_kart_font_rodan_ntlg_pro_b.brfnt", "kart_kanji_font.brfnt",
+                                 "mario_font_number_red.brfnt", "mario_font_number_blue.brfnt"}) {
             const auto found = fonts.find(name);
             if (found == fonts.end()) throw std::runtime_error("Missing race font " + std::string(name));
             files.fonts.emplace(name, readFont(found->second));
         }
-        if (const auto route = readRoute(assets.kmp()); !route.starts.empty()) start = route.starts.front();
-        if (retro) {
+        // Battle stages have no start line, and their music is the stage slot's, without a caption.
+        if (const auto route = readRoute(assets.kmp()); !route.starts.empty() && !battle) start = route.starts.front();
+        if (retro && !battle) {
             captionText = musicCaption(mod, assets);
             if (!captionText.empty()) caption.emplace(files, "CTInfo", "CTInfo");
         }
@@ -823,7 +894,7 @@ void Hud::draw(const RaceFrame& frame) {
 
     // Lap and time with the player gradient.
     const auto& gradient = (d.retro ? retroTheme : palTheme).gradient;
-    {
+    if (!d.battle) {
         auto lyt = d.lap.placed(slideDistance * d.lap.placement.scale[1] * fall);
         const auto& pattern = d.lap.animation("texture_pattern_0_9_0");
         Layout current = lyt;
@@ -843,7 +914,9 @@ void Hud::draw(const RaceFrame& frame) {
         auto lyt = d.time.placed(slideDistance * d.time.placement.scale[1] * fall);
         layout::apply(d.time.animation("normal"), 0, lyt);
         unsigned ms = 0;
-        if (frame.status.phase == Phase::finish)
+        if (d.battle)
+            ms = frame.status.remainingMs;
+        else if (frame.status.phase == Phase::finish)
             ms = frame.status.elapsedMs;
         else if (frame.status.phase == Phase::racing && frame.status.elapsed > timerLag)
             ms = unsigned(float(frame.status.elapsed - timerLag) * frameMilliseconds);
@@ -895,8 +968,10 @@ void Hud::draw(const RaceFrame& frame) {
         emit.colors.clear();
     }
 
-    // Place.
-    if (!d.trial) {
+    if (d.battle) d.battleScores(emit, frame, fall);
+
+    // Place. Team battles show the team totals instead.
+    if (!d.trial && !d.teams) {
         const auto rank = d.rankAt(frame.status.tick);
         Layout lyt = d.position.base;
         layout::apply(d.position.animation("texure_patten_rank"), float(rank.shown - 1), lyt);
@@ -908,6 +983,13 @@ void Hud::draw(const RaceFrame& frame) {
         else
             layout::apply(d.position.animation("eWait"), 0, lyt);
         d.position.place(lyt, -slideDistance * d.position.placement.scale[1] * fall);
+        if (d.battle) {
+            // A battle without teams shows its rank under the time, where team totals sit
+            // (observed Retro frame; the original placement code is not ported).
+            auto& anchor = lyt.panes.at(lyt.panes.front().children.at(0));
+            anchor.translate[0] = battleRankAt[0];
+            anchor.translate[1] = battleRankAt[1] + slideDistance * fall;
+        }
         emit.layout(lyt);
     }
 

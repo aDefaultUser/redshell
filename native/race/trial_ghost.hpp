@@ -44,8 +44,9 @@ struct Recording {
 };
 
 // Recorded frames map straight to the controls without the wheel filter: accelerate,
-// brake and drift bits, (h - 7) / 7 steering, (v - 7) / 7 vertical stick and the unmirrored
-// trick direction, which a bike's wheelie also reads. Frames past the recording are neutral.
+// brake, drift and brake drift bits, (h - 7) / 7 steering, (v - 7) / 7 vertical stick and the
+// unmirrored trick direction, which a bike's wheelie also reads. Frames past the recording are neutral,
+// and past a session attempt they keep its steering filter as live controls do.
 class GhostInput {
 public:
     explicit GhostInput(std::shared_ptr<const rkg::Ghost> ghost);

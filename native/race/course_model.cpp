@@ -331,6 +331,8 @@ void materials(const MeshData& src, Model& result) {
             sampler.rotation = mat.real(transform + 8);
             sampler.translateS = mat.real(transform + 12);
             sampler.translateT = mat.real(transform + 16);
+            sampler.cameraRef = mat.byte(0x250 + 52 * j);
+            sampler.lightRef = mat.byte(0x251 + 52 * j);
             sampler.mapping = mat.byte(0x252 + 52 * j);
             const auto gen = colors + 224 + 18 * j;
             require(mat.byte(gen) == 0x10 && mat.half(gen + 3) == 0x1040 + j, "bad UV generator");
@@ -810,6 +812,13 @@ void readPattern(Reader file, Offset base, const Model& model, Animation& animat
             for (unsigned i = 0; i < size; ++i) {
                 const auto k = keys + 8 + 8 * i;
                 const auto frame = src.real(k);
+                // Playback stays within the clip, so a later key other than the first
+                // is never sampled and g3d never reads its image. One custom export
+                // ends with such a key whose image overlaps the texture table.
+                if (i && frame > duration) {
+                    track.keys.emplace_back(frame, std::string());
+                    continue;
+                }
                 const auto index = src.half(k + 4);
                 require(index < count, "invalid pattern key");
                 const auto image = std::string(file.name(base + table + src.word(Offset(table) + 4 * index)));
@@ -949,6 +958,49 @@ std::array<float, 6> textureMatrix(const Sampler& sampler) {
     if (sampler.rotation == 0) return {x, 0, -x * u, 0, y, 1.f - y * (1.f - v)};
     const auto [s, c] = sincosDegrees(sampler.rotation);
     return {x * c, x * s, x * (.5f - .5f * (c + s) - u), -y * s, y * c, 1.f - y * (.5f + .5f * (c - s) - v)};
+}
+
+// g3d (0x80061080) turns the light into world axes with the inverse camera
+// rotation and builds a frame whose third axis points at the light, with up
+// as the second axis unless the light is vertical. The normal's components in
+// that frame map to the texture square the way the camera mapping does.
+std::array<float, 8> lightTextureMatrix(const Sampler& sampler, const std::array<float, 3>& light,
+                                        const std::array<float, 12>& view) {
+    using Vector = std::array<float, 3>;
+    auto normalize = [](Vector v) {
+        const float length = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if (length > 0)
+            for (auto& c : v) c /= length;
+        return v;
+    };
+    auto cross = [](const Vector& a, const Vector& b) {
+        return Vector{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+    };
+    // The camera axes are orthonormal, so the inverse rotation is the transpose.
+    Vector away;
+    for (unsigned i = 0; i < 3; ++i) away[i] = -(view[i] * light[0] + view[4 + i] * light[1] + view[8 + i] * light[2]);
+    if (away == Vector{}) away[1] = -1;
+    away = normalize(away);
+    const bool vertical = std::abs(away[0]) < 1e-6f && std::abs(away[2]) < 1e-6f;
+    const Vector up = vertical ? Vector{0, 0, away[1] <= 0 ? -1.f : 1.f} : Vector{0, 1, 0};
+    const auto side = normalize(cross(away, up));
+    const auto above = cross(side, away);
+    // Dotting the camera-space normal with these camera-space axes gives the
+    // world normal's components along the world axes.
+    auto camera = [&](const Vector& w) {
+        Vector c;
+        for (unsigned i = 0; i < 3; ++i) c[i] = view[4 * i] * w[0] + view[4 * i + 1] * w[1] + view[4 * i + 2] * w[2];
+        return c;
+    };
+    const auto s = camera(side), t = camera(above);
+    const auto m = textureMatrix(sampler);
+    std::array<float, 8> rows{};
+    for (unsigned r = 0; r < 2; ++r) {
+        const float x = .5f * m[3 * r], y = -.5f * m[3 * r + 1];
+        for (unsigned i = 0; i < 3; ++i) rows[4 * r + i] = x * s[i] + y * t[i];
+        rows[4 * r + 3] = m[3 * r + 2] + (x - y);
+    }
+    return rows;
 }
 
 Model loadModel(View brres, Name name) {

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -99,7 +100,8 @@ struct Pack {
         filenames = std::string_view(reinterpret_cast<const char*>(suffix.data()), suffix.size());
     }
 
-    void select(CourseSelection& selected, unsigned localCup, bool custom) const {
+    // Battle packs (ConfigBT.pul) name every arena in the FILE section and keep them in BT/Tracks.
+    void select(CourseSelection& selected, unsigned localCup, bool custom, bool battle = false) const {
         if (localCup >= cupCount) throw std::out_of_range("Grand Prix cup outside course pack");
         const unsigned index = localCup * 4 + selected.race;
         selected.custom = custom;
@@ -118,12 +120,34 @@ struct Pack {
         selected.musicId = row[1];
         const auto mid = selected.variant ? 0x420000 + 16 * index + selected.variant : 0x20000 + index;
         selected.label = readMessage(messages, mid);
-        const auto stem = !custom && index < 120 && !selected.variant
+        const auto stem = !battle && !custom && index < 120 && !selected.variant
                               ? std::to_string(index)
                               : trackStem(filenames, index + 0x1000 * selected.variant);
-        selected.archive = (custom ? "CT/Tracks/" : "Tracks/") + stem + ".szs";
+        selected.archive = (battle ? "BT/Tracks/" : custom ? "CT/Tracks/" : "Tracks/") + stem + ".szs";
     }
 };
+
+// PAL battle arenas: course IDs in menu order (Wii stages, then retro stages), and archive stems
+// by battle slot (course ID - 32).
+constexpr std::array<unsigned, 10> battleOrder{33, 32, 34, 35, 36, 37, 38, 39, 40, 41};
+constexpr std::array<std::string_view, 10> battleStems{
+    "venice_battle", "block_battle",   "casino_battle",  "skate_battle",    "sand_battle",
+    "old_CookieLand_gc", "old_House_ds", "old_battle4_sfc", "old_battle3_gba", "old_matenro_64"};
+
+// Pack names may differ in case from the files (ConfigBT.pul names GCNBC for gcnBC.szs).
+Path existing(const Path& root, const std::string& relative) {
+    const auto exact = root / relative;
+    if (std::filesystem::exists(exact)) return exact;
+    const auto wanted = exact.filename().string();
+    auto lower = [](std::string s) {
+        for (auto& c : s) c = c >= 'A' && c <= 'Z' ? char(c + ('a' - 'A')) : c;
+        return s;
+    };
+    if (std::filesystem::is_directory(exact.parent_path()))
+        for (const auto& entry : std::filesystem::directory_iterator(exact.parent_path()))
+            if (lower(entry.path().filename().string()) == lower(wanted)) return entry.path();
+    return exact;
+}
 
 void validate(const CourseAssets& course) {
     const auto& model = course.model();
@@ -175,7 +199,79 @@ CourseSelection selectGrandPrix(const Path& filesDir, const Path& modDir, unsign
 }
 
 CourseAssets loadGrandPrix(const Path& filesDir, const Path& modDir, unsigned cup, unsigned race, unsigned variant) {
-    CourseAssets course{selectGrandPrix(filesDir, modDir, cup, race, variant), {}, {}};
+    return loadCourse(filesDir, modDir, selectGrandPrix(filesDir, modDir, cup, race, variant));
+}
+
+bool ultraMiniTurbos(const Path& modDir) {
+    if (modDir.empty()) return false;
+    const auto data = readFile(modDir / "Binaries/ConfigRT.pul");
+    return data.size() > 0x46 && data[0x46] != 0;
+}
+
+unsigned battleArenaCount(const Path&, const Path& modDir) {
+    if (modDir.empty()) return unsigned(battleOrder.size());
+    return Pack(readFile(modDir / "Binaries/ConfigBT.pul")).cupCount * 4;
+}
+
+namespace {
+
+// One arena from the loaded stage list: PAL's menu messages or Retro Rewind's battle pack.
+CourseSelection battleArena(const Archive* menu, const Pack* pack, unsigned arena) {
+    CourseSelection result;
+    result.variants = 1;
+    result.track = arena;
+    if (!pack) {
+        result.cup = arena / 5;
+        result.race = arena % 5;
+        result.courseId = result.musicId = battleOrder[arena];
+        result.archive = "Race/Course/" + std::string(battleStems[result.courseId - 32]) + ".szs";
+        result.label = readMessage(menu->at("message/Common.bmg"), 0x24b8 + result.courseId - 32);
+    } else {
+        result.cup = arena / 4;
+        result.race = arena % 4;
+        pack->select(result, result.cup, false, true);
+    }
+    result.name = plainLabel(result.label);
+    return result;
+}
+
+}  // namespace
+
+std::vector<CourseSelection> battleArenas(const Path& filesDir, const Path& modDir) {
+    std::optional<Archive> menu;
+    std::optional<Bytes> data;
+    std::optional<Pack> pack;
+    if (modDir.empty()) {
+        menu = loadArchive(filesDir / "Scene/UI/MenuSingle_E.szs");
+    } else {
+        data = readFile(modDir / "Binaries/ConfigBT.pul");
+        pack.emplace(*data);
+    }
+    const unsigned count = pack ? pack->cupCount * 4 : unsigned(battleOrder.size());
+    std::vector<CourseSelection> arenas;
+    for (unsigned i = 0; i < count; ++i) arenas.push_back(battleArena(menu ? &*menu : nullptr, pack ? &*pack : nullptr, i));
+    return arenas;
+}
+
+CourseSelection selectBattle(const Path& filesDir, const Path& modDir, unsigned arena) {
+    if (arena >= battleArenaCount(filesDir, modDir)) throw std::out_of_range("Battle arena outside the stage list");
+    if (modDir.empty()) {
+        const auto menu = loadArchive(filesDir / "Scene/UI/MenuSingle_E.szs");
+        return battleArena(&menu, nullptr, arena);
+    }
+    const auto data = readFile(modDir / "Binaries/ConfigBT.pul");
+    const Pack pack(data);
+    return battleArena(nullptr, &pack, arena);
+}
+
+CourseAssets loadBattle(const Path& filesDir, const Path& modDir, unsigned arena) {
+    auto selection = selectBattle(filesDir, modDir, arena);
+    if (!modDir.empty()) selection.archive = existing(modDir, selection.archive).lexically_relative(modDir).string();
+    return loadCourse(filesDir, modDir, std::move(selection));
+}
+
+CourseAssets loadCourse(const Path& filesDir, const Path& modDir, CourseSelection selection) {
+    CourseAssets course{std::move(selection), {}, {}};
     course.members = loadArchive((modDir.empty() ? filesDir : modDir) / course.archive);
     validate(course);
     course.common = loadArchive(filesDir / "Race/Common.szs");

@@ -6,6 +6,7 @@
 #include <numbers>
 
 #include "physics_math.hpp"
+#include "table_trig.hpp"
 
 namespace native::course {
 namespace {
@@ -50,6 +51,16 @@ std::array<float, 12> ObjectFrame::makeRT(const Position3& radians, const Positi
     return {cy * cz, sxsy * cz - cxsz, cxcz * sy + sx * sz, position[0],
             cy * sz, cxcz + sxsy * sz, cxsz * sy - sx * cz, position[1],
             -sy,     sx * cy,          cx * cy,             position[2]};
+}
+
+// EGG::Math atan2 is the table angle times pi / 128 and asin the library's double asin, both
+// rounded to singles. Within about 0.08 degrees of a pitch of 90 the roll is taken as zero.
+Position3 ObjectFrame::calcRPY(const std::array<float, 12>& m) {
+    const auto atan2 = [](float y, float x) { return (std::numbers::pi_v<float> / 128) * trig::atan2Index(y, x); };
+    const float m20 = m[8], size = m20 > 0 ? m20 : -m20;
+    if (size > 0.999998987f)
+        return {0, m20 / size * -(std::numbers::pi_v<float> / 2), atan2(-m[1], -m20 * m[2])};
+    return {atan2(m[9], m[10]), float(std::asin(double(-m20))), atan2(m[4], m[0])};
 }
 
 // PSMTXInverse (0x80199FC8): cofactors as single fused differences, the determinant's reciprocal
@@ -97,6 +108,15 @@ Position3 ObjectFrame::rotate(const Position3& v) const {
     for (int r = 0; r < 3; ++r) {
         const float* m = &matrix[r * 4];
         out[r] = std::fma(m[2], v[2], m[0] * v[0] + m[1] * v[1]);
+    }
+    return out;
+}
+
+Position3 ObjectFrame::multVector33(const std::array<float, 12>& m, const Position3& v) {
+    Position3 out;
+    for (int r = 0; r < 3; ++r) {
+        const float* row = &m[r * 4];
+        out[r] = (row[0] * v[0] + row[1] * v[1]) + row[2] * v[2];
     }
     return out;
 }

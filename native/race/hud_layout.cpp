@@ -304,6 +304,7 @@ Placement readControl(Bytes data, std::string_view variant) {
         if (text(c.u16(v)) != variant) continue;
         placement.position = {c.f32(v + 32), c.f32(v + 36), c.f32(v + 40)};
         placement.scale = {c.f32(v + 44), c.f32(v + 48)};
+        placement.delay = c.f32(v + 8);
         return placement;
     }
     throw std::out_of_range("Missing control variant " + std::string(variant));

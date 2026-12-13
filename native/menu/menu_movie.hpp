@@ -51,7 +51,8 @@ private:
     MenuMovie movie;
 };
 
-enum class MoviePage { single, engineClass, transmission, drift, cup, course };
+// versus and battle are the VS and Battle select pages, one strip per game.
+enum class MoviePage { single, engineClass, transmission, drift, cup, course, versus, battle };
 
 class ButtonMovie {
 public:

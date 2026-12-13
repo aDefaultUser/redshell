@@ -1,6 +1,7 @@
 #include "scene.hpp"
 #include "menu_movie.hpp"
 #include "race/rkg.hpp"
+#include "series.hpp"
 
 #include <algorithm>
 #include <utility>
@@ -16,6 +17,10 @@ using port::license::Slot;
 using TopAction=port::top::Action;
 using SettingsOrigin=port::mod_settings::Origin;
 constexpr int settingsPage=int(port::mod_settings::Page::grid);
+// A confirmed VS or Battle select or rules button flashes this long before the page's controls
+// and title leave (battle pal-change f1575: the rules page is whole 23 ticks after OK). The page
+// change ticks are the flows' own.
+constexpr unsigned seriesFlash=30;
 
 void showModSettings(Display& d,const port::mod_settings::Flow& flow) {
     d.page=Screen::modSettings;
@@ -27,7 +32,7 @@ void showModSettings(Display& d,const port::mod_settings::Flow& flow) {
 }
 }
 
-MenuFlow::MenuFlow(bool retro, bool existingPlayer) : top(retro) {
+MenuFlow::MenuFlow(bool retro, bool existingPlayer) : top(retro), seriesCourses(series::catalog(retro)) {
     if (existingPlayer) licenses.slots[0]=Slot::ready;
 }
 
@@ -98,6 +103,7 @@ void MenuFlow::update(Input input) {
             if(decision==TopAction::single) {
                 single.emplace(top.retro);
                 single->drivers.choices=preferences.at(slot).costumes;
+                single->groups.group=port::battle::firstStage(top.retro,battleStages)/race::battleGroupSize(top.retro);
                 cue=MenuCue::single;
             } else if(decision==TopAction::settings) {
                 options.emplace(top.retro).begin(port::options::Menu::license);
@@ -455,6 +461,8 @@ void MenuFlow::updateSingle(Input input) {
                 s.loading=1;
             } else if(flow.target.page==port::engine::pageId) enterClasses(false);
             else if(flow.target.page==port::driver::pageId) enterDrivers(false,input);
+            else if(flow.target.mode==port::single::Mode::versus || flow.target.mode==port::single::Mode::battle)
+                enterSelect(false,port::series::Button::first);
             else if(flow.target.page==settingsPage) enterModSettings(SettingsOrigin::single);
             else {
                 s.page=Screen::end;
@@ -467,7 +475,11 @@ void MenuFlow::updateSingle(Input input) {
     if(s.page==Screen::vehicles) return updateVehicles(input);
     if(s.page==Screen::transmission || s.page==Screen::drift) return updateHandling(input);
     if(s.page==Screen::cups) return updateCups(input);
-    if(s.page==Screen::trial) return updateTrial(input);
+    if(s.page==Screen::trial || s.page==Screen::seriesCourse || s.page==Screen::battleStage) return updateTrial(input);
+    if(s.page==Screen::versusSelect || s.page==Screen::battleGame) return updateSelect(input);
+    if(s.page==Screen::seriesRules || s.page==Screen::battleRules) return updateRules(input);
+    if(s.page==Screen::teams) return updateTeams(input);
+    if(s.page==Screen::battleGroup) return updateBattleGroups(input);
     if(s.page==Screen::classes) {
         auto& flow=s.classes;
         using ClassAction=port::engine::Action;
@@ -530,15 +542,19 @@ void MenuFlow::updateDrivers(Input input) {
     }
     if(!flow.finished()) return;
     if(flow.target.backward) {
-        if(s.modes.target.page==port::driver::pageId) enterModes(true);
+        if(versus() || battle()) enterSelect(true,selectPage().chosen);
+        else if(s.modes.target.page==port::driver::pageId) enterModes(true);
         else enterClasses(true);
-    } else enterVehicles(false);
+    } else if(checkTeams()) enterTeams(false);
+    else enterVehicles(false);
 }
 
 void MenuFlow::enterVehicles(bool backwards) {
     auto& s=*single;
     s.page=Screen::vehicles;
-    const auto restriction=s.race.mode==0 ? s.classes.race.vehicles : port::engine::Vehicles::both;
+    const auto restriction=s.race.mode==0 ? s.classes.race.vehicles
+                          : versus() ? s.rules.rules.vehicles
+                          : battle() ? s.battleRules.rules.vehicles : port::engine::Vehicles::both;
     s.karts.enter(s.drivers.driver,restriction,-1,backwards);
     s.vehicle=s.karts.vehicle();
     if(!backwards) s.pose={driver::Phase::ride,0};
@@ -566,7 +582,9 @@ void MenuFlow::enterCups() {
     auto& s=*single;
     s.page=Screen::cups;
     const bool mirror=s.race.mode==0 && (s.classes.race.flags&1);
-    s.cups.enter(-1,mirror ? 3u : s.race.engineClass);
+    const unsigned speed=versus() ? port::series::classOption(top.retro,s.rules.rules.engineClass).engineClass
+                                  : s.race.engineClass;
+    s.cups.enter(-1,mirror ? 3u : speed);
     frame={};
     leaveAt=-1;
     frame.focus=s.cups.focus;
@@ -600,8 +618,9 @@ void MenuFlow::updateVehicles(Input input) {
     case Choice::none:break;
     }
     if(!flow.finished()) return;
-    if(flow.target.backward) enterDrivers(true,input);
-    else enterHandling(flow.target.page==port::kart::transmissionPage,false);
+    if(!flow.target.backward) enterHandling(flow.target.page==port::kart::transmissionPage,false);
+    else if(checkTeams()) enterTeams(true);
+    else enterDrivers(true,input);
 }
 
 void MenuFlow::updateHandling(Input input) {
@@ -634,6 +653,7 @@ void MenuFlow::updateHandling(Input input) {
     }
     if(!flow.finished()) return;
     if(flow.target.page==port::kart::pageId) enterVehicles(true);
+    else if(flow.target.page==port::kart::cupPage && battle()) enterBattleGroups(false);
     else if(flow.target.page==port::kart::cupPage) enterCups();
     else enterHandling(flow.target.page==port::kart::transmissionPage,flow.target.backward);
 }
@@ -646,14 +666,19 @@ void MenuFlow::updateCups(Input input) {
     case Choice::focus:
     case Choice::scroll:cue=MenuCue::move;break;
     case Choice::choose:
-        if(s.race.mode==2) {
+        if(s.race.mode==2 || versus()) {
             cue=MenuCue::trialAccept;
-            enterTrial();
+            if(versus()) enterSeriesCourse();
+            else enterTrial();
         } else cue=MenuCue::cup;
         break;
     case Choice::accept:cue=MenuCue::startRace;break;
-    case Choice::cancel:
-    case Choice::back:cue=MenuCue::cancel;break;
+    case Choice::back:
+        cue=MenuCue::cancel;
+        // Back from a later race's cups leaves the series, fading out to the main menu.
+        if(s.seriesNext) s.exitAge=0;
+        break;
+    case Choice::cancel:cue=MenuCue::cancel;break;
     case Choice::intro:
         s.page=Screen::end;
         s.destination=flow.target.section;
@@ -662,16 +687,26 @@ void MenuFlow::updateCups(Input input) {
     case Choice::scene:
     case Choice::none:break;
     }
-    if(flow.finished() && flow.target.backward) enterHandling(false,true);
+    if(!flow.finished() || !flow.target.backward) return;
+    if(s.seriesNext) {
+        s.page=Screen::background;
+        s.loading=1;
+    } else enterHandling(false,true);
+}
+
+void MenuFlow::lookupVariants(port::trial::Flow& flow) const {
+    for(unsigned race=0;race<4;++race) {
+        const unsigned variants=trialCatalog.variants ? std::max(1u,trialCatalog.variants(flow.cup,race)) : 1u;
+        flow.variants[race]=std::min(variants,16u);
+    }
 }
 
 void MenuFlow::enterTrial() {
     auto& s=*single;
     const auto cup=unsigned(s.cups.target.cup);
     auto& flow=s.trial.emplace(top.retro,cup);
+    lookupVariants(flow);
     for(unsigned race=0;race<4;++race) {
-        const unsigned variants=trialCatalog.variants ? std::max(1u,trialCatalog.variants(cup,race)) : 1u;
-        flow.variants[race]=std::min(variants,16u);
         auto& ghosts=s.ghosts[race];
         ghosts.assign(flow.variants[race],nullptr);
         for(unsigned variant=0;variant<ghosts.size();++variant) {
@@ -696,7 +731,8 @@ void MenuFlow::updateTrial(Input input) {
     case Choice::accept:cue=MenuCue::startRace;break;
     case Choice::cups:
         s.trial.reset();
-        enterCups();
+        if(battle()) enterBattleGroups(true);
+        else enterCups();
         return;
     case Choice::none:break;
     }
@@ -708,6 +744,18 @@ void MenuFlow::updateTrial(Input input) {
 
 std::optional<race::Selection> MenuFlow::raceSelection() const {
     if(!single || single->page!=Screen::end) return std::nullopt;
+    // Retro Rewind's Thundercloud Type as the Race settings hold it now.
+    const unsigned cloudType=top.retro ? modSettings.settings.lookup(0x6a003).value : 0;
+    // And its Brake Drift setting.
+    const bool brakeDrift=top.retro && modSettings.settings.lookup(0x63000).value==1;
+    if(versus() || battle()) {
+        auto series=versus() ? seriesSelection() : battleSelection();
+        if(series) {
+            series->cloudType=cloudType;
+            series->brakeDrift=brakeDrift;
+        }
+        return series;
+    }
     const auto& s=*single;
     const bool trial=s.trial && s.trial->finished();
     if(!trial && s.destination!=port::cup::raceSection) return std::nullopt;
@@ -723,6 +771,8 @@ std::optional<race::Selection> MenuFlow::raceSelection() const {
     choice.transmission=top.retro ? settings.transmission : 0;
     choice.mirror=(s.classes.race.flags&1)!=0;
     choice.mixedVehicles=choice.engineClass<2 && s.classes.race.vehicles==port::engine::Vehicles::both;
+    choice.cloudType=cloudType;
+    choice.brakeDrift=brakeDrift;
     if(!trial) return choice;
     const auto& flow=*s.trial;
     using Trial=race::Trial;
@@ -736,6 +786,8 @@ std::optional<race::Selection> MenuFlow::raceSelection() const {
     if(!choice.ghost) return std::nullopt;
     if(choice.trial==Trial::watch) {
         // The replay drives the recorded racer with its own drift mode and transmission.
+        // Start Race returns to the player's own choices.
+        choice.player=race::Setup{choice.driver,choice.vehicle,choice.costume,choice.transmission,choice.automatic};
         const auto& header=choice.ghost->header;
         choice.driver=header.driverId;
         choice.vehicle=header.vehicleId;
@@ -780,11 +832,13 @@ void MenuFlow::presentSingle(Display& d) const {
             if(flow.helpPhase==Phase::leaving) dialog.sinceLeave=int(flow.helpFrame)-2;
         }
     }
-    if(s.page==Screen::trial) {
+    if(s.page==Screen::trial || s.page==Screen::seriesCourse || s.page==Screen::battleStage) {
         const auto& flow=*s.trial;
         d.trial=flow;
         d.black=std::uint8_t(flow.fadeAlpha());
-        if(flow.hasGhost()) d.ghostMs=s.ghosts[flow.race].at(flow.variant)->header.finishTime.totalMilliseconds();
+        if(s.page==Screen::trial && flow.hasGhost())
+            d.ghostMs=s.ghosts[flow.race].at(flow.variant)->header.finishTime.totalMilliseconds();
+        d.firstStage=flow.cup*race::battleGroupSize(top.retro);
     }
     if(s.page==Screen::cups) {
         d.black=s.cups.fadeAlpha();
@@ -796,5 +850,240 @@ void MenuFlow::presentSingle(Display& d) const {
     d.choiceCount=s.classes.count();
     d.showSwitch=s.classes.showSwitch();
     if(s.page==Screen::modSettings) showModSettings(d,modSettings);
+    if(s.page==Screen::versusSelect || s.page==Screen::battleGame) d.select=versus() ? s.versusSelect : s.battleSelect;
+    if(s.page==Screen::seriesRules) d.seriesRules=s.rules;
+    if(s.page==Screen::battleRules) d.battleRules=s.battleRules;
+    if(s.page==Screen::teams) {
+        d.teams=s.teams;
+        d.teamColors=versus() || playedBattleRules().teams;
+    }
+    if(s.page==Screen::battleGroup) d.battleGroup=s.groups;
+    if(s.seriesNext) {
+        d.seriesRound=true;
+        d.teamColors=s.seriesNext->teams;
+        d.seriesPoints=s.seriesNext->previousPoints;
+        d.battleWins=s.seriesNext->previousWins;
+        d.battleTarget=s.battleRules.rules.wins;
+    }
+}
+
+bool MenuFlow::versus() const { return single && single->race.mode==1; }
+
+bool MenuFlow::battle() const { return single && single->race.mode==3; }
+
+port::battle::Rules MenuFlow::playedBattleRules() const {
+    // Retro Rewind's Team Battle setting: 0 Disabled (every racer for themselves), 1 Enabled.
+    constexpr unsigned teamBattle=0x68000;
+    auto rules=single->battleRules.rules;
+    if(top.retro) rules.teams=modSettings.settings.lookup(teamBattle).value!=0;
+    return rules;
+}
+
+bool MenuFlow::checkTeams() const {
+    return (versus() || battle()) && port::series::checkTeams(top.retro,battle(),single->rules.rules.teams);
+}
+
+port::series::SelectFlow& MenuFlow::selectPage() { return versus() ? single->versusSelect : single->battleSelect; }
+
+void MenuFlow::enterSelect(bool backwards, port::series::Button at) {
+    auto& s=*single;
+    s.page=versus() ? Screen::versusSelect : Screen::battleGame;
+    selectPage().enter(backwards,at);
+    frame={};
+    leaveAt=-1;
+    frame.focus=int(at);
+    frame.enteringBackward=backwards;
+}
+
+void MenuFlow::updateSelect(Input input) {
+    auto& s=*single;
+    auto& flow=selectPage();
+    using Choice=port::series::Action;
+    switch(flow.step(input)) {
+    case Choice::focus:move(flow.focus,0);break;
+    // Select page confirms play the confirm sound alone, never the drift page's help popup.
+    case Choice::accept:request(false,seriesFlash);cue=MenuCue::trialAccept;break;
+    case Choice::back:request(true,0);backSound=false;cue=MenuCue::cancel;break;
+    default:break;
+    }
+    if(!flow.finished()) return;
+    using port::series::Button;
+    if(flow.backward) return enterModes(true);
+    if(flow.chosen==Button::rules) return enterRules();
+    const bool second=flow.chosen==Button::second;
+    if(versus()) s.rules.rules.teams=second;
+    else s.game=second ? port::battle::Game::coin : port::battle::Game::balloon;
+    enterDrivers(false,input);
+}
+
+void MenuFlow::enterRules() {
+    auto& s=*single;
+    if(versus()) {
+        s.page=Screen::seriesRules;
+        s.rules.enter();
+    } else {
+        s.page=Screen::battleRules;
+        s.battleRules.enter();
+    }
+    frame={};
+    leaveAt=-1;
+}
+
+void MenuFlow::updateRules(Input input) {
+    auto& s=*single;
+    using Choice=port::series::Action;
+    const auto action=versus() ? s.rules.step(input) : s.battleRules.step(input);
+    switch(action) {
+    case Choice::focus:
+    case Choice::change:
+    case Choice::next:cue=MenuCue::move;break;
+    case Choice::select:cue=MenuCue::radio;break;
+    case Choice::accept:request(false,seriesFlash);cue=MenuCue::accept;break;
+    case Choice::back:request(true,0);backSound=false;cue=MenuCue::cancel;break;
+    case Choice::none:break;
+    }
+    // OK and Back both return to the select page with Rules in focus.
+    if(versus() ? s.rules.finished() : s.battleRules.finished()) enterSelect(true,port::series::Button::rules);
+}
+
+void MenuFlow::enterTeams(bool backwards) {
+    auto& s=*single;
+    s.page=Screen::teams;
+    s.teams.enter(backwards);
+    frame={};
+    leaveAt=-1;
+    frame.enteringBackward=backwards;
+}
+
+void MenuFlow::updateTeams(Input input) {
+    auto& s=*single;
+    using Choice=port::series::Action;
+    switch(s.teams.step(input)) {
+    case Choice::accept:request(false,0);cue=MenuCue::accept;break;
+    case Choice::back:request(true,0);backSound=false;cue=MenuCue::cancel;break;
+    default:break;
+    }
+    if(!s.teams.finished()) return;
+    if(s.teams.backward) enterDrivers(true,input);
+    else enterVehicles(false);
+}
+
+void MenuFlow::enterSeriesCourse() {
+    auto& s=*single;
+    auto& flow=s.trial.emplace(top.retro,unsigned(s.cups.target.cup));
+    flow.versus=true;
+    flow.handoff=int(s.cups.intro);
+    flow.fadeEnd=s.cups.intro;
+    lookupVariants(flow);
+    s.page=Screen::seriesCourse;
+    frame={};
+    leaveAt=-1;
+}
+
+void MenuFlow::enterBattleGroups(bool backwards) {
+    auto& s=*single;
+    auto& flow=s.groups;
+    flow.groups=series::stageGroups(top.retro,battleStages);
+    if(flow.group>=flow.groups) flow.group=0;
+    flow.enter(backwards);
+    s.page=Screen::battleGroup;
+    frame={};
+    leaveAt=-1;
+    frame.enteringBackward=backwards;
+}
+
+void MenuFlow::updateBattleGroups(Input input) {
+    auto& s=*single;
+    auto& flow=s.groups;
+    using Choice=port::battle::Action;
+    switch(flow.step(input)) {
+    case Choice::focus:cue=MenuCue::move;break;
+    case Choice::accept:
+        cue=MenuCue::trialAccept;
+        enterBattleStage();
+        return;
+    case Choice::back:
+        request(true,0);
+        backSound=false;
+        cue=MenuCue::cancel;
+        // Back from a later round leaves the battle, fading out to the main menu.
+        if(s.seriesNext) s.exitAge=0;
+        break;
+    default:break;
+    }
+    if(!flow.finished()) return;
+    if(s.seriesNext) {
+        s.page=Screen::background;
+        s.loading=1;
+    } else enterHandling(false,true);
+}
+
+void MenuFlow::enterBattleStage() {
+    auto& s=*single;
+    auto& flow=s.trial.emplace(top.retro,s.groups.group);
+    flow.versus=true;
+    flow.courses=series::groupStages(top.retro,battleStages,s.groups.group);
+    flow.handoff=int(port::cup::introTime);
+    flow.fadeEnd=port::cup::introTime;
+    s.page=Screen::battleStage;
+    frame={};
+    leaveAt=-1;
+}
+
+void MenuFlow::continueSeries(const race::Selection& next) {
+    auto& s=*single;
+    s.seriesNext=next;
+    s.exitAge=s.destination=-1;
+    s.sectionAge=0;
+    s.trial.reset();
+    cue=MenuCue::none;
+    // With Courses or Stages on Choose the next race opens the cups or stage groups again, on the
+    // group last chosen.
+    if(battle()) enterBattleGroups(false);
+    else enterCups();
+    delayed.fill(present());
+}
+
+std::optional<race::Selection> MenuFlow::seriesSelection() const {
+    const auto& s=*single;
+    if(s.destination!=port::cup::raceSection || !s.trial || s.drivers.driver<0 || s.vehicle<0) return std::nullopt;
+    const grand_prix::Course course{s.trial->cup,s.trial->race,s.trial->variant};
+    if(s.seriesNext) {
+        auto next=*s.seriesNext;
+        next.cup=course.cup;
+        next.race=course.race;
+        next.variant=course.variant;
+        return next;
+    }
+    const auto& settings=preferences.at(slot);
+    return series::firstRace(s.rules.rules,top.retro,
+                             {unsigned(s.drivers.driver),s.drivers.costume(),unsigned(s.vehicle),settings.transmission,
+                              settings.drift==2},
+                             course);
+}
+
+std::optional<race::Selection> MenuFlow::battleSelection() const {
+    const auto& s=*single;
+    if(s.destination!=port::cup::raceSection || !s.trial || s.drivers.driver<0 || s.vehicle<0) return std::nullopt;
+    const unsigned group=race::battleGroupSize(top.retro);
+    if(s.seriesNext) {
+        auto next=*s.seriesNext;
+        next.cup=s.trial->cup;
+        next.race=s.trial->race;
+        return next;
+    }
+    const auto& settings=preferences.at(slot);
+    return series::firstBattle(playedBattleRules(),s.game,top.retro,
+                               {unsigned(s.drivers.driver),s.drivers.costume(),unsigned(s.vehicle),
+                                settings.transmission,settings.drift==2},
+                               s.trial->cup*group+s.trial->race);
+}
+
+grand_prix::Plan MenuFlow::racePlan() const {
+    const auto choice=raceSelection();
+    if(choice && battle())
+        return series::battlePlan(playedBattleRules(),top.retro,battleArena(*choice,top.retro),battleStages);
+    if(!choice || !versus()) return {};
+    return series::plan(single->rules.rules,{choice->cup,choice->race,choice->variant},seriesCourses);
 }
 }  // namespace native::menu

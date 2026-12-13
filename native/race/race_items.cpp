@@ -1,7 +1,6 @@
 #include "race_items.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -13,18 +12,24 @@ namespace native::race {
 namespace {
 
 using enum Item;
-using Row = std::array<std::uint8_t, itemKinds>;
+using Weights = RaceItems::Weights;
 
 constexpr unsigned index(Item item) { return static_cast<unsigned>(item); }
+constexpr unsigned index(ItemObject kind) { return static_cast<unsigned>(kind); }
+constexpr bool isShellKind(ItemObject kind) {
+    return kind == ItemObject::greenShell || kind == ItemObject::redShell || kind == ItemObject::blueShell;
+}
 
 // ItemObj kinds (0x809C36A0) share draw limits: live, held and pending objects of a kind must
 // stay below its limit.
-constexpr std::array<std::uint8_t, itemKinds> objectKind{0, 1, 2, 7, 3, 3, 9, 5, 6, 4, 12, 8, 10, 11, 14, 13, 0, 1, 2};
+unsigned objectKind(unsigned item) { return static_cast<unsigned>(objectOf(Item(item))); }
 constexpr std::array<std::uint8_t, 15> drawLimit{12, 8, 16, 12, 3, 1, 1, 6, 2, 3, 1, 1, 2, 1, 1};
 // ItemSlotData+0x34 to +0x40: set at GO, then counting down. Lightning, blooper and POW restart on use.
 constexpr std::array<int, 4> lockout{1800, 1800, 900, 1200};
 constexpr int lockedBy(unsigned kind) { return kind == 6 ? 0 : kind == 5 ? 1 : kind == 10 ? 2 : kind == 11 ? 3 : -1; }
 constexpr unsigned goldenFrames = 450;
+// The item mode category of each item (ItemProperties +0xc).
+constexpr std::array<std::uint8_t, itemKinds> category{0, 1, 0, 1, 0, 1, 1, 2, 2, 2, 2, 2, 1, 1, 1, 2, 1, 2, 2};
 
 // Object hulls by vehicle (0x8081D090): 36 vehicles and the fallback, with a 70 unit margin.
 struct Hull {
@@ -72,26 +77,7 @@ constexpr std::array<Hull, 37> hulls{{
     {7, {{{0, 140, 10}, {-60, 70, 40}, {60, 70, 40}, {0, -40, -160}, {-60, -40, 50}, {60, -40, 50}, {0, -40, 160}}}},
 }};
 
-std::uint16_t word(std::span<const std::uint8_t> data, std::size_t at) {
-    return std::uint16_t(data[at] << 8 | data[at + 1]);
-}
-
-// ObjFlow.bin rows are 0x74 bytes: the identifier, then the sphere shape 1 at +0x6a and its radius at +0x6c.
-float flowRadius(std::span<const std::uint8_t> flow) {
-    const std::size_t count = flow.size() >= 2 ? word(flow, 0) : 0;
-    if (flow.size() < 2 + 0x74 * count) throw std::runtime_error("Truncated ObjFlow.bin");
-    for (std::size_t i = 0; i < count; ++i) {
-        const auto row = 2 + 0x74 * i;
-        if (word(flow, row) == 101 && word(flow, row + 0x6a) == 1) return float(word(flow, row + 0x6c));
-    }
-    throw std::runtime_error("ObjFlow.bin has no item box sphere");
-}
-
 }  // namespace
-
-unsigned itemCount(Item item) {
-    return item == tripleMushroom || item == tripleGreen || item == tripleRed || item == tripleBanana ? 3 : 1;
-}
 
 Item drawItem(std::span<const std::uint16_t, itemKinds> weights, cpu::Random& random) {
     std::uint16_t total = 0;
@@ -104,41 +90,13 @@ Item drawItem(std::span<const std::uint16_t, itemKinds> weights, cpu::Random& ra
     return mushroom;
 }
 
-ItemBox ItemBox::place(const CourseObject& object, float flowRadius) {
-    ItemBox box;
-    box.center = object.position + Vec3{0, 180 + float(std::bit_cast<std::int16_t>(object.settings[6])), 0};
-    box.radius = flowRadius * .9f;
-    const unsigned variant = object.settings[5];
-    box.delay = variant == 4 || variant == 5 ? 600 : variant == 6 ? 900 : 150;
-    box.fast = variant >= 2 && variant <= 4;
-    box.humanRow = object.settings[1];
-    box.cpuRow = object.settings[2];
-    return box;
-}
-
-void ItemBox::update() {
-    if (!active) {
-        if (counter == delay)
-            active = true, counter = 0;
-        else
-            ++counter;
-    } else if (counter < settled) {
-        ++counter;
-    }
-}
-
-ItemBoxView ItemBox::view() const {
-    ItemBoxView view;
-    view.visible = active ? counter >= 1 : counter == 0;
-    if (active && counter >= 1 && counter < settled) {
-        // The returning box grows past full size and bounces once, peaking on counter 12.
-        const float d = float(counter) - 12;
-        const float grow = counter <= 12 ? 1.2f * (1 - d * d / 121) : 1.2f - .2f * d * d / 36;
-        view.scale = .9f * (.01f + grow);
-        const float half = counter <= 12 ? 7.f : 6.f;
-        view.lift = std::max(0.f, 45 * (1 - d * d / (half * half)));
-    }
-    return view;
+std::uint16_t itemWeight(std::uint8_t byte, Item item, unsigned mode) {
+    // By mode and category, from 0x808A62EC to 0x808A6328.
+    constexpr std::array<std::array<float, 3>, 3> scale{{{1, 1, 1}, {.25f, 1, 4}, {8, .25f, 0}}};
+    constexpr std::array<std::array<unsigned, 3>, 3> add{{{0, 0, 0}, {3, 0, 0}, {0, 3, 0}}};
+    if (mode > 2 || index(item) >= itemKinds) return byte;
+    const unsigned c = category[index(item)];
+    return std::uint16_t(unsigned(scale[mode][c] * float(byte + add[mode][c])));
 }
 
 std::span<const Vec3> hullPoints(unsigned vehicle) {
@@ -227,48 +185,71 @@ void Roulette::start(Item item, Item firstShown, bool fastBox) {
     decided = item;
 }
 
-bool RaceItems::itemBox(const CourseObject& object) { return object.id == 101 && (object.presence & 1); }
-
 RaceItems::RaceItems(const CourseRoute& route, std::span<const std::uint8_t> itemSlot,
-                     std::span<const std::uint8_t> objFlow, bool retroMode, ItemRules rules)
-    : retro(retroMode), boxesOn(rules.boxes) {
+                     std::span<const std::uint8_t> objFlow, bool retroMode, ItemRules rules,
+                     std::span<const std::uint8_t> kartParam, std::span<const std::uint8_t> driverBrres)
+    : humanTable(rules.humanTable), cpuTable(rules.cpuTable), battle(rules.battle),
+      gate(rules.battle ? ActionGate::battle : ActionGate::race), crates(route, objFlow),
+      retro(retroMode), boxesOn(rules.boxes), megaCloud(retroMode && rules.cloudType == 0), teams(rules.teams),
+      itemPoints(route.itemPoints), itemGroups(route.itemGroups), kartTable(kartParam),
+      recovery(pressRecovery(driverBrres)) {
     // Byte 0 counts the tables. Each has places and items, then its weights item by item.
     std::size_t at = 1;
-    if (itemSlot.empty() || itemSlot[0] < tables.size()) throw std::runtime_error("Invalid ItemSlot.bin");
-    for (auto& table : tables) {
+    // The six race tables are required. The battle tables follow them in the game's files.
+    if (itemSlot.empty() || itemSlot[0] < 6) throw std::runtime_error("Invalid ItemSlot.bin");
+    for (unsigned t = 0; t < std::min<unsigned>(itemSlot[0], unsigned(tables.size())); ++t) {
+        auto& table = tables[t];
         if (itemSlot.size() < at + 2) throw std::runtime_error("Truncated ItemSlot.bin");
         const unsigned places = itemSlot[at], items = itemSlot[at + 1];
         at += 2;
-        if (items != itemKinds || places < 12 || itemSlot.size() < at + places * items)
+        // Race tables rank twelve places; the battle tables have three rows.
+        if (items != itemKinds || places < (t < 6 ? 12u : 3u) || itemSlot.size() < at + places * items)
             throw std::runtime_error("Invalid ItemSlot.bin table");
         table.resize(places);
+        // The special box rows keep their bytes (0x807BAF48 loads them unweighted).
         for (unsigned item = 0; item < items; ++item)
-            for (auto& row : table) row[item] = itemSlot[at++];
+            for (auto& row : table) row[item] = t == 5 ? itemSlot[at++] : itemWeight(itemSlot[at++], Item(item), rules.itemMode);
     }
-    bool found = false;
-    float radius = 0;
-    for (const auto& object : route.objects) {
-        if (!itemBox(object)) continue;
-        if (!found) radius = flowRadius(objFlow), found = true;
-        crates.push_back(ItemBox::place(object, radius));
-    }
+    for (const unsigned t : {humanTable, cpuTable})
+        if (t >= tables.size() || t == 5 || tables[t].empty()) throw std::out_of_range("Invalid item table");
     for (unsigned racer = 0; racer < holders.size(); ++racer)
         if (rules.tripleMushrooms >> racer & 1) holders[racer].inventory = {tripleMushroom, 3, none};
+    for (unsigned racer = 0; racer < holders.size(); ++racer) {
+        const Item item = rules.held[racer];
+        if (item == thunderCloud)
+            spawnCloud(racer);
+        else if (item != none)
+            holders[racer].inventory = {item, itemCount(item), none};
+    }
 }
 
-Item RaceItems::draw(const Row& weights, cpu::Random& random) const {
-    // ItemSlotData_decideItem (0x807BB42C) without mega, star or bullet riders and without live
-    // item objects, so the triples stay available.
-    std::array<unsigned, drawLimit.size()> inPlay{};
-    for (const auto& holder : holders) {
-        if (holder.inventory.item != none) inPlay[objectKind[index(holder.inventory.item)]] += holder.inventory.count;
-        if (holder.roulette.spinning) inPlay[objectKind[index(holder.roulette.decided)]] += itemCount(holder.roulette.decided);
+Item RaceItems::draw(const Weights& weights, cpu::Random& random, unsigned racer) const {
+    // ItemSlotData_decideItem (0x807BB42C): live, held, trailing and still spinning objects count
+    // against each kind's limit.
+    std::array<unsigned, drawLimit.size()> counted{};
+    bool bullets = false, triples = objects.size() > 30;
+    for (unsigned i = 0; i < holders.size(); ++i) {
+        const auto& holder = holders[i];
+        if (holder.inventory.item != none && holder.trail.empty())
+            counted[objectKind(index(holder.inventory.item))] += holder.inventory.count;
+        if (holder.roulette.spinning)
+            counted[objectKind(index(holder.roulette.decided))] += itemCount(holder.roulette.decided);
+        if (holder.trail.size() > 1 || holdMode(holder.trailItem) >= 2) triples |= i == racer;
+        bullets |= statuses[i].bullet;
     }
+    for (const auto& thing : objects) ++counted[index(thing.kind)];
+    counted[index(ItemObject::cloud)] += unsigned(thunder.size());
+    const auto& self = statuses[racer];
     std::array<std::uint16_t, itemKinds> allowed{};
-    for (unsigned item = 0; item < itemKinds; ++item) {
-        const unsigned kind = objectKind[item];
+    for (unsigned item = 0; item < (triples ? 16u : itemKinds); ++item) {
+        const unsigned kind = objectKind(item);
         const int timer = lockedBy(kind);
-        if ((timer < 0 || timers[timer] <= 0) && inPlay[kind] < drawLimit[kind]) allowed[item] = weights[item];
+        if (timer >= 0 && timers[timer] > 0) continue;
+        if (counted[kind] >= drawLimit[kind]) continue;
+        if ((Item(item) == megaMushroom || Item(item) == thunderCloud) && self.mega) continue;
+        if (Item(item) == thunderCloud && self.star) continue;
+        if (Item(item) == bulletBill && bullets) continue;
+        allowed[item] = weights[item];
     }
     return drawItem(allowed, random);
 }
@@ -277,80 +258,140 @@ void RaceItems::collect(unsigned racer, const ItemBox& box, unsigned place, cpu:
     auto& holder = holders[racer];
     const unsigned setting = racer == 0 ? box.humanRow : box.cpuRow;
     const bool special = setting >= 1 && setting <= tables[5].size();
-    const auto& table = tables[special ? 5 : racer == 0 ? 0 : 1];
-    const Row& weights = table[special ? setting - 1 : std::clamp(place, 1u, 12u) - 1];
-    const Item decided = draw(weights, random);
-    // The roulette shows the items of the drawn row for special boxes and in Retro Rewind,
-    // otherwise every item of the table (0x807BAD20, 0x807BB8D0).
+    const auto& table = tables[special ? 5 : racer == 0 ? humanTable : cpuTable];
+    const Weights& weights = table[special ? setting - 1 : std::clamp(place, 1u, unsigned(table.size())) - 1];
+    const Item decided = draw(weights, random, racer);
+    // The roulette shows the human table for CPUs too (0x807BB8D0), 0 in a Grand Prix, 2 in VS
+    // and 6 or 8 in a battle, with the items its item mode leaves a weight (0x807BA9D8 builds the
+    // pools after weighting): the drawn special row, the row at the pickup place (a battle's item row) in Retro
+    // Rewind and for per-place boxes, otherwise every item of the table (0x807BAD20).
+    const auto& shown = special ? table : tables[humanTable];
+    const Weights& shownRow = special ? weights : shown[std::clamp(place, 1u, unsigned(shown.size())) - 1];
     holder.pool.clear();
     const bool byRow = special || retro || setting == 255;
     for (unsigned item = 0; item < itemKinds; ++item)
-        if (byRow ? weights[item] != 0 : std::ranges::any_of(table, [&](const Row& row) { return row[item] != 0; }))
+        if (byRow ? shownRow[item] != 0 : std::ranges::any_of(shown, [&](const Weights& row) { return row[item] != 0; }))
             holder.pool.push_back(Item(item));
     if (holder.pool.empty()) holder.pool.push_back(mushroom);
     auto first = holder.pool[random.below(unsigned(holder.pool.size()))];
     holder.roulette.start(decided, first, box.fast);
 }
 
-unsigned RaceItems::use(unsigned racer) {
+unsigned RaceItems::use(unsigned racer, const RaceFrame& previous, unsigned active) {
     auto& holder = holders[racer];
     auto& inventory = holder.inventory;
     const Item item = inventory.item;
-    const int timer = lockedBy(objectKind[index(item)]);
+    const int timer = lockedBy(objectKind(index(item)));
     if (timer == 0 || timer >= 2) timers[timer] = lockout[timer];
     if (item == goldenMushroom) {
         // Boosts on each press until its window closes in the inventory tick.
         if (!holder.goldenTimer) holder.goldenTimer = goldenFrames;
+        statuses[racer].ink = 0;
         return 1u << racer;
     }
-    // Other items have no effect yet: they are spent without spawning their objects.
+    if (holdMode(item)) {
+        // Held items attach to the kart and stay in the inventory until the last one leaves.
+        equip(racer, item, previous);
+        holder.equipped = true;
+        return 0;
+    }
+    instant(racer, item, previous, active);
     if (--inventory.count == 0) inventory = {};
-    return item == mushroom || item == tripleMushroom ? 1u << racer : 0;
+    if (item != mushroom && item != tripleMushroom) return 0;
+    statuses[racer].ink = 0;  // PlayerSub10_activateMushroom clears the ink (0x8057F3D8)
+    return 1u << racer;
 }
 
 unsigned RaceItems::step(const RaceFrame& previous, unsigned active, unsigned buttons, cpu::Random& random,
-                         bool racing) {
-    unsigned fresh = 0;
+                         bool racing, const course::ObjectPresence& presence, KartTick karts) {
+    std::array<ItemControl, 12> controls{};
+    for (unsigned racer = 0; racer < controls.size(); ++racer) controls[racer].button = buttons >> racer & 1;
+    return step(previous, active, controls, random, racing, presence, karts);
+}
+
+unsigned RaceItems::step(const RaceFrame& previous, unsigned active, std::span<const ItemControl, 12> controls,
+                         cpu::Random& random, bool racing, const course::ObjectPresence& presence, KartTick karts) {
+    racerCount = std::clamp(previous.racerCount, 1u, 12u);
+    activeRacers = active;
+    tickHits = log.size();
+    spins = {};
+    unsigned fresh = 0, lifted = 0;
     for (unsigned racer = 0; racer < holders.size(); ++racer) {
-        const bool button = buttons >> racer & 1;
-        if (button && !holders[racer].button) fresh |= 1u << racer;
-        holders[racer].button = button;
+        auto& holder = holders[racer];
+        const bool button = controls[racer].button;
+        if (button && !holder.button) fresh |= 1u << racer;
+        if (!button && holder.button) lifted |= 1u << racer;
+        holder.button = button;
+        // The throw direction with its hysteresis (0x80797928).
+        const float y = controls[racer].stickY;
+        if (y > .6f) holder.forward = true;
+        else if (y < .1f) holder.forward = false;
+        if (y < -.6f) holder.backward = true;
+        else if (y > -.1f) holder.backward = false;
     }
-    if (!racing) return 0;
+    // The object update runs on every simulated update. Karts test the boxes from their poses
+    // before this tick's move once the race is on.
+    if (boxesOn) crates.update();
+    if (!racing) {
+        for (unsigned racer = 0; racer < holders.size(); ++racer) drives[racer] = {};
+        carry(previous);
+        return 0;
+    }
     if (!started)
         timers = lockout, started = true;
     else
         for (int& timer : timers) timer -= timer > 0;
+    ++clock;
+    ageStatus();
+    passClouds(karts.contacts, karts.cloudless);
 
-    // Object updates, then each kart against the boxes from its pose before this tick's move.
-    if (boxesOn)
-        for (auto& box : crates) box.update();
+    // Each kart against the boxes from its pose before this tick's move.
     for (unsigned racer = 0; racer < holders.size() && boxesOn; ++racer) {
         if (!(active >> racer & 1)) continue;
         const auto& kart = previous.racers[racer];
         const auto& pose = kart.pose;
         const Vec3 origin{pose[3], pose[7], pose[11]};
+        // A bullet ignores boxes. Mega and shrunk karts reach with their scaled hull.
+        if (statuses[racer].bullet) continue;
+        const float scale = kartSize(racer);
         float extent = 0;
         for (const Vec3 p : hullPoints(kart.entry.vehicleId)) extent = std::max(extent, length(p));
-        for (auto& box : crates) {
-            if (!box.collidable()) continue;
-            const float reach = extent + hullMargin + box.radius;
+        for (auto& box : crates.boxes()) {
+            if (!box.collidable() || !presence.collides(box.row, racer)) continue;
+            const float reach = (extent + hullMargin) * scale + box.radius;
             const Vec3 apart = box.center - origin;
             if (dot(apart, apart) > reach * reach) continue;
-            if (hullGap(pose, kart.entry.vehicleId, 1, box.center, box.radius) >= 0) continue;
+            if (hullGap(pose, kart.entry.vehicleId, scale, box.center, box.radius) >= 0) continue;
             box.hit();
             // A full inventory or a spinning roulette still takes the box.
             if (!holders[racer].roulette.spinning && holders[racer].inventory.item == none)
-                collect(racer, box, kart.place, random);
+                collect(racer, box, kart.itemRow ? kart.itemRow : kart.place, random);
         }
     }
+    // Traffic from the kart object checks, then item objects against the karts, and the star,
+    // mega and bullet rams.
+    updatePresses();
+    for (const auto& hit : karts.traffic)
+        if (hit.racer < holders.size() && hit.action >= 0 && (active >> hit.racer & 1))
+            courseHit(hit.racer, hit.action, 1, hit.knock, previous.racers[hit.racer].entry.vehicleId >= 18);
+    touch(previous, active);
+    rams(previous, active);
 
-    // The item manager: use, the golden mushroom window, then the roulette.
+    // The item manager: release, use, the golden mushroom window, then the roulette.
     unsigned boosts = 0;
     for (unsigned racer = 0; racer < holders.size(); ++racer) {
         auto& holder = holders[racer];
+        const bool locked = statuses[racer].action.active() || statuses[racer].bullet;
         const bool press = (fresh & active) >> racer & 1;
-        if (press && holder.inventory.item != none && !holder.roulette.spinning) boosts |= use(racer);
+        const bool requests = (active >> racer & 1) && !locked;
+        if (requests && press && !holder.trail.empty()) {
+            release(racer, previous);
+        } else if (requests && press && holder.inventory.item != none && !holder.roulette.spinning &&
+                   !holder.dropTimer) {
+            boosts |= use(racer, previous, active);
+        } else if (requests && (lifted >> racer & 1) && holder.releaseOnLift && !holder.trail.empty()) {
+            release(racer, previous);
+        }
         if (holder.inventory.item == goldenMushroom && holder.goldenTimer && !--holder.goldenTimer)
             holder.inventory = {};
         if (!holder.roulette.spinning) continue;
@@ -360,19 +401,89 @@ unsigned RaceItems::step(const RaceFrame& previous, unsigned active, unsigned bu
             return holder.pool[i];
         };
         const Item decided = holder.roulette.decided;
-        if (holder.roulette.update(press, next)) {
-            holder.inventory = {decided, itemCount(decided), none};
+        spins[racer].spun = true;
+        if (holder.roulette.update(press && !locked, next)) {
+            spins[racer].awarded = decided;
             holder.goldenTimer = 0;
+            // A thunder cloud is never held: it forms over the kart at once (ItemHolder_spawnTc).
+            if (decided == thunderCloud)
+                spawnCloud(racer);
+            else
+                holder.inventory = {decided, itemCount(decided), none};
         }
     }
+    move(previous, active);
+    carry(previous);
+    updateStatus(previous, active, karts.cloudless);
+    sweep();
     return boosts;
 }
 
+RaceItems::Equipped RaceItems::equipped(unsigned racer) const {
+    const auto& holder = holders.at(racer);
+    if (holder.trail.empty()) return {};
+    constexpr std::array<Item, objectKinds> single{greenShell, redShell, banana, mushroom, star, blueShell,
+                                                   lightning, fakeBox, megaMushroom, bomb, blooper, pow,
+                                                   goldenMushroom, bulletBill, thunderCloud};
+    return {single[index(objectOf(holder.trailItem))], unsigned(holder.trail.size())};
+}
+
+float RaceItems::sizeOf(unsigned racer, const KartStatus& status) const {
+    return status.megaScale * (1 + (karts[racer].shrinkScale - 1) * (1 - status.shrinkFactor) / .3f);
+}
+
+float RaceItems::kartSize(unsigned racer) const { return sizeOf(racer, statuses[racer]); }
+
+KartStatus RaceItems::moved(unsigned racer) const {
+    KartStatus status = statuses.at(racer);
+    status.age(karts[racer].megaScale);
+    return status;
+}
+
+float RaceItems::movedSize(unsigned racer) const { return sizeOf(racer, moved(racer)); }
+
 ItemFrame RaceItems::view() const {
     ItemFrame frame;
-    frame.boxes.reserve(crates.size());
-    for (const auto& box : crates) frame.boxes.push_back(boxesOn ? box.view() : ItemBoxView{.visible = false});
+    const auto boxes = crates.boxes();
+    frame.boxes.reserve(boxes.size());
+    for (const auto& box : boxes) {
+        auto shown = box.view();
+        shown.visible = shown.visible && boxesOn;
+        frame.boxes.push_back(shown);
+    }
+    frame.hits.assign(log.begin() + std::ptrdiff_t(tickHits), log.end());
+    frame.roulettes = spins;
+    for (const auto& thing : objects) {
+        ItemObjectView object;
+        object.id = thing.id;
+        object.kind = thing.kind;
+        object.position = thing.position;
+        object.yaw = std::atan2(thing.heading.x, thing.heading.z) * 57.2957795f;
+        object.spin = isShellKind(thing.kind) && thing.state != Thing::State::trailing ? float(thing.age) * 24 : 0;
+        object.blast = thing.state == Thing::State::blast && thing.entered;
+        object.age = float(thing.age);
+        if (teams) object.team = std::uint8_t((*teams)[thing.owner] + 1);
+        if (thing.kind == ItemObject::pow) object.scale = thing.age < 60 ? 1 + .1f * float(thing.age % 20 < 10) : 1;
+        frame.objects.push_back(object);
+    }
+    for (const auto& cloud : thunder) {
+        ItemObjectView object;
+        object.id = cloud.id;
+        object.kind = ItemObject::cloud;
+        object.position = cloud.position;
+        frame.objects.push_back(object);
+    }
     for (unsigned i = 0; i < holders.size(); ++i) {
+        const auto& status = statuses[i];
+        auto& look = frame.status[i];
+        look.scale = kartSize(i);
+        look.star = status.star > 0;
+        look.bullet = status.bullet;
+        look.ink = status.ink > 0;
+        look.cloud = hasCloud(i);
+        look.spin = drives[i].action.spin;
+        look.flip = drives[i].action.flip;
+        look.pressY = status.press.y;
         frame.racers[i] = holders[i].inventory;
         if (const auto& roulette = holders[i].roulette; roulette.spinning) {
             frame.racers[i].shown = roulette.shown;

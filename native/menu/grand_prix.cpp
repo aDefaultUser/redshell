@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <numeric>
+#include <stdexcept>
 
 namespace native::grand_prix {
 namespace {
@@ -9,10 +10,16 @@ namespace {
 // Logical ticks. Results pages count from the finish tick and the human's
 // first press at offset 342 from the first finished tick.
 constexpr int resultsOpen = 202, resultsInput = 141, resultsTimeout = 740;
+// A battle's first results page activates 201 ticks after the time limit (battle
+// OBSERVATIONS.md, "Round end", both editions).
+constexpr int battleResultsOpen = 201;
 constexpr int totalsInput = 63, totalsTimeout = 666, pageSwitch = 67;
 // Pause pages accept input from these page ages. The quit dialog opens after
 // the Quit click, and its No closes it while the race resumes.
 constexpr int pauseInput = 15, confirmInput = 16, choiceInput = 15;
+// On the pause and its quit dialog a focus change blocks Confirm and Plus on its tick
+// and the next. A direction against an end does not move or block.
+constexpr int moveBlock = 1;
 constexpr int pauseToConfirm = 45, choiceToConfirm = 46, confirmToChoice = 16;
 constexpr int resumeLeave = 3, resumeClose = 14, noClose = 16;
 // A section request fades to black and the next section starts after it. The
@@ -85,11 +92,26 @@ void Cup::record(const rider::Grid& grid, const Standings& result) {
     }
 }
 
+void Cup::recordBattle(const rider::Grid& grid, const Standings& result, int winner) {
+    record(grid, result);
+    if (winner >= 0 && ++roundWins.at(unsigned(winner)) >= schedule.wins) winnerSide = winner;
+}
+
 race::Selection Cup::next() const {
     auto following = current;
-    ++following.race;
+    ++following.round;
+    if (schedule.battle) following.seed += following.round;
+    if (!schedule.courses.empty() && (schedule.battle || following.round < schedule.courses.size())) {
+        const auto& course = schedule.courses[following.round % schedule.courses.size()];
+        following.cup = course.cup;
+        following.race = course.race;
+        following.variant = course.variant;
+    } else if (!schedule.chooseCourse) {
+        ++following.race;
+    }
     following.previousGrid = finishGrid;
     following.previousPoints = totals;
+    following.previousWins = roundWins;
     return following;
 }
 
@@ -98,6 +120,33 @@ void Flow::finish(const rider::Grid& grid, const std::array<Racer, fieldSize>& f
     cup.record(grid, last);
     cupOrder = ranking(last);
     finishAge = 0;
+}
+
+int Flow::opensResults() const { return cup.plan().battle ? battleResultsOpen : resultsOpen; }
+
+void Flow::scoreBattle(const rider::Grid& grid, const std::array<int, fieldSize>& scores, int winner) {
+    if (scored || !finished()) throw std::logic_error("Battle scores outside the round end");
+    scored = true;
+    const auto& previous = cup.selection().previousPoints;
+    for (unsigned i = 0; i < fieldSize; ++i) {
+        auto& s = last[i];
+        s = {};
+        s.racer = i;
+        s.points = unsigned(std::max(0, scores[i]));
+    }
+    std::stable_sort(last.begin(), last.end(),
+                     [](const Standing& a, const Standing& b) { return a.points > b.points; });
+    for (auto& s : last) {
+        s.previous = previous[s.racer];
+        s.total = s.previous + s.points;
+    }
+    cup.recordBattle(grid, last, winner);
+    cupOrder = ranking(last);
+    // Without teams the totals list the series by round wins first, then by points.
+    if (!cup.plan().teams) {
+        const auto& wins = cup.wins();
+        std::stable_sort(cupOrder.begin(), cupOrder.end(), [&](unsigned a, unsigned b) { return wins[a] > wins[b]; });
+    }
 }
 
 void Flow::open(Page page, int focus) {
@@ -113,7 +162,7 @@ void Flow::open(Page page, int focus) {
         if (i == focus) current.states[i].hover.state = Hover::State::selected;
     buttons = {};
     busy = false;
-    leaveIn = switchIn = -1;
+    leaveIn = switchIn = sinceMove = -1;
 }
 
 void Flow::schedule(Page page, int focus, int ticks) {
@@ -132,6 +181,7 @@ void Flow::advance() {
         if (b.selectIn >= 0) ++b.selectIn;
         if (b.ok >= 0) ++b.ok;
     }
+    if (sinceMove >= 0) ++sinceMove;
     if (f.leave >= 0) ++f.leave;
     if (leaveIn >= 0 && leaveIn-- == 0) f.leave = 0;
     if (switchIn >= 0 && switchIn-- == 0) {
@@ -149,13 +199,15 @@ void Flow::advance() {
 Action Flow::choose(port::license::Edges edges, bool plus) {
     auto& f = current;
     const int age = f.age;
-    const bool results = f.page == Page::results || f.page == Page::totals;
+    const bool results = f.page == Page::results || f.page == Page::totals || f.page == Page::teams;
     if (results) {
         const bool first = f.page == Page::results;
         if (age >= (first ? resultsTimeout : totalsTimeout) || (edges.confirm && age >= (first ? resultsInput : totalsInput))) {
             busy = true;
             f.leave = 0;
-            schedule(first ? Page::totals : Page::choice, 0, pageSwitch - 1);
+            // The team totals page shows like the totals page.
+            const bool teams = f.page == Page::totals && cup.plan().teams;
+            schedule(first ? Page::totals : teams ? Page::teams : Page::choice, 0, pageSwitch - 1);
         }
         return Action::none;
     }
@@ -169,14 +221,20 @@ Action Flow::choose(port::license::Edges edges, bool plus) {
         schedule(Page::none, 0, close - 1);
         return Action::resume;
     };
-    if (f.page == Page::pause && plus) return resume(resumeClose);
+    // Over the race a direction against an end lets Confirm or Plus act on the same tick.
+    const bool overRace = f.page == Page::pause || f.page == Page::confirm;
     if (edges.move.y) {
         const int next = std::clamp(f.focus - edges.move.y, 0, int(f.buttons) - 1);
-        if (next == f.focus) return Action::none;
-        f.focus = next;
-        f.states[next].selectIn = 0;
-        return Action::move;
+        if (next != f.focus) {
+            f.focus = next;
+            f.states[next].selectIn = 0;
+            sinceMove = 0;
+            return Action::move;
+        }
+        if (!overRace) return Action::none;
     }
+    if (overRace && sinceMove >= 0 && sinceMove <= moveBlock) return Action::none;
+    if (f.page == Page::pause && plus) return resume(resumeClose);
     if (!edges.confirm) return Action::none;
     auto& button = f.states[f.focus];
     if (f.page == Page::choice && f.focus == 1) return Action::none;  // No replays are recorded.
@@ -198,6 +256,11 @@ Action Flow::choose(port::license::Edges edges, bool plus) {
         // ceremony that follows the last race in the original is not available.
         fadeAge = 0;
         if (next && !cup.lastRace()) {
+            if (cup.plan().chooseCourse) {
+                menuIn = menuReturn;
+                chooseNext = true;
+                return Action::accept;
+            }
             raceIn = retro ? nextRaceRetro : nextRacePal;
             return Action::accept;
         }
@@ -217,6 +280,7 @@ Action Flow::step(Input input, RaceState race) {
         // The new race starts this tick and shows its own fade from black.
         cup.advance();
         fadeAge = finishAge = -1;
+        scored = false;
         current = {};
         plusHeld = true;
         paused = busy = false;
@@ -230,8 +294,12 @@ Action Flow::step(Input input, RaceState race) {
                                     : race.phase == race::Phase::racing;
         if (finished()) {
             // Time Trials leave their finish to trial_results::Flow.
-            if (!trial && finishAge == resultsOpen) open(Page::results, 0);
-        } else if (plus && pausable && race.phase != race::Phase::finish && menuIn < 0) {
+            if (!trial && finishAge == opensResults()) {
+                if (cup.plan().battle && !scored) throw std::logic_error("Battle results before the final scores");
+                open(Page::results, 0);
+            }
+        } else if (!trial && plus && pausable && race.phase != race::Phase::finish && menuIn < 0) {
+            // Time Trials pause through trial_results::Flow.
             open(Page::pause, 0);
             paused = true;
             action = Action::pause;
@@ -246,7 +314,7 @@ Action Flow::step(Input input, RaceState race) {
     const bool overlay = (current.page == Page::pause || current.page == Page::confirm) &&
                          (current.page == Page::confirm || current.age >= hudHide) &&
                          !(current.backward && current.leave >= hudShow);
-    current.hud = !overlay && !(finished() && !trial && finishAge >= resultsOpen);
+    current.hud = !overlay && !(finished() && !trial && finishAge >= opensResults());
     if (finishAge >= 0) ++finishAge;
     return record(action);
 }

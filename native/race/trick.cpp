@@ -21,15 +21,6 @@ constexpr unsigned landingBoost[2][3] = {{40, 70, 85}, {45, 80, 95}};
 
 // EGG::Math::sin and cos take radians and index the 256-sample table (0x8022F860).
 std::array<float, 2> sinCos(float angle) { return sinCosIndex(angle * 40.7436637878418f); }
-
-// EGG::Quatf::setRPY (0x80239F58): Z, then Y, then X.
-Orientation fromRollPitchYaw(float roll, float pitch, float yaw) {
-    const auto [sz, cz] = sinCos(.5f * yaw);
-    const auto [sy, cy] = sinCos(.5f * pitch);
-    const auto [sx, cx] = sinCos(.5f * roll);
-    const float czcy = cz * cy, szsy = sz * sy, czsy = cz * sy, szcy = sz * cy;
-    return {czcy * sx - szsy * cx, czsy * cx + szcy * sx, szcy * cx - czsy * sx, czcy * cx + szsy * sx};
-}
 }  // namespace
 
 Trick::Landing Trick::contact(bool grounded, bool trickableGround) {
@@ -54,8 +45,8 @@ std::optional<Orientation> Trick::update(std::uint8_t input, const Air& air) {
         rotate();
         spin = spinQuat;
     }
-    // 0x80575B38. Mask 0x461 also covers damage and half-pipes, which have no port yet.
-    const bool blocked = request || active;
+    // 0x80575B38. Mask 0x461 also covers half-pipes, which have no port yet.
+    const bool blocked = request || active || air.damaged;
     if (!blocked && input) {
         direction = input;
         buffer = 14;
@@ -82,6 +73,13 @@ bool Trick::tryStart(float cappedSpeedRatio, int rampType) {
     airLeft = 5;
     trickableTicks = 0;
     return true;
+}
+
+std::optional<Orientation> Trick::end() {
+    std::optional<Orientation> settle;
+    if (rotating) settle = spinQuat;
+    active = rotating = rampWindow = false;
+    return settle;
 }
 
 void Trick::setup() {
@@ -115,20 +113,20 @@ void Trick::rotate() {
     switch (r.category) {
         case 1:
         case 2:
-            spinQuat = fromRollPitchYaw(-turn * r.sign, 0, 0);
+            spinQuat = Orientation::fromRollPitchYaw(-turn * r.sign, 0, 0);
             break;
         case 3:
         case 4:
-            spinQuat = fromRollPitchYaw(0, turn * r.sign, 0);
+            spinQuat = Orientation::fromRollPitchYaw(0, turn * r.sign, 0);
             break;
         case 5:
-            spinQuat = fromRollPitchYaw(0, 0, -turn * r.sign);
+            spinQuat = Orientation::fromRollPitchYaw(0, 0, -turn * r.sign);
             break;
         case 6: {
             // A sideways bike stunt leans by the sine of its angle (0x711111 = 256 / 360).
             const float s = sinCosIndex(.711111128f * r.angle)[0];
             const float side = s * r.sign;
-            spinQuat = fromRollPitchYaw(-.34906584f * s, -1.04719758f * side, .34906584f * side);
+            spinQuat = Orientation::fromRollPitchYaw(-.34906584f * s, -1.04719758f * side, .34906584f * side);
             break;
         }
     }

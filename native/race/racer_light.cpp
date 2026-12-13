@@ -75,13 +75,23 @@ int contribution(const std::array<int, 64>& falloff, const Triple& direction, co
 
 constexpr unsigned lightObject = 0x4c4f424a;
 
+// The header's length is normally the file size. Some course files declare zero instead, which
+// leaves the records to set it, or a length that excludes trailing zero padding.
+bool validLength(View file, std::size_t records) {
+    const std::size_t declared = word(file, 4);
+    const std::size_t length = declared ? declared : records;
+    return records <= length && length <= file.size() &&
+           std::ranges::all_of(file.subspan(length), [](std::uint8_t byte) { return byte == 0; });
+}
+
 }  // namespace
 
 void RacerLighting::readLights(View file) {
-    require(word(file, 0) == 0x4c474854 && word(file, 4) == file.size() && file[8] == 2, "bad light set");
+    require(file.size() >= 0x28 && word(file, 0) == 0x4c474854 && file[8] == 2, "bad light set");
     const unsigned count = half(file, 16), ambientCount = half(file, 18);
-    require(count <= 16 && ambientCount <= 16 && file.size() >= 0x28 + 0x50 * count + 8 * ambientCount,
-            "truncated light set");
+    const std::size_t records = 0x28 + 0x50 * count + 8 * ambientCount;
+    require(count <= 16 && ambientCount <= 16 && file.size() >= records, "truncated light set");
+    require(validLength(file, records), "bad light set");
     sources = {};
     for (unsigned i = 0; i < count; ++i) {
         const auto source = file.subspan(0x28 + 0x50 * i, 0x50);
@@ -117,9 +127,10 @@ void RacerLighting::readLights(View file) {
 }
 
 void RacerLighting::readMaps(View file, View lights) {
-    require(word(file, 0) == 0x4c4d4150 && word(file, 4) == file.size() && half(file, 16) >= 2 &&
-                file.size() >= 0x20 + 2 * 0x13c,
-            "bad light map set");
+    require(file.size() >= 0x20 && word(file, 0) == 0x4c4d4150, "bad light map set");
+    const unsigned maps = half(file, 16);
+    const std::size_t records = 0x20 + 0x13c * std::size_t{maps};
+    require(maps >= 2 && file.size() >= records && validLength(file, records), "bad light map set");
     const unsigned count = half(lights, 16);
     std::array<std::vector<MapLight>, 2> result;
     for (unsigned m = 0; m < 2; ++m) {

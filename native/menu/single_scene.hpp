@@ -13,6 +13,7 @@
 #include "cup_menu.hpp"
 #include "driver/driver_renderer.hpp"
 #include "single_footer.hpp"
+#include "series_menu.hpp"
 
 namespace native::menu {
 
@@ -40,7 +41,9 @@ private:
     KartMenu karts;
     KartInfo info;
     CupMenu cups;
-    ButtonMovie modeVideo, classVideo, transmissionVideo, driftVideo, cupVideo;
+    SeriesMenu series;
+    std::vector<std::u16string> stages;  // battle stage names by menu index
+    ButtonMovie modeVideo, classVideo, transmissionVideo, driftVideo, cupVideo, versusVideo, battleVideo;
     int selectedDriver{-1}, selectedVehicle{-1};
     unsigned selectedCostume{};
 };

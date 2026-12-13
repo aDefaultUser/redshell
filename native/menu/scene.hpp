@@ -9,7 +9,10 @@
 #include "logic/kart_logic.hpp"
 #include "logic/cup_logic.hpp"
 #include "logic/mod_settings.hpp"
+#include "logic/battle_logic.hpp"
+#include "logic/series_logic.hpp"
 #include "race/race_scene.hpp"
+#include "grand_prix.hpp"
 #include "driver/driver_motion.hpp"
 #include "logic/options_flow.hpp"
 #include "logic/top_logic.hpp"
@@ -28,7 +31,9 @@ namespace native::menu {
 
 using port::license::Input;
 enum class Screen {
-    title, select, confirm, menu, picker, confirmGuest, saved, notice, options, settings, modes, classes, drivers, vehicles, transmission, drift, cups, trial, modSettings, background, end
+    title, select, confirm, menu, picker, confirmGuest, saved, notice, options, settings, modes, classes, drivers, vehicles, transmission, drift, cups, trial, modSettings, seriesRules, seriesCourse, battleGame, battleRules, battleStage, background, end,
+    // Appended to keep the earlier numbers: VS select 0x72, Check Teams 0x74 and the battle stage groups.
+    versusSelect, teams, battleGroup
 };
 
 struct Display {
@@ -58,6 +63,22 @@ struct Display {
     // Retro Rewind settings state for Screen::modSettings, and the menu color applied to other pages.
     std::optional<port::mod_settings::Flow> modSettings;
     unsigned palette{};
+    // VS and Battle pages: the select page (Screen::versusSelect or battleGame), each rules page,
+    // Check Teams with whether it shows red and blue teams, and the battle stage group. The VS
+    // course and battle stage pages use trial above; battleStage then names stages from the
+    // group's first menu index. Points and round wins so far are in registration order and by
+    // side (Selection::previousWins).
+    std::optional<port::series::SelectFlow> select;
+    std::optional<port::series::RulesFlow> seriesRules;
+    std::optional<port::battle::RulesFlow> battleRules;
+    std::optional<port::series::TeamsFlow> teams;
+    bool teamColors{};
+    std::optional<port::battle::GroupFlow> battleGroup;
+    unsigned firstStage{};
+    bool seriesRound{};  // a later race or round of a series
+    std::array<unsigned, 12> seriesPoints{};
+    std::array<unsigned, 12> battleWins{};
+    unsigned battleTarget{};  // wins that decide the battle
 };
 
 // Time Trials look up course versions and recorded ghosts in the edition's files.
@@ -72,6 +93,8 @@ class MenuFlow {
 public:
     MenuFlow(bool retro, bool existingPlayer);
     void setTrialCatalog(TrialCatalog catalog) { trialCatalog = std::move(catalog); }
+    // The edition's battle stages, by menu index.
+    void setBattleStages(unsigned count) { battleStages = count; }
     Display step(Input input, bool firstConfirmation);
     MenuCue sound() const { return cue; }
     bool started() const { return running; }
@@ -81,11 +104,16 @@ public:
     void returnFromRace();
     // Enter cup choice, or driver choice, again after a Time Trial with the same setup.
     void returnToTrialSetup(bool character);
+    // A VS series in progress chooses the course of its next race, which then starts
+    // from this selection with the course replaced.
+    void continueSeries(const race::Selection& next);
+    // The races of a VS series about to start. Grand Prix and Time Trials use the default.
+    grand_prix::Plan racePlan() const;
     unsigned driverId() const { return single ? unsigned(single->drivers.driver) : 0; }
 
 private:
     struct SinglePlayer {
-        explicit SinglePlayer(bool retro):modes(retro),classes(retro),drivers(retro),karts(retro),drift(retro),cups(retro){}
+        explicit SinglePlayer(bool retro):modes(retro),classes(retro),drivers(retro),karts(retro),drift(retro),cups(retro),rules(retro),battleRules(retro){}
         port::single::Flow modes;
         port::engine::Flow classes;
         port::single::RaceSetup race;
@@ -96,6 +124,16 @@ private:
         std::optional<port::trial::Flow> trial;
         // Recorded ghosts of the chosen cup by race and track version.
         std::array<std::vector<std::shared_ptr<const rkg::Ghost>>, 4> ghosts;
+        // VS and Battle: the select pages, rules, Check Teams, the battle's game and stage group. The
+        // VS course and battle stage use trial.
+        port::series::SelectFlow versusSelect, battleSelect;
+        port::series::RulesFlow rules;
+        port::battle::RulesFlow battleRules;
+        port::series::TeamsFlow teams;
+        port::battle::Game game{};
+        port::battle::GroupFlow groups;
+        // From the second race of a series: its grid, points and round.
+        std::optional<race::Selection> seriesNext;
         driver::State pose;
         int vehicle{-1};
         Screen page{Screen::background};
@@ -116,6 +154,8 @@ private:
     // Retro Rewind preferences live for the whole session in memory only.
     port::mod_settings::Flow modSettings;
     TrialCatalog trialCatalog;
+    std::vector<grand_prix::Course> seriesCourses;
+    unsigned battleStages{1};
     bool sectionLoaded{};
     std::array<unsigned,4> guests{};
     unsigned slot{}, players{1};
@@ -149,6 +189,25 @@ private:
     void updateCups(Input);
     void enterTrial();
     void updateTrial(Input);
+    void lookupVariants(port::trial::Flow& flow) const;
+    bool versus() const;
+    bool battle() const;
+    // PAL battles are team battles; Retro Rewind's follow its Team Battle setting.
+    port::battle::Rules playedBattleRules() const;
+    bool checkTeams() const;
+    port::series::SelectFlow& selectPage();
+    void enterSelect(bool backwards, port::series::Button at);
+    void updateSelect(Input);
+    void enterRules();
+    void updateRules(Input);
+    void enterTeams(bool backwards);
+    void updateTeams(Input);
+    void enterSeriesCourse();
+    void enterBattleGroups(bool backwards);
+    void updateBattleGroups(Input);
+    void enterBattleStage();
+    std::optional<race::Selection> seriesSelection() const;
+    std::optional<race::Selection> battleSelection() const;
     void presentSingle(Display&) const;
     void returnToTitle(bool menu, bool backwards);
     Display present() const;

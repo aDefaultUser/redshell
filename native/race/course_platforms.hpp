@@ -32,6 +32,9 @@ public:
     // Where a rock or crane stands after the object update at this clock. Before any update the
     // rock already stands at its first sample and the crane at its route position.
     Position3 position(const ObjectClock&) const;
+    // The change of position over this clock's update, which a rock (0x8081A370) and a crane
+    // (0x807FE7EC) hand their collision as its movement vector.
+    Position3 movement(const ObjectClock&) const;
     // Rotation of twisted joints 3 to 20 about their X axes, in degrees, as drawn at this clock.
     std::array<float, twistedJoints> jointDegrees(const ObjectClock&) const;
     // Twist in radians at a course offset along Z, as the collision query of this clock sees it.

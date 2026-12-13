@@ -45,7 +45,7 @@ float turnFraction(Orientation from, Orientation to) {
 }
 }  // namespace
 
-void HalfPipe::update(const CoursePhysics& course, Kart kart) {
+void HalfPipe::update(const CourseQuery& course, Kart kart) {
     if (kart.airFrames > 15 && flight) cooldown = 3;
     const bool rampNow = ramp && cooldown < 1;
     // 0x80574340 tests status +4 bit 23, set by the first collision pass without ground.
@@ -82,7 +82,7 @@ void HalfPipe::update(const CoursePhysics& course, Kart kart) {
 // above the wall point it touched, eases the up vector a fifth of the way to the wall normal and
 // moves the drive direction into the new up plane. On the ramp only the 100 sphere runs, against
 // type 28 while climbing and against nothing while descending.
-void HalfPipe::probe(const CoursePhysics& course, Kart& kart, bool onRamp) {
+void HalfPipe::probe(const CourseQuery& course, Kart& kart, bool onRamp) {
     auto& body = kart.body;
     const bool descending = onRamp && body.velocity[1] < 0;
     std::uint32_t mask = flight ? 0x90002000u : descending ? 0u : 0x10000000u;
@@ -94,6 +94,7 @@ void HalfPipe::probe(const CoursePhysics& course, Kart& kart, bool onRamp) {
     const auto from = floor ? Position3{absent, absent, absent} : previous;
     if (flight && !course.sphere(center, from, 50, mask)) mask |= 0xc010b000u;
     const auto wall = mask ? course.sphere(center, from, 100, mask) : GroundContact{};
+    if (flight) held = bool(wall);
     if (wall) {
         onlyHalfPipeWall = !(wall.types & ~0x10000000u);
         body.up = body.up + (wall.wallNormal - body.up) * .2f;
@@ -108,7 +109,7 @@ void HalfPipe::probe(const CoursePhysics& course, Kart& kart, bool onRamp) {
 
 bool HalfPipe::end() {
     const bool active = flight;
-    flight = onlyHalfPipeWall = false;
+    flight = onlyHalfPipeWall = held = false;
     return active;
 }
 

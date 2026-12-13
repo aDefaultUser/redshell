@@ -321,13 +321,19 @@ struct StereoLayer {
     Oscillator l, r;
     float master;
     Ramp gain;
-    StereoLayer(View wave, unsigned rate, float level)
-        : left(wave, 0, 2, rate), right(wave, 1, 2, rate), l{rate * 65536u / 32000}, r{l.increment}, master(level) {}
+    StereoLayer(View wave, unsigned rate, float level, bool looping = true)
+        : left(wave, 0, 2, rate, looping),
+          right(wave, 1, 2, rate, looping),
+          l{rate * 65536u / 32000},
+          r{l.increment},
+          master(level) {}
     StereoLayer(View stream, float level)
         : left(stream, 0), right(stream, 1), l{left.rate * 65536 / 32000}, r{l.increment}, master(level) {}
-    void restart(float scale) {
-        l = {l.increment};
-        r = {r.increment};
+    // A pitch other than one resamples the source by that factor from its start.
+    void restart(float scale, float pitch = 1) {
+        const auto increment = unsigned(float(left.rate) * pitch * 65536 / 32000);
+        l = {increment};
+        r = {increment};
         gain = {int(32767 * (master * scale))};
     }
     void add(std::span<std::int16_t> output, float scale, bool pulse = false) {
@@ -1406,6 +1412,172 @@ struct RankChimes {
     }
 };
 
+// Pan gains of a track pan from 0 (left) through 64 (center) to 127 (right).
+std::pair<int, int> panGains(int pan) {
+    const int index = std::clamp(128 - int(std::round(128.f * float(pan - 64) / 63)), 0, 256);
+    return {int(std::sqrt(float(index)) * 2048), int(std::sqrt(float(256 - index)) * 2048)};
+}
+
+// The race UI instruments used here start at full level and hold it (attack and sustain 127),
+// sit at the center and play at their recorded pitch at key 60.
+View raceInstrument(const SoundFile& bank, unsigned program, unsigned key) {
+    const auto instrument = bankInstrument(bank.data("RBNK"), program, key);
+    require(byte(instrument, 4) == 127 && byte(instrument, 6) == 127 && byte(instrument, 14) == 64 &&
+                u32(instrument, 16) == 0x3f800000,
+            "Unsupported race sound instrument");
+    return instrument;
+}
+Wave raceWave(const SoundFile& bank, View instrument, bool looping) {
+    const auto wav = bank.wave(u32(instrument, 0));
+    const auto info = tail(section(wav, 16, "INFO"), 8);
+    return Wave(wav, 0, 1, u16(info, 4), looping);
+}
+SoundFile soundBank(const Archive& a, unsigned id) {
+    return a.load(u32(a.record(1, u32(a.detail(a.record(0, id)), 4)), 4));
+}
+
+// A race UI sound whose notes each play a one-shot wave to its end (note length 0), on up to
+// three tracks with their own delay, pan and volume: the item decisions and the battle
+// countdown tones. Rendered once.
+Mix raceShot(const Archive& a, unsigned id) {
+    const auto bank = soundBank(a, id);
+    const auto stream = CupSound::commands(a, id);
+    const float master = fraction(byte(a.record(0, id), 20));
+    struct Track {
+        std::size_t position;
+        unsigned time = 0, volume = 127, pan = 64, program = 0;
+    };
+    std::vector<Track> tracks{{u32(a.detail(a.record(0, id)), 0)}};
+    tracks.reserve(3);
+    Mix mix;
+    for (std::size_t t = 0; t < tracks.size(); ++t) {
+        auto& track = tracks[t];
+        auto read = [&] { return byte(stream, track.position++); };
+        auto address = [&] {
+            const auto value = u32(stream, track.position - 1) & 0xffffff;
+            track.position += 3;
+            return value;
+        };
+        for (unsigned command = 0;; ++command) {
+            require(command < 16, "Unterminated race sound");
+            const auto op = read();
+            if (op == 0xff) break;
+            if (op < 0x80) {
+                const auto velocity = read();
+                require(read() == 0, "Race sound notes must end with their wave");
+                const auto instrument = raceInstrument(bank, track.program, op);
+                const Wave wave = raceWave(bank, instrument, false);
+                const int pitch = int(op) - int(byte(instrument, 12));
+                require(pitch >= -24 && pitch <= 24, "Unsupported race sound pitch");
+                Oscillator osc{unsigned(wave.rate * 65536. / 32000 * std::exp2(pitch / 12.))};
+                const int level = int(32767 * ((squared(fraction(velocity)) * fraction(byte(instrument, 13))) *
+                                               (squared(fraction(track.volume)) * master)));
+                const auto [left, right] = panGains(int(track.pan));
+                for (auto at = std::size_t(track.time) * 60000 / (120 * 48 * 3); osc.pos < wave.pcm.size(); ++at) {
+                    if (mix.size() < (at + 1) * 2 * blockFrames) mix.resize((at + 1) * 2 * blockFrames);
+                    for (unsigned i = 0; i < blockFrames; ++i) {
+                        const int sample = clip((osc.next(wave) * level) >> 15);
+                        mix[2 * (at * blockFrames + i)] += (sample * left) >> 15;
+                        mix[2 * (at * blockFrames + i) + 1] += (sample * right) >> 15;
+                    }
+                }
+                continue;
+            }
+            switch (op) {
+                case 0x88:
+                    require(t == 0 && tracks.size() < 3 && read() == tracks.size(), "Unexpected race sound track");
+                    tracks.push_back({address()});
+                    break;
+                case 0x89:
+                    track.position = address();
+                    break;
+                case 0x80:
+                    track.time += read();
+                    require(track.time < 128, "Unsupported race sound delay");
+                    break;
+                case 0x81:
+                    track.program = read();
+                    break;
+                case 0xc0:
+                    track.pan = read();
+                    require(track.pan <= 127, "Invalid race sound pan");
+                    break;
+                case 0xc1:
+                    track.volume = read();
+                    require(track.volume <= 127, "Invalid race sound volume");
+                    break;
+                default:
+                    throw std::runtime_error("Unsupported race sound command");
+            }
+        }
+    }
+    return mix;
+}
+
+// The item roulette loop (SE_RC_ITEM_ROULETTE): one held note of a looping wave whose track
+// volume falls to a lower level over its first ticks. Every update that holds it, the race sound
+// manager pans it fully left for a single screen (0x807157B8: SetPan -1). A stop releases the
+// note at the instrument's rate; a later hold starts a new note while that tail ends.
+struct RouletteLoop {
+    struct Voice {
+        Oscillator osc{0};
+        Envelope envelope{};
+        Ramp gain;
+        unsigned age = 0;
+        bool active = false, released = false;
+    };
+    Wave wave;
+    Envelope envelope;
+    unsigned increment, target, sweep;
+    float level;
+    std::array<Voice, 2> voices{};
+
+    RouletteLoop(const Archive& a, unsigned id) : RouletteLoop(a, soundBank(a, id), CupSound::sequence(a, id), id) {}
+    RouletteLoop(const Archive& a, const SoundFile& bank, View seq, unsigned id)
+        : RouletteLoop(bank, seq, raceInstrument(bank, byte(seq, 1), byte(seq, 7)), fraction(byte(a.record(0, id), 20))) {}
+    RouletteLoop(const SoundFile& bank, View seq, View instrument, float master)
+        : wave(raceWave(bank, instrument, true)),
+          envelope{attackFactor(127), fallRate(byte(instrument, 5)), 0, fallRate(byte(instrument, 7))},
+          increment(wave.rate * 65536 / 32000),
+          target(byte(seq, 4)),
+          sweep(u16(seq, 5)),
+          level(squared(fraction(byte(seq, 8))) * fraction(byte(instrument, 13)) * master) {
+        // 81 program, a3 c1 volume time (a timed track volume), key velocity 0 (held), ff. The
+        // key is the instrument's root.
+        require(byte(seq, 0) == 0x81 && u16(seq, 2) == 0xa3c1 && byte(seq, 7) < 128 && byte(seq, 9) == 0 &&
+                    byte(seq, 10) == 0xff && target <= 127 && sweep && byte(seq, 7) == byte(instrument, 12),
+                "Unsupported roulette sequence");
+    }
+    void hold() {
+        if (std::ranges::any_of(voices, [](const Voice& v) { return v.active && !v.released; })) return;
+        auto& voice = *std::ranges::min_element(voices, [](const Voice& x, const Voice& y) {
+            if (x.active != y.active) return !x.active;
+            return x.gain.level < y.gain.level;
+        });
+        voice = {Oscillator{increment}, envelope, {}, 0, true, false};
+    }
+    void release() {
+        for (auto& voice : voices) voice.released = true;
+    }
+    void stop() { voices = {}; }
+    void add(std::span<std::int32_t, 2 * blockFrames> output, float scale) {
+        for (auto& voice : voices) {
+            if (!voice.active) continue;
+            const auto tick = ((voice.age + 1) * 120 * 48 * 3 - 1) / 60000;
+            const int volume = 127 + (int(target) - 127) * int(std::min(tick, sweep)) / int(sweep);
+            const auto goal = int(32767 * (level * squared(fraction(unsigned(volume))) *
+                                           voice.envelope.advance(voice.released) * scale));
+            if (!voice.age) voice.gain.level = goal;
+            voice.gain.target(goal);
+            ++voice.age;
+            // Fully left: the right channel gets nothing.
+            for (unsigned i = 0; i < blockFrames; ++i)
+                output[2 * i] += clip((voice.osc.next(wave) * voice.gain.next()) >> 15);
+            if (voice.released && !voice.gain.level && !goal) voice = {};
+        }
+    }
+};
+
 // Luigi Circuit uses the same pair of looping crowd samples in all three
 // opening shots and on the grid. Each camera cue has its own note velocity.
 struct Audience {
@@ -1562,47 +1734,173 @@ struct Audience {
     }
 };
 
+// A stream sound of the bank: its gain and file relative to sound/.
+struct StreamEntry {
+    float volume{};
+    std::string file;
+    StreamEntry() = default;
+    StreamEntry(const Archive& a, unsigned id) : volume(fraction(byte(a.record(0, id), 20))) {
+        auto desc = a.record(3, u32(a.record(0, id), 4));
+        auto path = tail(a.info, u32(desc, 16));
+        for (std::size_t i = 0; i < 128 && byte(path, i); ++i) file.push_back(char(path[i]));
+        require(file.starts_with("strm/") && file.ends_with(".brstm") &&
+                    file.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.", 5) ==
+                        std::string::npos &&
+                    file.find("..") == std::string::npos && file.size() < 128,
+                "Invalid course music name");
+    }
+};
+
 // Each regular course uses a sound bank entry even if the mod supplies a
 // replacement stream. The selected entry still determines the base gain.
+// The race plays one stream at a time. The final lap fanfare is a separate
+// wave sound between the normal and the fast course stream. A Retro Rewind
+// course may split its normal music into numbered streams, which its
+// checkpoints select in turn.
 struct RaceMusic {
-    struct Entry {
-        float volume{};
-        std::string file;
-    };
-    std::array<Entry, 42> courses;
-    std::optional<StereoLayer> intro, grid, course;
+    // Race updates request their sounds this long after the retrace, as the
+    // course music start does. A stream stop is heard one mixer block before
+    // a sound requested on the same update starts.
+    static constexpr Time latency = 40'000;
+    static constexpr unsigned fanfareTicks = 1, finishTicks = 32;
+    static constexpr unsigned lapSound = 116;
+
+    std::array<StreamEntry, 42> courses, fastCourses;
+    std::array<StreamEntry, 6> finishes;
+    std::optional<StereoLayer> intro, grid, trialGrid, course, fast, finish;
+    // The normal streams after the first, and how many of them the race has reached.
+    std::vector<StereoLayer> segments;
+    unsigned segment = 0;
+    StereoLayer bankLap, finalLap;
+    unsigned lapEntry, fastTicks;
     StereoLayer* playing = nullptr;
-    float introGain, gridGain;
-    Time skip = never, drive = never;
+    float introGain, gridGain, trialGridGain, courseGain{}, fastGain{}, fastPitch = 1;
+    bool trial = false, lapPlaying = false, lapReached = false;
+    Time skip = never, drive = never, stop = never, change = never, lap = never, rush = never, result = never;
+
+    // The fanfare's wave in a group's RWSD and RWAR, by the sound's entry in that RWSD.
+    static View lapWave(const SoundFile& file, unsigned index) {
+        auto data = file.data("RWSD");
+        auto sound = entry(data, data, index);
+        return file.wave(u32(entry(data, tail(data, u32(sound, 20)), 0), 0));
+    }
+    StereoLayer lapLayer(View wave) const { return StereoLayer(wave, 32000, bankLap.master, false); }
+    // The fast stream follows the fanfare by its length rounded to updates, plus two.
+    // This gives the measured 234 after the bank's fanfare and 249 after a 131,893
+    // sample replacement.
+    static unsigned followTicks(const StereoLayer& fanfare) {
+        const double ticks = double(fanfare.left.pcm.size()) * double(blockTime) / blockFrames / double(retraceTime);
+        return fanfareTicks + unsigned(std::lround(ticks)) + 2;
+    }
 
     explicit RaceMusic(const Archive& a)
-        : introGain(fraction(byte(a.record(0, 86), 20))), gridGain(fraction(byte(a.record(0, 89), 20))) {
+        : bankLap(lapWave(a.load(u32(a.record(0, lapSound), 4)), u32(a.detail(a.record(0, lapSound)), 0)), 32000,
+                  fraction(byte(a.record(0, lapSound), 20)), false),
+          finalLap(bankLap),
+          lapEntry(u32(a.detail(a.record(0, lapSound)), 0)),
+          fastTicks(followTicks(bankLap)),
+          introGain(fraction(byte(a.record(0, 86), 20))),
+          gridGain(fraction(byte(a.record(0, 89), 20))),
+          trialGridGain(fraction(byte(a.record(0, 90), 20))) {
         constexpr unsigned soundIds[] = {125, 119, 121, 139, 123, 127, 129, 131, 117, 135, 141, 143, 145, 147,
                                          137, 133, 165, 167, 169, 171, 173, 177, 179, 175, 153, 151, 159, 157,
                                          163, 161, 155, 149, 181, 183, 187, 185, 189, 191, 193, 195, 197, 199};
         for (unsigned id = 0; id < courses.size(); ++id) {
-            auto sound = a.record(0, soundIds[id]);
-            auto desc = a.record(3, u32(sound, 4));
-            auto path = tail(a.info, u32(desc, 16));
-            auto& entry = courses[id];
-            entry.volume = fraction(byte(sound, 20));
-            for (std::size_t i = 0; i < 128 && byte(path, i); ++i) entry.file.push_back(char(path[i]));
-            require(
-                entry.file.starts_with("strm/") && entry.file.ends_with(".brstm") &&
-                    entry.file.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.",
-                                                 5) == std::string::npos &&
-                    entry.file.find("..") == std::string::npos && entry.file.size() < 128,
-                "Invalid course music name");
+            courses[id] = {a, soundIds[id]};
+            // The fast version follows each course sound in the bank.
+            fastCourses[id] = {a, soundIds[id] + 1};
+            const auto& normal = courses[id].file;
+            const auto& faster = fastCourses[id].file;
+            const auto kind = normal.size() - 7;
+            require(faster.size() == normal.size() && faster.compare(0, kind, normal, 0, kind) == 0 &&
+                        (normal[kind] | 32) == 'n' && (faster[kind] | 32) == 'f',
+                    "Unexpected fast course music");
         }
+        // GP first, other places, lower places, Time Trial, ghost won and ghost lost.
+        constexpr unsigned finishIds[] = {92, 94, 96, 98, 100, 102};
+        for (unsigned i = 0; i < finishes.size(); ++i) finishes[i] = {a, finishIds[i]};
     }
-    void start(std::optional<StereoLayer>& track) {
-        playing = track ? &*track : nullptr;
-        if (playing) playing->restart(0);
+    void start(StereoLayer* track, float pitch = 1) {
+        playing = track;
+        if (playing) playing->restart(0, pitch);
+    }
+    void start(std::optional<StereoLayer>& track, float pitch = 1) { start(track ? &*track : nullptr, pitch); }
+    // The normal stream the race has reached.
+    StereoLayer* normal() {
+        if (segment) return &segments[segment - 1];
+        return course ? &*course : nullptr;
+    }
+    // Leave the race music, for a new race or the menus.
+    void reset() {
+        playing = nullptr;
+        segment = 0;
+        lapPlaying = lapReached = false;
+        skip = drive = stop = change = lap = rush = result = never;
+    }
+    void shift(Time duration) {
+        for (auto* time : {&drive, &stop, &change, &lap, &rush, &result})
+            if (*time != never) *time += duration;
+    }
+    // A checkpoint's flags: 2 enters the final lap music, otherwise 1 moves on to the
+    // next normal stream when the course has one.
+    void reachCheckpoint(Time when, unsigned flags) {
+        if (flags & 2) return reachFinalLap(when);
+        if (!(flags & 1) || lapReached || segment >= segments.size()) return;
+        ++segment;
+        stop = when + latency - blockTime;
+        change = when + fanfareTicks * retraceTime + latency;
+    }
+    // The local player starts the final lap, once per race.
+    void reachFinalLap(Time when) {
+        if (lapReached) return;
+        lapReached = true;
+        stop = when + latency - blockTime;
+        lap = when + fanfareTicks * retraceTime + latency;
+        rush = when + fastTicks * retraceTime + latency;
+    }
+    void finishRace(Time when) {
+        stop = when + latency - blockTime;
+        rush = never;
+        result = when + finishTicks * retraceTime + latency;
     }
     void add(std::span<std::int16_t> buffer, Time now) {
+        if (now >= stop) {
+            playing = nullptr;
+            stop = never;
+        }
         if (now >= drive) {
+            if (course) course->master = courseGain;
             start(course);
             drive = never;
+        }
+        if (now >= change) {
+            if (auto* track = normal()) track->master = courseGain;
+            start(normal());
+            change = never;
+        }
+        if (now >= rush) {
+            // Without a fast version the course stream restarts at a higher pitch.
+            auto* track = normal();
+            if (fast || !track) {
+                start(fast);
+            } else {
+                track->master = fastGain;
+                start(track, fastPitch);
+            }
+            rush = never;
+        }
+        if (now >= result) {
+            start(finish);
+            result = never;
+        }
+        if (now >= lap) {
+            finalLap.restart(0);
+            lapPlaying = true;
+            lap = never;
+        }
+        if (lapPlaying) {
+            finalLap.add(buffer, 1);
+            lapPlaying = finalLap.l.pos != finalLap.left.pcm.size();
         }
         if (!playing) return;
         float fade = 1;
@@ -1665,6 +1963,7 @@ struct MenuAudio::Impl {
     Engine engine;
     RaceMusic race;
     RankChimes chimes;
+    RouletteLoop roulette;
     Audience audience;
     int zone = -1, queuedZone = -1;
     std::array<Countdown, 4> signals;
@@ -1705,6 +2004,15 @@ struct MenuAudio::Impl {
     std::size_t consumed = buffer.size();
     std::array<std::int16_t, 12 * blockFrames> due{};
     MenuCue pending = MenuCue::none;
+    // Race music events submitted for the current update, then queued like a cue.
+    bool lapSubmitted = false, lapQueued = false, finishSubmitted = false, finishQueued = false;
+    unsigned checkpointSubmitted = 0, checkpointQueued = 0;
+    // Item roulette and battle clock updates, queued like the race music events. No submission
+    // means no race update on that tick.
+    Mix itemDecide, itemMiss, countdownHigh, countdownLow;
+    std::optional<bool> loopSubmitted, loopQueued;
+    RouletteAward awardSubmitted = RouletteAward::none, awardQueued = RouletteAward::none;
+    std::optional<unsigned> clockSubmitted, clockQueued, clockPrevious;
     unsigned mixerStart = 0;
     std::int64_t startDelay = 0;
 
@@ -1716,6 +2024,7 @@ struct MenuAudio::Impl {
           engine(archive),
           race(archive),
           chimes(archive),
+          roulette(archive, 226),
           audience(archive),
           signals{{{archive, 214}, {archive, 214}, {archive, 214}, {archive, 215}}},
           optionsVolume(fraction(byte(archive.record(0, 83), 20))),
@@ -1733,6 +2042,32 @@ struct MenuAudio::Impl {
         quitGame = instrument.render(archive, 213);
         popup = instrument.popup(archive, 30);
         popdown = instrument.popup(archive, 31);
+        itemDecide = raceShot(archive, 227);
+        itemMiss = raceShot(archive, 228);
+        countdownHigh = raceShot(archive, 235);
+        countdownLow = raceShot(archive, 236);
+    }
+    // Leave the race's item and battle clock sounds, for a new race or the menus.
+    void resetRaceCues() {
+        roulette.stop();
+        clockPrevious.reset();
+    }
+    // The race sound manager takes the roulette hold and the decision sound from the item
+    // update, and the countdown tone from the battle clock, on the update they occur.
+    void raceCues() {
+        if (loopQueued) {
+            if (*loopQueued)
+                roulette.hold();
+            else
+                roulette.release();
+        }
+        if (awardQueued != RouletteAward::none)
+            play(awardQueued == RouletteAward::thunderCloud ? itemMiss : itemDecide);
+        if (clockQueued) {
+            if (const auto second = battleCountdownSecond(clockPrevious, *clockQueued))
+                play(second > 3 ? countdownHigh : countdownLow);
+            clockPrevious = clockQueued;
+        }
     }
     std::span<const std::int32_t>* play(const Mix& effect) {
         auto slot =
@@ -1786,6 +2121,7 @@ struct MenuAudio::Impl {
             case MenuCue::pauseQuit:
             case MenuCue::trialRestart:
             case MenuCue::trialMenu:
+            case MenuCue::seriesCourses:
                 return 42'000;
             case MenuCue::raceGo:
                 return 36'000;
@@ -2001,12 +2337,13 @@ struct MenuAudio::Impl {
             case MenuCue::pauseQuit:
             case MenuCue::trialRestart:
             case MenuCue::trialMenu:
+            case MenuCue::seriesCourses:
                 play(cue == MenuCue::pauseQuit ? quitGame : confirm);
-                race.playing = nullptr;
+                race.reset();
                 audience.began = never;
                 chimes.previous = 0;
-                race.skip = race.drive = never;
                 engine.reset();
+                resetRaceCues();
                 tones = 0;
                 pauseAt = resumeAt = never;
                 paused = false;
@@ -2019,6 +2356,15 @@ struct MenuAudio::Impl {
                     page = Page::mode;
                     break;
                 }
+                if (cue == MenuCue::seriesCourses) {
+                    // The course page opens with the section, as the main menu does after a quit.
+                    // Back from it leaves the series the way Back leaves the modes page.
+                    transition.target = Source::single;
+                    transition.begin = when + 58 * retraceTime;
+                    transition.restoreQueue = when + 56 * retraceTime + 20'000 - 2 * blockTime;
+                    page = Page::single;
+                    break;
+                }
                 transition.target = Source::created;
                 transition.begin = when + 58 * retraceTime;
                 transition.restoreQueue = when + 56 * retraceTime + 20'000 - 2 * blockTime;
@@ -2028,7 +2374,8 @@ struct MenuAudio::Impl {
                 pauseAt = resumeAt = never;
                 paused = false;
                 engine.reset();
-                race.skip = race.drive = never;
+                resetRaceCues();
+                race.reset();
                 race.start(race.intro);
                 audience.begin(when, false);
                 break;
@@ -2040,9 +2387,10 @@ struct MenuAudio::Impl {
                     when + retraceTime + (music.retro ? 20'000 : 15'000) + (cue == MenuCue::introEnd ? 30'000 : 0);
                 break;
             case MenuCue::raceGrid:
-                race.skip = never;
+                race.reset();
+                resetRaceCues();
                 engine.reset(when);
-                race.start(race.grid);
+                race.start(race.trial ? race.trialGrid : race.grid);
                 audience.begin(when, true);
                 nextTone = when + 231 * retraceTime + 36'000;
                 tones = 3;
@@ -2270,17 +2618,20 @@ struct MenuAudio::Impl {
             // The stream resumes at its saved sample position. The engine
             // starts a new phrase with the current speed once play resumes.
             if (race.playing) race.playing->gain = {};
+            race.finalLap.gain = {};
             audience.resume(resumeAt, resumeAt - pauseAt);
             engine.gridAt += resumeAt - pauseAt;
             engine.motor.index = 42;
             engine.voices = {};
-            if (race.drive != never) race.drive += resumeAt - pauseAt;
+            race.shift(resumeAt - pauseAt);
             pauseAt = resumeAt = never;
         }
         if (!paused) race.add(buffer, now);
         std::array<std::int32_t, 2 * blockFrames> alerts{};
         const float gameScale = paused ? std::max(0.f, 1 - float(1 + (now - pauseAt) / retraceTime) / 10) : 1;
         for (auto& signal : signals) signal.add(alerts, gameScale);
+        // A paused game sound holds its place once faded out.
+        if (!paused || gameScale > 0) roulette.add(alerts, gameScale);
         audience.add(alerts, now, race.skip, pauseAt);
         if (now >= voiceAt) {
             voices.select(kartVoice);
@@ -2335,19 +2686,70 @@ void MenuAudio::setExistingLicense(bool present) { impl->existing = present; }
 
 void MenuAudio::setOptionMusic(View brstm) { impl->options = StereoLayer(brstm, impl->optionsVolume); }
 
-void MenuAudio::setRaceMusic(View intro, View grid) {
+void MenuAudio::setRaceMusic(View intro, View grid, View trialGrid) {
     auto& race = impl->race;
     auto opening = StereoLayer(intro, race.introGain);
     auto start = StereoLayer(grid, race.gridGain);
+    auto trialStart = StereoLayer(trialGrid, race.trialGridGain);
     race.intro = std::move(opening);
     race.grid = std::move(start);
+    race.trialGrid = std::move(trialStart);
 }
+
+void MenuAudio::setTimeTrial(bool trial) { impl->race.trial = trial; }
 
 std::string MenuAudio::courseMusicPath(unsigned musicId) const { return impl->race.courses.at(musicId).file; }
 
 void MenuAudio::setCourseMusic(View brstm, unsigned musicId) {
     auto& race = impl->race;
-    race.course = StereoLayer(brstm, race.courses.at(musicId).volume);
+    race.courseGain = race.courses.at(musicId).volume;
+    race.course = StereoLayer(brstm, race.courseGain);
+}
+
+std::string MenuAudio::fastMusicPath(unsigned musicId) const { return impl->race.fastCourses.at(musicId).file; }
+
+void MenuAudio::setFastMusic(View brstm, unsigned musicId, float pitch) {
+    auto& race = impl->race;
+    require(std::isfinite(pitch) && pitch >= .5f && pitch <= 2, "Invalid fast music pitch");
+    race.fastGain = race.fastCourses.at(musicId).volume;
+    race.fastPitch = pitch;
+    race.fast.reset();
+    if (!brstm.empty()) race.fast = StereoLayer(brstm, race.fastGain);
+}
+
+void MenuAudio::setCourseSegments(std::span<const std::vector<std::uint8_t>> brstms) {
+    auto& race = impl->race;
+    race.segments.clear();
+    race.segment = 0;
+    for (const auto& brstm : brstms) race.segments.emplace_back(View(brstm), race.courseGain);
+}
+
+void MenuAudio::setLapFanfare(View group) {
+    auto& race = impl->race;
+    if (group.empty()) {
+        race.finalLap = race.bankLap;
+    } else {
+        // A replacement RWSD followed by its RWAR. The sound keeps its entry and gain.
+        tag(group, "RWSD");
+        const auto size = u32(group, 8);
+        race.finalLap = race.lapLayer(RaceMusic::lapWave({slice(group, 0, size), tail(group, size)}, race.lapEntry));
+    }
+    race.lapPlaying = false;
+    race.fastTicks = RaceMusic::followTicks(race.finalLap);
+}
+
+void MenuAudio::checkpoint(unsigned flags) { impl->checkpointSubmitted |= flags; }
+
+void MenuAudio::finalLap() { impl->lapSubmitted = true; }
+
+std::string MenuAudio::finishMusicPath(FinishMusic music) const {
+    return impl->race.finishes.at(static_cast<unsigned>(music)).file;
+}
+
+void MenuAudio::finishRace(View brstm, FinishMusic music) {
+    auto& race = impl->race;
+    race.finish = StereoLayer(brstm, race.finishes.at(static_cast<unsigned>(music)).volume);
+    impl->finishSubmitted = true;
 }
 
 void MenuAudio::setAudience(bool enabled) { impl->audience.enabled = enabled; }
@@ -2358,6 +2760,18 @@ void MenuAudio::setAudienceZone(int zone) {
 void MenuAudio::setPlace(unsigned place) {
     require(place >= 1 && place <= 12, "Invalid race place");
     impl->chimes.place = place;
+}
+
+void MenuAudio::itemRoulette(bool loop, RouletteAward award) {
+    impl->loopSubmitted = loop;
+    impl->awardSubmitted = award;
+}
+void MenuAudio::battleClock(unsigned remainingMs) { impl->clockSubmitted = remainingMs; }
+
+unsigned battleCountdownSecond(std::optional<unsigned> previousMs, unsigned remainingMs) {
+    for (unsigned second = 10; second >= 1; --second)
+        if ((!previousMs || *previousMs > second * 1000) && remainingMs <= second * 1000) return second;
+    return 0;
 }
 
 void MenuAudio::setEngineClass(unsigned engineClass) {
@@ -2403,6 +2817,9 @@ std::span<const std::int16_t> MenuAudio::advance(unsigned tick, unsigned titleSt
     require(cueTick > start, "Music must start after the mixer");
     const auto songTime = (cueTick - start) * retraceTime - dmaDelay + 5000;
     const auto songStart = songTime / blockTime + 2;
+    if (impl->checkpointQueued) impl->race.reachCheckpoint(previous, impl->checkpointQueued);
+    if (impl->lapQueued) impl->race.reachFinalLap(previous);
+    if (impl->finishQueued) impl->race.finishRace(previous);
     const auto cost = impl->eventCost(impl->pending);
     const auto control = (previous + cost) / blockTime;
     const auto eventBlock = control + 2;
@@ -2424,6 +2841,7 @@ std::span<const std::int16_t> MenuAudio::advance(unsigned tick, unsigned titleSt
             if (block == (previous + 42'000) / blockTime + 2) {
                 if (auto sound = impl->chimes.update(!impl->paused && impl->engine.goAt != never)) impl->play(*sound);
                 if (!impl->paused) impl->audience.cross(impl->queuedZone, previous);
+                impl->raceCues();
             }
             render(frame);
         }
@@ -2434,6 +2852,12 @@ std::span<const std::int16_t> MenuAudio::advance(unsigned tick, unsigned titleSt
     impl->chimes.queued = impl->chimes.place;
     impl->queuedZone = std::exchange(impl->zone, -1);
     impl->pending = cue;
+    impl->lapQueued = std::exchange(impl->lapSubmitted, false);
+    impl->checkpointQueued = std::exchange(impl->checkpointSubmitted, 0u);
+    impl->finishQueued = std::exchange(impl->finishSubmitted, false);
+    impl->loopQueued = std::exchange(impl->loopSubmitted, std::nullopt);
+    impl->awardQueued = std::exchange(impl->awardSubmitted, RouletteAward::none);
+    impl->clockQueued = std::exchange(impl->clockSubmitted, std::nullopt);
     return target;
 }
 

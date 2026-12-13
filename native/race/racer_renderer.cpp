@@ -3,6 +3,7 @@
 #include "course_assets.hpp"
 #include "race_frame.hpp"
 #include "racer_light.hpp"
+#include "racer_look.hpp"
 #include "racer_material.hpp"
 #include "racer_shaders.hpp"
 #include "rider_model.hpp"
@@ -303,6 +304,7 @@ struct Pose {
     std::vector<back::Transform> lodPose;
     std::vector<back::Transform> shadowPose;
     std::string eyes;
+    bool hidden{};  // a bullet takes the kart's place
 };
 
 struct Snapshot {
@@ -536,8 +538,11 @@ struct RacerRenderer::Impl {
                                             state.wheel,      state.brake,    state.drift};
             // Kart animation clocks restart with the grid, as in the validated motion.
             if (frame.status.phase == Phase::grid && frame.status.gridTick == 0) racer.motion.reset();
+            const auto& look = frame.items.status[i];
+            holdHubs(wheels, state.pose, look.pressY);
             auto scene = racer.motion.advance(state.state, input, frame.view, &state.pose, &wheels);
             auto& pose = snapshot.racers[i];
+            pose.hidden = look.bullet;
             pose.parts.clear();
             pose.driver = nullptr;
             pose.eyes = scene.eyeTexture.empty() ? std::string() : "d:" + scene.eyeTexture;
@@ -568,6 +573,10 @@ struct RacerRenderer::Impl {
                 pose.lodPose = rigid(*lod->second, concat(*body, racer.seat), true);
             const Matrix squash{1, 0, 0, 0, 0, shadowHeight, 0, 0, 0, 0, 1, 0};
             pose.shadowPose = rigid(*racer.meshes.at("shadow"), concat(product(view, state.pose), squash), false);
+            if (const auto shape = itemLook(view, state.pose, look)) {
+                for (auto& part : pose.parts) reshape(part.second, *shape);
+                for (auto* matrices : {&pose.driverPose, &pose.lodPose, &pose.shadowPose}) reshape(*matrices, *shape);
+            }
         }
     }
 
@@ -660,6 +669,7 @@ struct RacerRenderer::Impl {
         for (unsigned i = 0; i < racers.size(); ++i) {
             const auto& pa = a->racers[i];
             const auto* pb = b ? &b->racers[i] : nullptr;
+            if (pa.hidden) continue;
             auto& racer = *racers[i];
             const auto& chassis = frame.racers[i].pose;
             const std::array<float, 3> offset{chassis[3] - view.eye[0], chassis[7] - view.eye[1], chassis[11] - view.eye[2]};

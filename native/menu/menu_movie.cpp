@@ -418,6 +418,13 @@ ButtonMovie::ButtonMovie(MoviePage target, const std::filesystem::path& filesDir
             open(course / names.at(cup), 400, 576);
             break;
         }
+        // Retro Rewind keeps the disc's movies for these two pages.
+        case MoviePage::versus:
+            open(button / "indiv_team.thp", 496, 224);
+            break;
+        case MoviePage::battle:
+            open(filesDir / "thp/battle/battle_select.thp", 496, 240);
+            break;
     }
 }
 
@@ -437,6 +444,9 @@ unsigned ButtonMovie::firstTick(MoviePage page, bool enteringBackward, bool from
             return enteringBackward && retro ? 2 : 3;
         case MoviePage::course:
             return 3;
+        case MoviePage::versus:
+        case MoviePage::battle:
+            return enteringBackward ? 2 : 3;
     }
     throw std::invalid_argument("Unknown movie page");
 }

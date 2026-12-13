@@ -36,11 +36,11 @@ float lateralDelta(Random& random) {
     return static_cast<float>(static_cast<std::uint32_t>(random.scaled(200))) - 100;
 }
 
-float bumpDelta(float forwardImpulse) {
+float bumpDelta(float lateralImpulse) {
     // 0x8073D1F0: 500 below a projection of 5, 650 above 15, away from the push.
-    const float size = std::abs(forwardImpulse);
+    const float size = std::abs(lateralImpulse);
     const float magnitude = size < 5 ? 500 : size > 15 ? 650 : 500 + (size - 5) * (150.f / 10);
-    return forwardImpulse > 0 ? -magnitude : magnitude;
+    return lateralImpulse > 0 ? -magnitude : magnitude;
 }
 
 float startingOffset(unsigned startRank, bool pole, float limit) {
@@ -217,47 +217,54 @@ std::array<float, 3> speedRow(const course::CourseAssets& assets, unsigned cours
     return row;
 }
 
-// kartAIActionParam.bin: 12 start ranks of 8 floats per CPU mode. The game truncates
-// column 0 (start boost percent) and column 1 (burnout percent) to bytes.
-std::array<unsigned, 2> launchChances(const course::CourseAssets& assets, unsigned cpuMode, unsigned startRank) {
+// kartAIActionParam.bin: 12 ranks of 8 floats per CPU mode, which the game truncates to bytes.
+cpu::Actions actionRow(const course::CourseAssets& assets, unsigned cpuMode, unsigned rank) {
     const auto* table = assets.find("kartAIActionParam.bin");
-    const std::size_t offset = (std::size_t{cpuMode} * 12 + std::min(startRank, 12u) - 1) * 32;
-    if (!table || startRank == 0 || table->size() < offset + 8) return {};
-    std::array<unsigned, 2> chances{};
-    for (unsigned i = 0; i < 2; ++i) {
+    const std::size_t offset = (std::size_t{cpuMode} * 12 + std::min(rank, 12u) - 1) * 32;
+    if (!table || rank == 0 || table->size() < offset + 32) return {};
+    cpu::Actions chances{};
+    for (unsigned i = 0; i < chances.size(); ++i) {
         const auto* b = table->data() + offset + 4 * i;
         const float value =
             std::bit_cast<float>(std::uint32_t{b[0]} << 24 | std::uint32_t{b[1]} << 16 | std::uint32_t{b[2]} << 8 | b[3]);
-        chances[i] = value >= 1 && value < 256 ? static_cast<unsigned>(value) : 0;
+        chances[i] = value >= 1 && value < 256 ? static_cast<std::uint8_t>(value) : 0;
     }
     return chances;
 }
+
+// 0x808CA690: signed halfwords by launch level + 1, burnout first. Level 0 never passes.
+constexpr std::array<std::int16_t, 7> throttleAfter{130, 999, 156, 150, 144, 138, 134};
 
 }  // namespace
 
 CpuField::CpuField(const CourseRoute& route, const course::CourseAssets& assets, const Selection& selection,
                    const rider::Grid& grid, bool retro, std::uint32_t seed)
-    : stream{seed}, laps(route.stage.laps), pole(route.stage.pole == 1) {
+    : areas(route.areas), stream{seed}, laps(route.stage.laps), pole(route.stage.pole == 1),
+      mirror(!retro && selection.mirror), paths(route, assets.members) {
     // Retro Rewind reads kartAISpdParamRR.bin only with its setting 0x63001, which the
     // offline study had off. Its CommonAssets overlay already supplies the action table.
     const auto live = race::engineClass(selection, retro, route.stage.speedFactor);
     const unsigned engineClass = live.engine;
     speedScale = live.speed.scale;
     engine = engineClass;
-    mode = engineClass;  // GP CPU mode, port::ai::Difficulty::level
+    // GP CPU mode, port::ai::Difficulty::level. A VS series chooses its own.
+    mode = selection.cpuMode ? std::min(*selection.cpuMode, 2u) : engineClass;
     weight = cpu::decayWeight(engineClass, mode);
     // Mode 1 reads a runtime global (0x809C2BD8) that held 0 in the Retro run.
     static constexpr std::array<float, 3> biases{-0.3f, 0, 0.7f};
     bias = biases[mode];
     param = speedRow(assets, assets.courseId, !retro && selection.mirror ? 3 : engineClass);
     meanLap = cpu::meanLapLength(route);
+    for (unsigned place = 1; place <= actions.size(); ++place) actions[place - 1] = actionRow(assets, mode, place);
+    for (unsigned i = 0; i < count; ++i) bikes[i] = grid[i + 1].vehicleId >= 18;
 
     // Point indices are bytes in the original, so at most 255 points are addressable.
     const std::size_t pointCount = std::min<std::size_t>(route.enemyPoints.size(), 255);
     points.reserve(pointCount);
     for (std::size_t i = 0; i < pointCount; ++i) {
         const auto& p = route.enemyPoints[i];
-        points.push_back({p.position, 50 * p.scale, static_cast<std::int16_t>(p.setting1) == 1, {}});
+        points.push_back(
+            {p.position, 50 * p.scale, static_cast<std::int16_t>(p.setting1) == 1, p.setting1, p.setting2, p.setting3, {}});
     }
     for (const auto& group : route.enemyGroups) {
         const std::size_t last = std::size_t{group.start} + group.count - 1;
@@ -269,13 +276,11 @@ CpuField::CpuField(const CourseRoute& route, const course::CourseAssets& assets,
                 points[last].successors.push_back(route.enemyGroups[id].start);
     }
 
-    // Setup draws in player index order, player first, as observed in both study runs.
+    // Setup draws in player index order, player first, as observed in both study runs. Every
+    // racer starts from enemy point 0 (the literal at 0x80536828), wherever its grid slot is.
     for (unsigned racer = 0; racer < grid.size(); ++racer) {
         const unsigned slot = std::min(grid[racer].gridSlot, 11u);
-        std::uint8_t start = 0;
-        if (!route.starts.empty()) start = gridStart(route, slot, 12).enemyPoint;
-        if (start >= points.size()) start = 0;
-        const Route setup = hasRoute() ? setupRoute(start, slot + 1) : Route{};
+        const Route setup = hasRoute() ? setupRoute(0, slot + 1) : Route{};
         if (racer) field[racer - 1].route = setup;
     }
 
@@ -292,7 +297,7 @@ CpuField::CpuField(const CourseRoute& route, const course::CourseAssets& assets,
     std::copy(selection.previousPoints.begin() + 1, selection.previousPoints.end(), scores.begin());
     const unsigned leader = *std::max_element(scores.begin(), scores.end());
     const unsigned front = cpu::frontMode(int(selection.previousPoints[0]), int(leader), false);
-    manager.init(positions, scores, {engineClass, mode, selection.race == 0, front}, stream);
+    manager.init(positions, scores, {engineClass, mode, selection.round == 0, front}, stream);
     manager.update(standings, {{int(grid[0].gridSlot + 1), 0, 1, 0}}, false, laps, 0, stream);
     // The human base speed only feeds the advantage push (decomp only).
     if (const auto *karts = assets.find("kartParam.bin"), *drivers = assets.find("driverParam.bin"); karts && drivers)
@@ -302,7 +307,7 @@ CpuField::CpuField(const CourseRoute& route, const course::CourseAssets& assets,
     // writer was not found. Treating it as front-group membership (inference) matches all
     // 13 boosting CPUs in both runs; slot <= 2 would fit them equally.
     for (unsigned i = 0; i < count; ++i) {
-        const auto chances = launchChances(assets, mode, std::min(grid[i + 1].gridSlot, 11u) + 1);
+        const auto& chances = actions[std::min(grid[i + 1].gridSlot, 11u)];
         const unsigned roll = stream.below(100);
         auto& boost = field[i].startBoost;
         if (roll < chances[0]) {
@@ -314,34 +319,37 @@ CpuField::CpuField(const CourseRoute& route, const course::CourseAssets& assets,
     }
 }
 
-std::uint8_t CpuField::chooseBranch(std::uint8_t point) {
-    // 0x8073D3B4 with PH+0x1c and PH+0x21 clear (as for every observed CPU): avoid points
-    // whose setting1 is 1 and pick uniformly among the rest. The draw happens even when
-    // there is nothing to pick, which then selects the first successor.
-    const auto& successors = points[point].successors;
-    std::uint32_t others = 0;
-    for (auto s : successors) others += !points[s].preferred;
-    const std::uint32_t pick = stream.below(others);
+std::uint8_t CpuField::chooseBranch(std::span<const std::uint8_t> successors, bool shortcut) {
+    // 0x8073D3B4 with PH+0x21 clear (as for every observed CPU). Points whose setting1 is 1 are
+    // shortcut candidates. With the shortcut flag and at least one candidate, one draw picks
+    // among the candidates (0x8073D520); otherwise one draw picks among the rest (0x8073D538).
+    // The draw happens even when there is nothing to pick, which then selects the first successor.
+    std::uint32_t candidates = 0;
+    for (auto s : successors) candidates += points[s].preferred;
+    const bool take = shortcut && candidates > 0;
+    const std::uint32_t pick = stream.below(take ? candidates : std::uint32_t(successors.size()) - candidates);
     std::uint32_t seen = 0;
     for (std::size_t i = 0; i < successors.size(); ++i) {
-        if (points[successors[i]].preferred) continue;
+        if (points[successors[i]].preferred != take) continue;
         if (seen++ == pick) return static_cast<std::uint8_t>(i);
     }
     return 0;
 }
 
-std::uint8_t CpuField::follower(std::uint8_t point) {
-    const auto& successors = points[point].successors;
+std::uint8_t CpuField::follower(std::uint8_t point, std::uint8_t lap, bool shortcut) {
+    // enable.rgrp leaves out links into groups closed on this lap before the draw.
+    const auto successors = paths.open(course::PathGroups::Kind::enemy, points[point].successors, lap);
     // The original returns 255 at a dead end and then reads outside the point list.
     if (successors.empty()) return point;
-    return successors[successors.size() > 1 ? chooseBranch(point) : 0];
+    return successors[successors.size() > 1 ? chooseBranch(successors, shortcut) : 0];
 }
 
 CpuField::Route CpuField::setupRoute(std::uint8_t start, unsigned startRank) {
     Route route;
     route.previous = route.current = start;
     route.earlier = {start, start};
-    route.next = follower(start);
+    // Every racer is on its grid, before the first crossing.
+    route.next = follower(start, paths.lap({}), false);
     route.limit = points[start].limit;
     route.offset = cpu::clampOffset(cpu::startingOffset(startRank, pole, route.limit) + cpu::lateralDelta(stream),
                                     route.limit);
@@ -354,25 +362,69 @@ void CpuField::advanceRoute(unsigned index) {
     auto& route = field[index].route;
     route.radius = 1000;
     route.mode = 1;
-    const std::uint8_t next = follower(route.next);
+    const std::uint8_t next = follower(route.next, field[index].pathLap, field[index].items.shortcut());
+    route.leftSetting1 = points[route.current].setting;
+    route.leftSetting3 = points[route.current].setting3;
     route.earlier = {route.previous, route.earlier[0]};
     route.previous = route.current;
     route.current = route.next;
     route.next = next;
+    route.switched = true;
+    route.previousCorner = route.corner;
     route.limit = points[route.current].limit;
     route.offset = cpu::clampOffset(route.offset + cpu::lateralDelta(stream), route.limit);
-    // Lane avoidance (0x8073C394) against every other CPU on the same point.
-    std::array<bool, 12> taken{};
-    for (unsigned other = 0; other < count; ++other)
-        if (other != index && field[other].route.current == route.current)
-            taken[cpu::lane(field[other].route.offset, route.limit)] = true;
-    route.offset = cpu::clampOffset(cpu::freeLane(route.offset, route.limit, taken), route.limit);
+    route.offset = freeLane(index);
     const Vec3 previous = points[route.previous].position, current = points[route.current].position,
                following = points[route.next].position;
     route.corner = route.previous == route.current || route.next == route.current
                        ? 0
                        : cpu::cornerAngle(previous, current, following);
     route.target = cpu::targetPoint(current, following, route.offset, route.limit, route.corner, bias);
+}
+
+float CpuField::freeLane(unsigned index) const {
+    const auto& route = field[index].route;
+    std::array<bool, 12> taken{};
+    for (unsigned other = 0; other < count; ++other)
+        if (other != index && field[other].route.current == route.current)
+            taken[cpu::lane(field[other].route.offset, route.limit)] = true;
+    return cpu::clampOffset(cpu::freeLane(route.offset, route.limit, taken), route.limit);
+}
+
+void CpuField::forceRoute(unsigned index, std::uint8_t point) {
+    // Every route point becomes the given one, the path keeps its initial mode and the offset
+    // draws from 0 before the lane avoidance. The next decisions see a point change with both
+    // corner angles cleared.
+    auto& route = field[index].route;
+    route.radius = 1000;
+    route.mode = Route{}.mode;
+    route.previous = route.current = point;
+    route.earlier = {point, point};
+    route.leftSetting1 = route.leftSetting3 = 0;
+    route.next = follower(point, field[index].pathLap, field[index].items.shortcut());
+    route.limit = points[point].limit;
+    route.offset = cpu::clampOffset(cpu::lateralDelta(stream), route.limit);
+    route.offset = freeLane(index);
+    route.switched = true;
+    route.corner = route.previousCorner = 0;
+    route.target = cpu::targetPoint(points[point].position, points[route.next].position, route.offset, route.limit,
+                                    0, bias);
+}
+
+void CpuField::redirect(unsigned index, const RacerPose& pose) {
+    auto& opponent = field[index];
+    if (!pose.state.routeTrigger) {
+        opponent.redirected = false;
+        return;
+    }
+    if (opponent.redirected) return;
+    opponent.redirected = true;
+    // An uncached area query, then a valid enemy point (255 is none) before any draw. The wheelie
+    // and the blocked-route correction carry on.
+    const int area = race::areaAt(areas, vec3(pose.state.position), 4, -1);
+    if (area < 0) return;
+    const std::uint8_t point = areas[std::size_t(area)].enemyPoint;
+    if (point != 255 && point < points.size()) forceRoute(index, point);
 }
 
 void CpuField::addOffset(unsigned index, float amount) {
@@ -398,13 +450,19 @@ std::optional<Vec3> CpuField::correct(unsigned index, const RacerPose& pose, boo
     if (pose.state.wallContact) c.wall = 10;
     c.wall = c.wall ? c.wall - 1 : 0;
     const bool wall = c.wall > 0;
-    if (stuck(c, position, driving && !pose.finishMs, !pose.finishMs, reachedPoint)) field[index].rescue = true;
+    // The slow count and position samples need status +8 bit 29 from the drive direction step
+    // (0x8057A140), which a respawn leaves clear until the kart lands. Updates since a point count
+    // on. A damage reaction (KartAction, status +8 bit 0) pauses all three (0x80744CEC, 0x80744DAC,
+    // 0x80744EE4).
+    const bool counting = driving && !pose.finishMs && !pose.respawning && !pose.damaged;
+    const bool running = !pose.finishMs && !pose.damaged;
+    if (stuck(c, position, counting, running, reachedPoint)) field[index].rescue = true;
     const Vec3 moved = position - c.last;
     c.last = position;
     if (!c.active) {
         if (std::sqrt(dot(moved, moved)) >= 8)
             c.slow = 0;
-        else if (driving && !pose.finishMs)
+        else if (counting)
             c.slow += wall ? 3 : 1;
         if (c.slow > 90) c.request = true;
         c.slow = std::min(c.slow, 90u);
@@ -420,13 +478,16 @@ std::optional<Vec3> CpuField::correct(unsigned index, const RacerPose& pose, boo
                                    points[route.earlier[1]].position};
     const unsigned step = std::min(static_cast<unsigned>(c.amount), 2u);
     const Vec3 target = back[step] + (back[step + 1] - back[step]) * (c.amount - static_cast<float>(step));
-    if (wall) c.phase = 0;
     if (c.phase == 0) {
         // A correction that never leaves phase 0 ends in a forced rescue.
         if (++c.timer > 600) field[index].rescue = true;
         c.amount += 0.01f;
         if (!wall) c.amount = std::trunc(c.amount), c.phase = 1;
         c.amount = std::clamp(c.amount, 0.f, c.timer < 120 ? 1.f : c.timer < 359 ? 2.f : 3.f);
+    } else if (wall) {
+        // A wall sends phase 1 or 2 back to phase 0, which first runs on the next update
+        // (0x807453E0, 0x807454E0): the timer and amount hold on this one.
+        c.phase = 0;
     } else if (c.phase == 1) {
         if (std::hypot(target.x - position.x, target.z - position.z) < 300) c.amount = 0, c.phase = 2;
     } else if (dot(cpu::normalise(target - position), cpu::normalise(vec3(pose.state.direction))) > 0.8f) {
@@ -455,24 +516,44 @@ void CpuField::respawn(unsigned index, const Respawn& marker, Vec3 position) {
     auto& opponent = field.at(index);
     opponent.correction = {};
     opponent.correction.last = position;
-    if (!hasRoute() || marker.enemyPoint >= points.size()) return;
-    // The request's first byte selects the forced branch: every route point becomes the marker's
-    // point and the path keeps its initial mode, offset 0 and no corner (0x8073C110, 0x8073CD3C).
-    auto& route = opponent.route;
-    const std::uint8_t point = marker.enemyPoint;
-    route.radius = 1000;
-    route.mode = Route{}.mode;
-    route.previous = route.current = point;
-    route.earlier = {point, point};
-    route.next = follower(point);
-    route.limit = points[point].limit;
-    route.offset = cpu::clampOffset(cpu::lateralDelta(stream), route.limit);
-    route.corner = 0;
-    route.target = cpu::targetPoint(points[point].position, points[route.next].position, route.offset, route.limit,
-                                    0, bias);
+    opponent.control.respawn();
+    opponent.redirected = false;
+    if (hasRoute() && marker.enemyPoint != 255 && marker.enemyPoint < points.size())
+        forceRoute(index, marker.enemyPoint);
+    opponent.items.respawn();
 }
 
-void CpuField::advance(const RaceFrame& previous, unsigned gridTick, std::span<course::DriverInput, count> opponents) {
+cpu::KartView CpuField::kartView(unsigned index, const RacerPose& pose) const {
+    const auto& s = pose.state;
+    return {bikes[index], s.drifting, pose.grounded, s.hopping, s.airStart, s.jumpPad, pose.damaged, s.driftSpeed,
+            s.driftAngle};
+}
+
+void CpuField::decide(unsigned index, const RacerPose& pose) {
+    const auto& r = field[index].route;
+    const cpu::RouteView view{r.switched,
+                              r.corner,
+                              r.previousCorner,
+                              points[r.current].drift,
+                              points[r.previous].drift,
+                              points[r.previous].setting,
+                              r.distance};
+    const auto kart = kartView(index, pose);
+    // The action row follows the live place. Trick, wheelie, drift entry and release draw in this order.
+    const auto& row = actions[std::clamp(pose.place, 1u, 12u) - 1];
+    auto& control = field[index].control;
+    control.requestTrick(kart, row, mirror, stream);
+    control.requestWheelie(view, kart, row, manager.state() == cpu::RankManager::State::advantage, stream);
+    control.prepare(view, kart, row, stream);
+}
+
+bool CpuField::throttle(unsigned index, unsigned gridTick) const {
+    const int counter = int(gridTick) - int(port::cup::RaceTiming::countdownStart);
+    return counter > throttleAfter[std::size_t(field.at(index).startBoost + 1)];
+}
+
+void CpuField::advance(const RaceFrame& previous, unsigned gridTick, std::span<course::DriverInput, count> opponents,
+                       std::span<const cpu::ItemHolderView> holders) {
     if (gridTick < launchTick) return;
     const bool driving = gridTick >= firstInputTick;
 
@@ -492,24 +573,44 @@ void CpuField::advance(const RaceFrame& previous, unsigned gridTick, std::span<c
         const auto& pose = previous.racers[i + 1];
         auto& opponent = field[i];
         opponent.rescue = false;
+        // Its own lap, also for a respawn later in this update (803CB98C, 803CBB04).
+        opponent.pathLap = paths.lap(pose.standing);
         std::optional<Vec3> correction;
         if (hasRoute()) {
+            redirect(i, pose);
             // A kart bump moves the lateral offset before the route test (0x807264BC).
-            if (pose.state.bumped) addOffset(i, cpu::bumpDelta(pose.state.bumpForward));
+            if (pose.state.bumped) addOffset(i, cpu::bumpDelta(pose.state.bumpLateral));
             auto& r = opponent.route;
+            // Decisions read the route as the previous update left it, then the route advances.
+            if (driving) decide(i, pose);
+            r.switched = false;
+            const Vec3 position = vec3(pose.state.position);
             const bool reachedPoint = cpu::reached(r.target, points[r.previous].position, points[r.current].position,
-                                                   points[r.next].position, r.mode, r.radius,
-                                                   vec3(pose.state.position));
-            if (reachedPoint) {
-                // The steering animation turns by the corner just reached.
-                opponent.visual = 1.5f * r.corner;
-                advanceRoute(i);
-            }
+                                                   points[r.next].position, r.mode, r.radius, position);
+            if (reachedPoint) advanceRoute(i);
+            const Vec3 away = r.target - position;
+            r.distance = std::sqrt(dot(away, away));
             // A burnout holds the kart for its first 120 ticks without counting as blocked.
             const bool held = opponent.startBoost < 0 && gridTick < launchTick + 120;
             correction = correct(i, pose, driving && !held, reachedPoint);
         }
-        opponent.visual *= .99f;
+        // The item handler follows the route advance, before the next CPU's update.
+        opponent.item = {};
+        if (driving) {
+            const std::array<unsigned, 1> humans{player.place};
+            const auto& r = opponent.route;
+            const cpu::ItemSituation situation{.place = pose.place,
+                                               .racers = count + 1,
+                                               .humans = humans,
+                                               .cpuMode = mode,
+                                               .frontGroup = manager.entry(i).group == 0,
+                                               .correcting = opponent.correction.active,
+                                               .pauseCountdown = (r.leftSetting3 & 0x80) != 0,
+                                               .useHere = r.switched && r.leftSetting1 == 2,
+                                               .shortcutMode = mode};
+            opponent.item = opponent.items.update(i + 1 < holders.size() ? holders[i + 1] : cpu::ItemHolderView{},
+                                                  situation, stream);
+        }
         if (driving) {
             opponent.ramp = std::min(1.f, opponent.ramp + 0.0003f);
             if (pose.lap > 1) opponent.decay = std::max(0.f, opponent.decay - 0.0005f);
@@ -532,19 +633,32 @@ void CpuField::advance(const RaceFrame& previous, unsigned gridTick, std::span<c
 
         course::CpuInput command;
         if (driving && hasRoute()) command.target = position3(correction.value_or(opponent.route.target));
-        command.speedCap = opponent.speedCap;
+        // The first ordinary input sets the cap. GO itself limits at the base speed.
+        if (driving) command.speedCap = opponent.speedCap;
         if (correction) {
             // 0x80743858: the cap follows the distance to the correction target, and the
             // heading step runs at twice the rate (0x80729B9C).
             const Vec3 away = *correction - vec3(pose.state.position);
             command.speedCap = std::clamp(0.01f * std::sqrt(dot(away, away)), 20.f, 40.f);
             command.rateScale = 2;
+            command.correcting = true;
         }
         command.startBoost = launched ? 0 : opponent.startBoost;
-        command.visualStick = std::clamp(opponent.visual, -1.f, 1.f);
         course::DriverInput& input = opponents[i];
         input = {};
-        input.accelerate = driving;
+        input.accelerate = driving || throttle(i, gridTick);
+        if (driving && hasRoute()) {
+            const auto drive = opponent.control.drive(kartView(i, pose));
+            input.accelerate = drive.accelerate;
+            input.brake = drive.brake;
+            input.drift = drive.drift;
+            input.steering = cpu::quantizeStick(drive.stick);
+            // A bike's up and down requests on the ground raise and lower its wheelie.
+            input.trick = drive.trick;
+            command.visualStick = drive.visual;
+            command.drifting = drive.driftHeading;
+            command.turn = drive.turn;
+        }
         input.racing = true;
         input.cpu = command;
     }

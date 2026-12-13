@@ -21,6 +21,8 @@ public:
     void draw(DrawList& out, const port::cup::Flow& flow);
     // Time Trials course, track version and ghost pages with their start dialog.
     void drawTrial(DrawList& out, const port::trial::Flow& flow, unsigned ghostMs);
+    // The start dialog of a course flow drawn by another page (battle stages), while it is open.
+    void dialog(DrawList& out, const port::trial::Flow& flow) const;
 
 private:
     bool retro_;

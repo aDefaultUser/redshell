@@ -8,7 +8,6 @@
 namespace native::course {
 using namespace math;
 
-namespace {
 Position3 localToWorld(const Transform3& pose, Position3 point) {
     Position3 world{};
     for (unsigned i = 0; i < 3; ++i) {
@@ -17,6 +16,8 @@ Position3 localToWorld(const Transform3& pose, Position3 point) {
     }
     return world;
 }
+
+namespace {
 Position3 downAxis(const Transform3& pose) { return {-pose[1], -pose[5], -pose[9]}; }
 }  // namespace
 
@@ -57,8 +58,10 @@ KartGeometry::KartGeometry(BytesView bsp, BytesView bikeParts, unsigned vehicleI
         const float size = scalar(bsp, at + 16);
         if (!(size > 0)) throw std::invalid_argument("Invalid kart collision sphere");
         for (float v : center) radius = std::max(radius, std::abs(v) + size);
+        halfLength = std::max(halfLength, std::abs(center[2]) + size);
         body[bodyCount++] = {center, size, half(bsp, at + 20) != 0};
     }
+    halfLength *= .5f;
     for (unsigned i = 0; i < wheels.size(); ++i) {
         const unsigned at = 0x1a4 + (i / 2) * 0x2c;
         if (!half(bsp, at)) throw std::invalid_argument("Missing kart axle");
@@ -86,19 +89,31 @@ void WheelState::reset(const WheelGeometry& geometry, const Transform3& pose) {
     previousProbe = {pose[3], pose[7] + 100, pose[11]};
 }
 
-Suspension Suspension::cast(const CoursePhysics& course, const WheelGeometry& geometry, const WheelState& wheel,
-                            const Transform3& pose, float scale, Position3 lateral) {
+Suspension Suspension::place(const WheelGeometry& geometry, const WheelState& wheel, const Transform3& pose,
+                             float scale, Position3 lateral, WheelPress press) {
     Suspension result;
-    result.anchor = localToWorld(pose, geometry.anchor * scale);
+    auto mount = geometry.anchor * scale;
+    mount[1] *= press.y;
+    result.anchor = localToWorld(pose, mount);
     result.down = downAxis(pose);
-    const auto travel = std::clamp(wheel.length + 5.f * scale, 0.f, geometry.travel * scale);
+    const float travelScale = scale * press.travel;
+    const auto travel = std::clamp(wheel.length + 5.f * travelScale, 0.f, geometry.travel * travelScale);
     result.candidate = result.anchor + result.down * travel;
-    result.probe = result.candidate + result.down * ((wheel.tireRadius - geometry.contactRadius) * scale);
+    result.probe = result.candidate + result.down * ((wheel.tireRadius * press.y - geometry.contactRadius) * scale);
     result.probe = result.probe + lateral;
     result.radius = wheel.initial ? 10.f : scale * geometry.contactRadius;
-    // The wheel query passes a soft wall record (805B6F4C), which keeps bit 15 faces out of its result.
+    return result;
+}
+
+Suspension Suspension::cast(const CourseQuery& course, const WheelGeometry& geometry, const WheelState& wheel,
+                            const Transform3& pose, float scale, Position3 lateral, WheelPress press) {
+    auto result = place(geometry, wheel, pose, scale, lateral, press);
+    // The wheel query passes a soft wall record (805B6F4C), which keeps bit 15 faces out of its
+    // result. Their displacement still joins the wheel's.
     result.contact = course.sphere(result.probe, wheel.previousProbe, result.radius, CoursePhysics::kartMask,
                                    SoftWalls::setApart);
+    if (result.contact.softWall)
+        result.contact.displacement = result.contact.displacement + result.contact.softWall.displacement();
     return result;
 }
 
@@ -109,11 +124,13 @@ Position3 Suspension::hub() const {
 
 float Suspension::reach() const { return dot(down, hub() - anchor); }
 
+Position3 Suspension::tireBottom(float tireRadius, float scale) const { return hub() + down * (tireRadius * scale); }
+
 SpringForce Suspension::resolve(const WheelGeometry& geometry, WheelState& wheel, float verticalSpeed, float maxForce,
-                                Position3 bodyCorrection, float scale) const {
+                                Position3 bodyCorrection, float scale, WheelPress press) const {
     const auto before = wheel.offset;
     const auto pivot = anchor + bodyCorrection;
-    const float limit = geometry.travel * scale;
+    const float limit = geometry.travel * (scale * press.travel);
     const bool floor = contact.types & CoursePhysics::floorMask;
     // The effective tire radius moves a tenth of the way to its target on every update. A floor's
     // depth code (attribute bits 11 and 12) sinks the target 3 units per step. The next cast uses it.

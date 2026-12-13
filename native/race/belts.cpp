@@ -62,21 +62,13 @@ std::optional<Position3> Belts::velocity(unsigned variant, Position3 at, std::in
     }
 }
 
-void BeltContacts::add(bool touchedBelt, const std::optional<Position3>& velocity) {
-    ++floors;
-    beltFloor = beltFloor || touchedBelt;
-    if (!velocity) return;
-    ++belts;
-    sum = sum + *velocity;
-}
-
-Position3 updateMovingRoad(Position3& eased, const BeltContacts& contacts, const MovingRoadState& state) {
+Position3 updateMovingRoad(Position3& eased, const FloorContacts& contacts, const MovingRoadState& state) {
     if (state.detached || !contacts.belts) {
         const float factor = contacts.floors ? .7f : state.airFrames < 20 ? 1.f : .9f;
         eased = eased * factor;
         return eased;
     }
-    auto target = contacts.sum * (1.f / float(contacts.floors));
+    auto target = contacts.beltSum * (1.f / float(contacts.floors));
     if (contacts.beltFloor) {
         const auto& d = state.direction;
         if (state.powered) {

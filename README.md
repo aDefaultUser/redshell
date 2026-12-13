@@ -24,17 +24,24 @@ original Wii binaries, uses no emulator and needs no console keys.
 ## Status
 
 **Playable offline on Linux, with gaps.** The player covers the opening, the
-license screens, the menus, offline Grand Prix against eleven driving CPU
-racers, results, Time Trials with ghost replay, the pause menu, item boxes
-and mushrooms, tricks and kart handling. Game logic runs on a fixed 59.94 Hz
-clock. By default the window aims for 165 interpolated frames per second.
-That is a presentation target, and the rate you get depends on your display
-and machine.
+license screens, the menus, offline Grand Prix against eleven CPU racers,
+results, VS races alone or in two teams, Balloon Battle and Coin Runners,
+Time Trials with ghost replay and the pause menu. Races have kart handling,
+tricks, items for you and the CPU racers, item boxes, course traffic and
+moving or timed course objects. Game logic runs on a fixed 59.94 Hz clock.
+By default the window aims for 165 interpolated frames per second. That is a
+presentation target, and the rate you get depends on your display and
+machine.
 
-**Not included yet.** VS races, Battle, most items, a large part of the audio,
-online play and saving are missing. Results come from local Linux runs. They
-were not compared with physical Wii hardware and are not claimed to match the
-original exactly. See [PROGRESS.md](PROGRESS.md) for what was tested.
+**Known gaps.** A few menu pages, such as Check Teams, use simple placeholder
+layouts. Kart physics, traffic and items are approximate in places, many race
+sound effects are missing, and Time Trial ghost replay is partial. Online
+play, saving, other languages and 4:3 are not included. No physical gamepad
+was tested.
+Results come from local Linux runs. They were not compared with physical Wii
+hardware and are not claimed to match the original exactly. See
+[PROGRESS.md](PROGRESS.md) for what is covered, what was tested and the known
+limitations.
 
 ## Quick start
 
@@ -73,13 +80,14 @@ tools/play-standalone retro --route
 ## Controls
 
 Keyboards and gamepads work at the same time. The player was tested with
-virtual SDL gamepads and has not been tried on a physical PS5 controller. The
-PS5 names below describe the button mapping. The left stick or D-pad steers,
-Cross accelerates and confirms, Circle goes back, L2 brakes, Square, R2 or R1
-drifts in a race, L1 uses an item and Options pauses. On a keyboard use the
-arrow keys to steer, Enter or A to confirm, Backspace or B to go back, S to
-brake, D, Shift or E to drift, Q for an item and Tab to pause. Tricks,
-costumes and the rest are in the [guide](docs/guide.md#controls).
+virtual SDL gamepads and has not been tried on a physical PS5 controller or
+any other physical gamepad. The PS5 names below describe the button mapping.
+The left stick or D-pad steers, Cross accelerates and confirms, Circle goes
+back, L2 brakes, Square, R2 or R1 drifts in a race, L1 uses an item and
+Options pauses. On a keyboard use the arrow keys to steer, Enter or A to
+confirm, Backspace or B to go back, S to brake, D, Shift or E to drift, Q for
+an item and Tab to pause. Tricks, item aiming, costumes and the rest are in
+the [guide](docs/guide.md#controls).
 
 ## Tests
 
@@ -89,8 +97,12 @@ cmake --build build/check
 ctest --test-dir build/check
 ```
 
-CTest runs the eighteen gameplay module tests and the Time Trial, item and
-item HUD checks. None of them need game files.
+CTest runs the gameplay module tests and the native checks for menus, series,
+battles, items, courses, driving and audio cues. None of them need game files.
+Add `-DREDSHELL_FILES=DIR` with your extracted PAL files, and optionally
+`-DREDSHELL_MOD=DIR` with the `RetroRewind6` folder, to the first command to
+also run the checks that read your own copies. The
+[guide](docs/guide.md#building-and-testing-by-hand) has the details.
 
 ## Legal notice
 

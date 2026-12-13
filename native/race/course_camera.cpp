@@ -8,6 +8,7 @@
 #include <string_view>
 #include <vector>
 
+#include "dynamics.hpp"
 #include "physics_math.hpp"
 
 namespace native::course {
@@ -123,7 +124,9 @@ GridSlot grid(const Map& map, unsigned slot, unsigned count) {
     }
     if (!entries) throw std::runtime_error("No start point in course.kmp");
     GridSlot result{starts.vec(), starts.vec()};
-    if (map.version >= 1831) {
+    // A field of one, as in Time Trials (RaceConfig modes 2 and 5 at 0x805362DC), takes the first
+    // entry whatever its player index.
+    if (map.version >= 1831 && count > 1) {
         unsigned first = starts.half();
         starts.take(2);
         if (first != 65535) {
@@ -135,7 +138,6 @@ GridSlot grid(const Map& map, unsigned slot, unsigned count) {
             }
         }
     }
-    if (count == 1) return result;
     bool flipped = false, compact = false;
     if (!stage.bytes.empty() && stage.half()) {
         stage.take(3);
@@ -162,9 +164,20 @@ GridSlot grid(const Map& map, unsigned slot, unsigned count) {
     // Keep the original two additions to preserve the world-coordinate rounding.
     const int pole = flipped ? -1 : 1;
     const auto [sine, cosine] = sineCosine(pole * (compact ? 25.f : 30.f));
-    const Rotation axes(result.rotation);
-    const Vec back = axes.forward * -1;
-    const Vec side = axes.right * -1;
+    // 0x80514368 runs all of this even for a field of one, whose lane and row are zero, so the
+    // rounding of the 800 offsets still moves that start off its entry. There the back and side
+    // axes are the entry's quaternion (EGG::Quatf::setRPY) turning -z and -x (0x805147FC).
+    Vec back, side;
+    if (count == 1) {
+        const auto& degrees = result.rotation;
+        const auto turn = Orientation::fromRollPitchYaw(degrees[0] * rad, degrees[1] * rad, degrees[2] * rad);
+        back = turn.rotate(Vec{0, 0, 1} * -1);
+        side = turn.rotate(Vec{1, 0, 0} * -1);
+    } else {
+        const Rotation axes(result.rotation);
+        back = axes.forward * -1;
+        side = axes.right * -1;
+    }
     const Vec intoRow = back * (-sine * (800.f * (10 + pole * lane[0]) / 10) / cosine);
     const float behind = 1200 * row + (compact ? 250 : 400) * (row / 2) + (compact ? 0 : 100) * ((row + 1) / 2);
     const Vec edge = (intoRow + back * behind - side * 800) + result.position;
@@ -284,6 +297,10 @@ struct Sequence {
             shot.duration = unsigned(std::ceil(std::clamp(reader.number(), 1.f, 65535.f)));
         }
         if (shots.empty()) first = 255;
+        // Some Retro Rewind stages link past their last camera (sfcMC1: shot 0 of 2 leads to 2).
+        // The flyover ends there instead of reading outside the section.
+        for (Shot& shot : shots)
+            if (shot.next >= shots.size()) shot.next = 255;
         std::vector<bool> seen(shots.size());
         for (unsigned i = first; i != 255; i = shots[i].next) {
             if (i >= shots.size() || seen[i]) throw std::runtime_error("Invalid course opening sequence");
@@ -559,12 +576,12 @@ struct Camera::State {
     float gridZoom{55};
     unsigned gridTime{};
 
-    State(const Map& map, float aspect, const Archive* common, unsigned vehicle, unsigned slot, unsigned count)
+    State(const Map& map, float aspect, const Archive* common, unsigned vehicle, const GridSlot& start)
         : sequence(map), aspect(aspect) {
         if (!(aspect > 0 && std::isfinite(aspect))) throw std::invalid_argument("Invalid camera aspect ratio");
         if (common) {
             lens = Profile(*common, vehicle, aspect > 1.5f);
-            pan = readPan(common->at("race_camera.bcp"), grid(map, slot, count));
+            pan = readPan(common->at("race_camera.bcp"), start);
         }
         reset();
     }
@@ -579,9 +596,11 @@ struct Camera::State {
     }
 };
 
-Camera::Camera(Data kmp, float aspect) : state(std::make_unique<State>(Map(kmp), aspect, nullptr, 1, 0, 1)) {}
+Camera::Camera(Data kmp, float aspect) : state(std::make_unique<State>(Map(kmp), aspect, nullptr, 1, GridSlot{})) {}
 Camera::Camera(Data kmp, const Archive& common, unsigned vehicle, float aspect, unsigned slot, unsigned count)
-    : state(std::make_unique<State>(Map(kmp), aspect, &common, vehicle, slot, count)) {}
+    : state(std::make_unique<State>(Map(kmp), aspect, &common, vehicle, grid(Map(kmp), slot, count))) {}
+Camera::Camera(Data kmp, const Archive& common, unsigned vehicle, float aspect, const GridSlot& start)
+    : state(std::make_unique<State>(Map(kmp), aspect, &common, vehicle, start)) {}
 Camera::~Camera() = default;
 Camera::Camera(Camera&&) noexcept = default;
 Camera& Camera::operator=(Camera&&) noexcept = default;

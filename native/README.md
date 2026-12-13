@@ -2,8 +2,9 @@
 
 This folder holds the `startup` player, a C++20 program that reads the PAL
 game files, plus the Retro Rewind folder for that edition, and runs the
-opening, menus, Grand Prix and Time Trials offline. It does not execute the
-original Wii binaries and loads no executable sections, console keys or saves.
+opening, menus, Grand Prix, VS races, Battle and Time Trials offline. It does
+not execute the original Wii binaries and loads no executable sections,
+console keys or saves.
 
 Build it from the repository root with `tools/play-standalone build`, or with
 CMake as described in the [guide](../docs/guide.md#building-and-testing-by-hand).

@@ -762,7 +762,12 @@ void CupMenu::drawTrial(DrawList& out, const port::trial::Flow& f, unsigned ghos
             trialRow(out, font_, p, 440, choices_.at(row), rows_[row], rowPhase_[row], retro_, f.enabled(row),
                      row == f.focus ? click : -1);
         }
-        if (f.dialogAge >= 0 && f.dialog.visible()) confirmation(out, f.dialog);
     }
+    // VS races open the start dialog from the course or version page.
+    dialog(out, f);
+}
+
+void CupMenu::dialog(DrawList& out, const port::trial::Flow& f) const {
+    if (f.dialogAge >= 0 && f.dialog.visible()) confirmation(out, f.dialog);
 }
 }  // namespace native::menu
